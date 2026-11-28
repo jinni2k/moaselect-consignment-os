@@ -6,7 +6,7 @@ set "ADMIN_URL=https://moaselect-consignment-os.pages.dev/admin"
 
 echo [MOASELECT] Opening live store and admin console in ego (lite)...
 if exist "%EGO_EXE%" (
-  start "" "%EGO_EXE%" "%STORE_URL%" "%ADMIN_URL%"
+  start "" "%EGO_EXE%" --new-window "%STORE_URL%" "%ADMIN_URL%"
 ) else (
   start "" "%STORE_URL%"
   start "" "%ADMIN_URL%"

@@ -29,7 +29,7 @@ if not exist "dist\client\index.html" (
 echo [3/3] Starting server on http://localhost:4000 with ego (lite)...
 set "EGO_EXE=C:\Program Files\Citro Labs\ego lite\Application\ego.exe"
 if exist "%EGO_EXE%" (
-  start "" "%EGO_EXE%" "http://localhost:4000" "http://localhost:4000/admin"
+  start "" "%EGO_EXE%" --new-window "http://localhost:4000" "http://localhost:4000/admin"
 ) else (
   start "" "http://localhost:4000"
   start "" "http://localhost:4000/admin"
