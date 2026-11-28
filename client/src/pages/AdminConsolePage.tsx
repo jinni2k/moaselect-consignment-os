@@ -18,6 +18,7 @@ import {
   Calculator,
   CheckCircle2,
   ClipboardList,
+  KeyRound,
   LayoutDashboard,
   Layers,
   Lock,
@@ -36,7 +37,7 @@ import { OperationsAndLedgerTab } from '../components/admin/OperationsAndLedgerT
 import { OverviewTab, type DashboardPayload } from '../components/admin/OverviewTab';
 import { SourcingAndProductsTab } from '../components/admin/SourcingAndProductsTab';
 
-type AdminTab = 'OVERVIEW' | 'SOURCING' | 'MARGIN' | 'OPERATIONS' | 'MANUALS';
+type AdminTab = 'OVERVIEW' | 'SOURCING' | 'MARGIN' | 'OPERATIONS' | 'INTEGRATIONS' | 'MANUALS';
 
 interface LiveRule extends SellerManualRule {
   liveStats: {
@@ -295,6 +296,7 @@ export function AdminConsolePage() {
     { id: 'SOURCING', label: '자동소싱 · 실시간재고 · 상품', icon: Layers },
     { id: 'MARGIN', label: '마진 시뮬레이터 · 방어정책', icon: Calculator },
     { id: 'OPERATIONS', label: '주문 · 발주 · 클레임 · 원장', icon: ClipboardList },
+    { id: 'INTEGRATIONS', label: 'API 통합 설정', icon: KeyRound },
     { id: 'MANUALS', label: '내장매뉴얼 · 14예외 · 변경대응', icon: BookOpenCheck },
   ];
 
@@ -414,8 +416,21 @@ export function AdminConsolePage() {
               />
             )}
 
+            {activeTab === 'INTEGRATIONS' && dashboard && (
+              <ManualsAndAdaptationTab
+                viewMode="INTEGRATIONS"
+                rules={rules}
+                exceptions={exceptions}
+                adaptation={adaptation}
+                config={dashboard.config}
+                onRefresh={() => void loadAll()}
+                onNotify={notify}
+              />
+            )}
+
             {activeTab === 'MANUALS' && dashboard && (
               <ManualsAndAdaptationTab
+                viewMode="MANUALS"
                 rules={rules}
                 exceptions={exceptions}
                 adaptation={adaptation}

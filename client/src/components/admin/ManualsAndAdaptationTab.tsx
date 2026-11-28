@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type {
   ConsignmentExceptionScenario,
   PlatformIntegrationConfig,
@@ -11,11 +11,23 @@ import {
   CheckCircle2,
   Cpu,
   KeyRound,
+  RefreshCw,
   ShieldAlert,
   Wrench,
 } from 'lucide-react';
 import { apiRequest } from '../../lib/apiClient';
 import { formatPercent } from '../../lib/formatters';
+
+interface ApiHealthEntry {
+  ok: boolean;
+  message: string;
+}
+
+interface IntegrationsDiagnosticState {
+  domeggook: ApiHealthEntry | null;
+  coupang: ApiHealthEntry | null;
+  naver: ApiHealthEntry | null;
+}
 
 interface LiveRule extends SellerManualRule {
   liveStats: {
@@ -39,6 +51,7 @@ interface SupplierMappingProfile {
 }
 
 interface Props {
+  viewMode?: 'ALL' | 'INTEGRATIONS' | 'MANUALS';
   rules: LiveRule[];
   exceptions: ConsignmentExceptionScenario[];
   adaptation: { supplierMappings: SupplierMappingProfile[] };
@@ -60,6 +73,7 @@ const DOMAIN_LABELS: Record<string, string> = {
 };
 
 export function ManualsAndAdaptationTab({
+  viewMode = 'ALL',
   rules,
   exceptions,
   adaptation,
@@ -69,21 +83,94 @@ export function ManualsAndAdaptationTab({
 }: Props) {
   const [domainFilter, setDomainFilter] = useState('ALL');
   const [killKeyword, setKillKeyword] = useState('');
+  const [savingApi, setSavingApi] = useState(false);
+  const [testingApi, setTestingApi] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<IntegrationsDiagnosticState>({
+    domeggook: null,
+    coupang: null,
+    naver: null,
+  });
   const [apiForm, setApiForm] = useState({
     mode: config.mode,
+    market: config.market,
     apiKey: '',
     userId: config.userId,
     userPw: '',
+    coupangWingEnabled: config.coupangWingEnabled,
     coupangVendorId: config.coupangVendorId,
     coupangAccessKey: '',
     coupangSecretKey: '',
     coupangOutboundCode: config.coupangOutboundCode,
     coupangReturnCenterCode: config.coupangReturnCenterCode,
+    naverSmartStoreEnabled: config.naverSmartStoreEnabled,
     naverClientId: '',
     naverClientSecret: '',
     autopilotEnabled: config.autopilotEnabled,
     autopilotIntervalSec: config.autopilotIntervalSec,
   });
+
+  useEffect(() => {
+    setApiForm((prev) => ({
+      ...prev,
+      mode: config.mode,
+      market: config.market,
+      userId: config.userId,
+      coupangWingEnabled: config.coupangWingEnabled,
+      coupangVendorId: config.coupangVendorId,
+      coupangOutboundCode: config.coupangOutboundCode,
+      coupangReturnCenterCode: config.coupangReturnCenterCode,
+      naverSmartStoreEnabled: config.naverSmartStoreEnabled,
+      autopilotEnabled: config.autopilotEnabled,
+      autopilotIntervalSec: config.autopilotIntervalSec,
+    }));
+  }, [config]);
+
+  const runLiveDiagnostics = async (silent = false) => {
+    setTestingApi(true);
+    try {
+      const res = await apiRequest<{
+        health?: ApiHealthEntry;
+        coupangHealth?: ApiHealthEntry;
+        naverHealth?: ApiHealthEntry;
+      }>('/api/admin/integrations/test', {
+        method: 'POST',
+        admin: true,
+        body: {},
+      });
+      setDiagnostics({
+        domeggook: res.health ?? null,
+        coupang: res.coupangHealth ?? null,
+        naver: res.naverHealth ?? null,
+      });
+      if (!silent) {
+        const okCount = [res.health, res.coupangHealth, res.naverHealth].filter((h) => h?.ok).length;
+        onNotify(`3대 API 실시간 연결 점검 완료 (${okCount}/3 정상 연결)`);
+        onRefresh();
+      }
+    } catch {
+      try {
+        const res = await apiRequest<{
+          health?: ApiHealthEntry;
+          coupangHealth?: ApiHealthEntry;
+          naverHealth?: ApiHealthEntry;
+        }>('/api/admin/integrations', { admin: true });
+        setDiagnostics({
+          domeggook: res.health ?? null,
+          coupang: res.coupangHealth ?? null,
+          naver: res.naverHealth ?? null,
+        });
+      } catch {
+        // Ignore silent probe error
+      }
+    } finally {
+      setTestingApi(false);
+    }
+  };
+
+  useEffect(() => {
+    void runLiveDiagnostics(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const filteredRules =
     domainFilter === 'ALL' ? rules : rules.filter((r) => r.domain === domainFilter);
@@ -135,23 +222,68 @@ export function ManualsAndAdaptationTab({
 
   const saveIntegrations = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSavingApi(true);
     try {
-      const res = await apiRequest<{ health: { message: string } }>('/api/admin/integrations', {
+      const payload: Record<string, unknown> = {
+        mode: apiForm.mode,
+        market: apiForm.market,
+        userId: apiForm.userId.trim(),
+        coupangWingEnabled: apiForm.coupangWingEnabled,
+        coupangVendorId: apiForm.coupangVendorId.trim(),
+        coupangOutboundCode: apiForm.coupangOutboundCode.trim(),
+        coupangReturnCenterCode: apiForm.coupangReturnCenterCode.trim(),
+        naverSmartStoreEnabled: apiForm.naverSmartStoreEnabled,
+        autopilotEnabled: apiForm.autopilotEnabled,
+        autopilotIntervalSec: Math.max(10, Number(apiForm.autopilotIntervalSec) || 30),
+      };
+      if (apiForm.apiKey.trim()) payload.apiKey = apiForm.apiKey.trim();
+      if (apiForm.userPw.trim()) payload.userPw = apiForm.userPw.trim();
+      if (apiForm.coupangAccessKey.trim()) payload.coupangAccessKey = apiForm.coupangAccessKey.trim();
+      if (apiForm.coupangSecretKey.trim()) payload.coupangSecretKey = apiForm.coupangSecretKey.trim();
+      if (apiForm.naverClientId.trim()) payload.naverClientId = apiForm.naverClientId.trim();
+      if (apiForm.naverClientSecret.trim()) payload.naverClientSecret = apiForm.naverClientSecret.trim();
+
+      const res = await apiRequest<{
+        health?: ApiHealthEntry;
+        coupangHealth?: ApiHealthEntry;
+        naverHealth?: ApiHealthEntry;
+      }>('/api/admin/integrations', {
         method: 'PUT',
         admin: true,
-        body: apiForm,
+        body: payload,
       });
-      onNotify(`연동 설정 저장 완료: ${res.health.message}`);
+      setDiagnostics({
+        domeggook: res.health ?? null,
+        coupang: res.coupangHealth ?? null,
+        naver: res.naverHealth ?? null,
+      });
+      setApiForm((prev) => ({
+        ...prev,
+        apiKey: '',
+        userPw: '',
+        coupangAccessKey: '',
+        coupangSecretKey: '',
+        naverClientId: '',
+        naverClientSecret: '',
+      }));
+      onNotify(`연동 설정 저장 및 진단 완료 (${res.health?.message ?? '정상'})`);
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '연동 저장 실패');
+    } finally {
+      setSavingApi(false);
     }
   };
 
+  const showManuals = viewMode === 'ALL' || viewMode === 'MANUALS';
+  const showIntegrations = viewMode === 'ALL' || viewMode === 'INTEGRATIONS';
+
   return (
     <div className="space-y-6">
-      {/* Embedded Executable Seller Manuals */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5">
+      {showManuals && (
+        <>
+          {/* Embedded Executable Seller Manuals */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <BookOpenCheck className="h-4 w-4 text-[#0F4C3A]" />
@@ -308,6 +440,302 @@ export function ManualsAndAdaptationTab({
           ))}
         </div>
       </section>
+        </>
+      )}
+
+      {showIntegrations && (
+        <>
+      {/* Live API Credentials & Self-Service Web Settings Center */}
+      <form
+        onSubmit={saveIntegrations}
+        className="rounded-2xl border border-slate-200 bg-white p-5 space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <KeyRound className="h-4 w-4 text-[#0F4C3A]" />
+              <h3 className="text-sm font-extrabold text-slate-900">
+                실전 LIVE API 통합 설정 센터 (도매꾹·도매매 / 쿠팡 윙 / 네이버 스마트스토어)
+              </h3>
+            </div>
+            <p className="mt-1 text-xs text-slate-500">
+              터미널이나 설정 파일을 열지 않고 웹에서 모든 API 키·출고지·반품지·자동화 주기를 직접 저장하고 즉시 연결을 검증합니다.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={testingApi}
+              onClick={() => void runLiveDiagnostics(false)}
+              className="btn-press inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${testingApi ? 'animate-spin' : ''}`} />
+              {testingApi ? '연결 점검 중...' : '3대 API 실시간 연결 점검'}
+            </button>
+            <button
+              type="submit"
+              disabled={savingApi}
+              className="btn-press h-10 rounded-xl bg-[#0F4C3A] px-4 text-xs font-extrabold text-white hover:bg-[#0B3B2D] disabled:opacity-50"
+            >
+              {savingApi ? '저장·검증 중...' : '전체 연동 설정 저장 및 헬스체크'}
+            </button>
+          </div>
+        </div>
+
+        {/* Live 3-API Status Cards */}
+        <div className="grid gap-3 md:grid-cols-3 text-xs">
+          {[
+            {
+              title: '도매꾹·도매매 Open/Private API',
+              configured: config.apiKeyConfigured,
+              diag: diagnostics.domeggook,
+              fallback: config.apiKeyConfigured ? 'Open API 키 등록됨' : 'Open API 키 미등록',
+            },
+            {
+              title: '쿠팡 윙 Open API',
+              configured: config.coupangAccessKeyConfigured,
+              diag: diagnostics.coupang,
+              fallback: config.coupangAccessKeyConfigured
+                ? `Vendor ${config.coupangVendorId || '-'} 키 등록됨`
+                : '쿠팡 Access/Secret Key 미등록',
+            },
+            {
+              title: '네이버 스마트스토어 커머스 API',
+              configured: config.naverClientIdConfigured,
+              diag: diagnostics.naver,
+              fallback: config.naverClientIdConfigured ? 'Client ID/Secret 등록됨' : '네이버 커머스 API 키 미등록',
+            },
+          ].map((card) => {
+            const ok = card.diag ? card.diag.ok : card.configured;
+            return (
+              <div key={card.title} className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-extrabold text-slate-900">{card.title}</span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold whitespace-nowrap ${
+                      ok
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-900'
+                    }`}
+                  >
+                    {ok ? 'LIVE 정상' : '설정 필요'}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-[11px] leading-relaxed text-slate-600">
+                  {card.diag?.message || card.fallback}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Section 1: Global Runtime & Autopilot */}
+        <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+          <div className="text-xs font-extrabold text-slate-800">1. 공통 실행 모드 및 오토파일럿</div>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">실행 모드</label>
+              <select
+                value={apiForm.mode}
+                onChange={(e) => setApiForm({ ...apiForm, mode: e.target.value as 'SANDBOX' | 'LIVE' })}
+                className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
+              >
+                <option value="LIVE">LIVE (실제 도매꾹·쿠팡·스마트스토어 API)</option>
+                <option value="SANDBOX">SANDBOX (내장 실전 시뮬레이터)</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">도매 소싱 마켓</label>
+              <select
+                value={apiForm.market}
+                onChange={(e) => setApiForm({ ...apiForm, market: e.target.value as 'supply' | 'dome' })}
+                className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
+              >
+                <option value="supply">도매매 (위탁 낱개배송 전용)</option>
+                <option value="dome">도매꾹 (대량 도매)</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">
+                오토파일럿 실행 주기 (초)
+              </label>
+              <input
+                type="number"
+                min={10}
+                max={3600}
+                value={apiForm.autopilotIntervalSec}
+                onChange={(e) => setApiForm({ ...apiForm, autopilotIntervalSec: Number(e.target.value) })}
+                className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs tabular-nums"
+              />
+            </div>
+            <div className="flex items-end">
+              <label className="flex h-10 w-full cursor-pointer items-center justify-between rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-bold text-slate-700">
+                <span>24시간 자율 감시 활성화</span>
+                <input
+                  type="checkbox"
+                  checked={apiForm.autopilotEnabled}
+                  onChange={(e) => setApiForm({ ...apiForm, autopilotEnabled: e.target.checked })}
+                  className="h-4 w-4 accent-[#0F4C3A]"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        {/* Section 2: Domeggook / Domeme */}
+        <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+          <div className="text-xs font-extrabold text-slate-800">2. 도매꾹 · 도매매 공급처 API</div>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">
+                도매꾹 Open/Private API Key ({config.apiKeyConfigured ? '등록됨' : '미등록'})
+              </label>
+              <input
+                type="password"
+                value={apiForm.apiKey}
+                onChange={(e) => setApiForm({ ...apiForm, apiKey: e.target.value })}
+                placeholder={config.apiKeyConfigured ? '변경 시에만 새 키 입력' : '발급받은 aid 키 입력'}
+                className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">도매꾹 회원 ID</label>
+              <input
+                value={apiForm.userId}
+                onChange={(e) => setApiForm({ ...apiForm, userId: e.target.value })}
+                placeholder="Private API 자동발주용 ID"
+                className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">
+                도매꾹 비밀번호 ({config.hasPassword ? '등록됨' : '미등록'})
+              </label>
+              <input
+                type="password"
+                value={apiForm.userPw}
+                onChange={(e) => setApiForm({ ...apiForm, userPw: e.target.value })}
+                placeholder={config.hasPassword ? '변경 시에만 입력' : 'Private API 세션 로그인용'}
+                className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Section 3: Coupang Wing */}
+        <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-extrabold text-slate-800">3. 쿠팡 윙 (WING Open API)</span>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-bold text-slate-700">
+              <input
+                type="checkbox"
+                checked={apiForm.coupangWingEnabled}
+                onChange={(e) => setApiForm({ ...apiForm, coupangWingEnabled: e.target.checked })}
+                className="h-4 w-4 accent-[#0F4C3A]"
+              />
+              <span>쿠팡 윙 연동 사용</span>
+            </label>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">Vendor ID (업체코드)</label>
+              <input
+                value={apiForm.coupangVendorId}
+                onChange={(e) => setApiForm({ ...apiForm, coupangVendorId: e.target.value })}
+                placeholder="예: A00185260"
+                className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">
+                Access Key ({config.coupangAccessKeyConfigured ? '등록됨' : '미등록'})
+              </label>
+              <input
+                type="password"
+                value={apiForm.coupangAccessKey}
+                onChange={(e) => setApiForm({ ...apiForm, coupangAccessKey: e.target.value })}
+                placeholder={config.coupangAccessKeyConfigured ? '변경 시에만 입력' : 'Access Key 입력'}
+                className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">
+                Secret Key ({config.coupangAccessKeyConfigured ? '등록됨' : '미등록'})
+              </label>
+              <input
+                type="password"
+                value={apiForm.coupangSecretKey}
+                onChange={(e) => setApiForm({ ...apiForm, coupangSecretKey: e.target.value })}
+                placeholder={config.coupangAccessKeyConfigured ? '변경 시에만 입력' : 'Secret Key 입력'}
+                className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">출고지 코드 (비우면 자동조회)</label>
+              <input
+                value={apiForm.coupangOutboundCode}
+                onChange={(e) => setApiForm({ ...apiForm, coupangOutboundCode: e.target.value })}
+                placeholder="자동 조회 또는 숫자코드"
+                className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">반품지 코드 (비우면 자동조회)</label>
+              <input
+                value={apiForm.coupangReturnCenterCode}
+                onChange={(e) => setApiForm({ ...apiForm, coupangReturnCenterCode: e.target.value })}
+                placeholder="자동 조회 또는 숫자코드"
+                className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs tabular-nums"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Section 4: Naver SmartStore */}
+        <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-extrabold text-slate-800">4. 네이버 스마트스토어 (커머스 API)</span>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-bold text-slate-700">
+              <input
+                type="checkbox"
+                checked={apiForm.naverSmartStoreEnabled}
+                onChange={(e) => setApiForm({ ...apiForm, naverSmartStoreEnabled: e.target.checked })}
+                className="h-4 w-4 accent-[#0F4C3A]"
+              />
+              <span>스마트스토어 연동 사용</span>
+            </label>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">
+                애플리케이션 ID / Client ID ({config.naverClientIdConfigured ? '등록됨' : '미등록'})
+              </label>
+              <input
+                type="password"
+                value={apiForm.naverClientId}
+                onChange={(e) => setApiForm({ ...apiForm, naverClientId: e.target.value })}
+                placeholder={config.naverClientIdConfigured ? '변경 시에만 새 Client ID 입력' : '커머스 API Client ID 입력'}
+                className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-600">
+                애플리케이션 시크릿 / Client Secret ({config.naverClientIdConfigured ? '등록됨' : '미등록'})
+              </label>
+              <input
+                type="password"
+                value={apiForm.naverClientSecret}
+                onChange={(e) => setApiForm({ ...apiForm, naverClientSecret: e.target.value })}
+                placeholder={config.naverClientIdConfigured ? '변경 시에만 새 Client Secret 입력' : '$2a$04$... 시크릿 입력'}
+                className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+              />
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-500">
+            24시간 클라우드 고정 IP 서버(35.212.218.148)와 현재 PC IP(211.119.114.227)가 허용 목록에 등록되어 있으면 저장 즉시 OAuth2 서명 토큰을 자동 검증합니다.
+          </p>
+        </div>
+      </form>
 
       {/* Business Seller Onboarding & API Key Checklist (Required Manual Legal Steps) */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
@@ -317,24 +745,30 @@ export function ManualsAndAdaptationTab({
               사업자 입점 및 API 키 발급 온보딩 체크리스트 (5대 소싱처 · 7대 판매채널)
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              본인인증(PASS)·사업자등록증·통신판매업신고증·정산계좌 제출이 필요한 공식 입점 링크입니다. 발급된 API 키를 아래 설정에 입력하면 즉시 실전 LIVE 자동화로 전환됩니다.
+              본인인증(PASS)·사업자등록증·통신판매업신고증·정산계좌 제출이 필요한 공식 입점 링크입니다. 발급된 API 키를 위 설정에 입력하면 즉시 실전 LIVE 자동화로 전환됩니다.
             </p>
           </div>
         </div>
         <div className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4 text-xs">
           {[
-            { name: '도매꾹·도매매 Open/Private API', status: config.apiKeyConfigured ? 'LIVE 연결' : '아이디 연결됨 (키발급 필요)', url: 'https://mobile.domeggook.com/APIs/gate', docs: '사업자전환 + Private 구매권한 + e-money 충전' },
-            { name: '오너클랜 B2B API', status: '사업자 가입 필요', url: 'https://ownerclan.com/V2/service/api-center-guest-view.php', docs: '사업자등록증 + GraphQL 토큰 발급' },
-            { name: '온채널 위탁 API', status: '사업자 가입 필요', url: 'https://www.onch3.co.kr/', docs: '사업자회원 승인 + 연동 API 키' },
-            { name: '도매토피아 · 젠트레이드', status: '사업자 가입 필요', url: 'https://www.dometopia.com/', docs: '사업자회원 + 도매 DB 연동 신청' },
-            { name: '쿠팡 윙 (WING Open API)', status: config.coupangAccessKeyConfigured ? 'LIVE 연결' : '키발급 필요', url: 'https://wing.coupang.com/', docs: '통신판매업신고증 + Access/Secret Key + 출고지/반품지 코드' },
-            { name: '네이버 스마트스토어 커머스 API', status: config.naverClientIdConfigured ? 'LIVE 연결' : '키발급 필요', url: 'https://apicenter.commerce.naver.com/', docs: '애플리케이션 발급 + 호출 서버 고정 IP 등록' },
-            { name: '11번가 · G마켓·옥션 ESM+', status: '입점·키발급 필요', url: 'https://www.esmplus.com/', docs: '셀러오피스 / ESM+ 2.0 Open API 인증키' },
-            { name: '카카오 톡스토어 · 롯데온', status: '입점·키발급 필요', url: 'https://store-sell.kakao.com/', docs: '카카오 비즈니스 채널 + 스토어 Open API 승인' },
+            { name: '도매꾹·도매매 Open/Private API', connected: config.apiKeyConfigured, status: config.apiKeyConfigured ? 'LIVE 연결' : '아이디 연결됨 (키발급 필요)', url: 'https://mobile.domeggook.com/APIs/gate', docs: '사업자전환 + Private 구매권한 + e-money 충전' },
+            { name: '오너클랜 B2B API', connected: false, status: '사업자 가입 필요', url: 'https://ownerclan.com/V2/service/api-center-guest-view.php', docs: '사업자등록증 + GraphQL 토큰 발급' },
+            { name: '온채널 위탁 API', connected: false, status: '사업자 가입 필요', url: 'https://www.onch3.co.kr/', docs: '사업자회원 승인 + 연동 API 키' },
+            { name: '도매토피아 · 젠트레이드', connected: false, status: '사업자 가입 필요', url: 'https://www.dometopia.com/', docs: '사업자회원 + 도매 DB 연동 신청' },
+            { name: '쿠팡 윙 (WING Open API)', connected: config.coupangAccessKeyConfigured, status: config.coupangAccessKeyConfigured ? 'LIVE 연결' : '키발급 필요', url: 'https://wing.coupang.com/', docs: '통신판매업신고증 + Access/Secret Key + 출고지/반품지 코드' },
+            { name: '네이버 스마트스토어 커머스 API', connected: config.naverClientIdConfigured, status: config.naverClientIdConfigured ? 'LIVE 연결' : '키발급 필요', url: 'https://apicenter.commerce.naver.com/', docs: '애플리케이션 발급 + 호출 서버 고정 IP 등록' },
+            { name: '11번가 · G마켓·옥션 ESM+', connected: false, status: '입점·키발급 필요', url: 'https://www.esmplus.com/', docs: '셀러오피스 / ESM+ 2.0 Open API 인증키' },
+            { name: '카카오 톡스토어 · 롯데온', connected: false, status: '입점·키발급 필요', url: 'https://store-sell.kakao.com/', docs: '카카오 비즈니스 채널 + 스토어 Open API 승인' },
           ].map((item) => (
             <div key={item.name} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
               <div className="font-extrabold text-slate-900">{item.name}</div>
-              <div className="mt-1 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+              <div
+                className={`mt-1 inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                  item.connected
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-amber-100 text-amber-900'
+                }`}
+              >
                 {item.status}
               </div>
               <p className="mt-1.5 text-[11px] text-slate-600">{item.docs}</p>
@@ -350,110 +784,8 @@ export function ManualsAndAdaptationTab({
           ))}
         </div>
       </section>
-
-      {/* Live API Credentials & Cloudflare Pages Online Deployment Config */}
-      <form
-        onSubmit={saveIntegrations}
-        className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4"
-      >
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <KeyRound className="h-4 w-4 text-[#0F4C3A]" />
-            <h3 className="text-sm font-extrabold text-slate-900">
-              실전 LIVE API 연동 설정 (도매꾹·도매매 / 쿠팡 윙 / 네이버 스마트스토어)
-            </h3>
-          </div>
-          <button
-            type="submit"
-            className="btn-press h-10 rounded-xl bg-[#0F4C3A] px-4 text-xs font-extrabold text-white hover:bg-[#0B3B2D]"
-          >
-            API 연동 저장 및 헬스체크
-          </button>
-        </div>
-
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <div>
-            <label className="mb-1 block text-[11px] font-bold text-slate-600">실행 모드</label>
-            <select
-              value={apiForm.mode}
-              onChange={(e) => setApiForm({ ...apiForm, mode: e.target.value as 'SANDBOX' | 'LIVE' })}
-              className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
-            >
-              <option value="SANDBOX">SANDBOX (내장 실전 시뮬레이터)</option>
-              <option value="LIVE">LIVE (실제 도매꾹·쿠팡·스마트스토어 API)</option>
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] font-bold text-slate-600">
-              도매꾹 Open API Key ({config.apiKeyConfigured ? '등록됨' : '미등록'})
-            </label>
-            <input
-              type="password"
-              value={apiForm.apiKey}
-              onChange={(e) => setApiForm({ ...apiForm, apiKey: e.target.value })}
-              placeholder="새 키 입력 시에만 변경"
-              className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] font-bold text-slate-600">도매꾹 회원 ID</label>
-            <input
-              value={apiForm.userId}
-              onChange={(e) => setApiForm({ ...apiForm, userId: e.target.value })}
-              placeholder="Private API 자동발주용"
-              className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] font-bold text-slate-600">
-              오토파일럿 실행 주기 (초)
-            </label>
-            <input
-              type="number"
-              min={10}
-              value={apiForm.autopilotIntervalSec}
-              onChange={(e) => setApiForm({ ...apiForm, autopilotIntervalSec: Number(e.target.value) })}
-              className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs tabular-nums"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] font-bold text-slate-600">쿠팡 윙 Vendor ID</label>
-            <input
-              value={apiForm.coupangVendorId}
-              onChange={(e) => setApiForm({ ...apiForm, coupangVendorId: e.target.value })}
-              className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] font-bold text-slate-600">쿠팡 출고지 코드</label>
-            <input
-              value={apiForm.coupangOutboundCode}
-              onChange={(e) => setApiForm({ ...apiForm, coupangOutboundCode: e.target.value })}
-              className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] font-bold text-slate-600">쿠팡 반품지 코드</label>
-            <input
-              value={apiForm.coupangReturnCenterCode}
-              onChange={(e) => setApiForm({ ...apiForm, coupangReturnCenterCode: e.target.value })}
-              className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] font-bold text-slate-600">
-              쿠팡 Access Key ({config.coupangAccessKeyConfigured ? '등록됨' : '미등록'})
-            </label>
-            <input
-              type="password"
-              value={apiForm.coupangAccessKey}
-              onChange={(e) => setApiForm({ ...apiForm, coupangAccessKey: e.target.value })}
-              placeholder="HMAC-SHA256 서명용"
-              className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
-            />
-          </div>
-        </div>
-      </form>
+        </>
+      )}
     </div>
   );
 }

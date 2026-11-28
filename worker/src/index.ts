@@ -103,6 +103,8 @@ interface WorkerEnv {
   COUPANG_VENDOR_ID?: string;
   COUPANG_ACCESS_KEY?: string;
   COUPANG_SECRET_KEY?: string;
+  COUPANG_OUTBOUND_CODE?: string;
+  COUPANG_RETURN_CENTER_CODE?: string;
   NAVER_CLIENT_ID?: string;
   NAVER_CLIENT_SECRET?: string;
 }
@@ -184,6 +186,8 @@ async function getConfig(db: D1Database, env: WorkerEnv): Promise<PlatformIntegr
       naverClientIdConfigured: envNaver,
       userId: stored.userId || env.DOMEGGOOK_USER_ID || 'jinni2k',
       coupangVendorId: stored.coupangVendorId || env.COUPANG_VENDOR_ID || '',
+      coupangOutboundCode: stored.coupangOutboundCode || env.COUPANG_OUTBOUND_CODE || '',
+      coupangReturnCenterCode: stored.coupangReturnCenterCode || env.COUPANG_RETURN_CENTER_CODE || '',
     };
   }
   const now = new Date().toISOString();

@@ -750,11 +750,53 @@ export function createApp(options?: {
 
   app.get('/api/admin/integrations', requireAdmin, async (_req, res) => {
     const config = db.getIntegrationConfig();
-    const [health, naverHealth] = await Promise.all([
+    const [health, coupangHealth, naverHealth] = await Promise.all([
       domeggook.healthCheck(autopilot.getDomeggookCredentials()),
+      channels.checkCoupangHealth(autopilot.getCoupangCredentials()),
       channels.checkNaverHealth(autopilot.getNaverCredentials()),
     ]);
-    res.json({ config, health, naverHealth, suppliers: autopilot.getSupplierDirectory() });
+    res.json({
+      config,
+      health,
+      coupangHealth,
+      naverHealth,
+      suppliers: autopilot.getSupplierDirectory(),
+    });
+  });
+
+  app.post('/api/admin/integrations/test', requireAdmin, async (_req, res, next) => {
+    try {
+      const cfg = db.getIntegrationConfig();
+      const [health, coupangHealth, naverHealth] = await Promise.all([
+        domeggook.healthCheck(autopilot.getDomeggookCredentials()),
+        channels.checkCoupangHealth(autopilot.getCoupangCredentials()),
+        channels.checkNaverHealth(autopilot.getNaverCredentials()),
+      ]);
+      // Auto-populate real Coupang outbound/return codes if still blank or placeholder
+      if (coupangHealth.ok) {
+        let updated = false;
+        if (
+          coupangHealth.defaultOutboundCode &&
+          (!cfg.coupangOutboundCode || cfg.coupangOutboundCode === 'OUT-KR-SEOUL-01')
+        ) {
+          cfg.coupangOutboundCode = coupangHealth.defaultOutboundCode;
+          updated = true;
+        }
+        if (
+          coupangHealth.defaultReturnCenterCode &&
+          (!cfg.coupangReturnCenterCode || cfg.coupangReturnCenterCode === 'RET-KR-SEOUL-01')
+        ) {
+          cfg.coupangReturnCenterCode = coupangHealth.defaultReturnCenterCode;
+          updated = true;
+        }
+        if (updated) {
+          db.saveIntegrationConfig(cfg);
+        }
+      }
+      res.json({ config: cfg, health, coupangHealth, naverHealth });
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.put('/api/admin/integrations', requireAdmin, async (req, res, next) => {
@@ -804,7 +846,29 @@ export function createApp(options?: {
       }
 
       db.saveSecrets(secrets);
-      const health = await domeggook.healthCheck(autopilot.getDomeggookCredentials());
+      db.saveIntegrationConfig(cfg);
+
+      const [health, coupangHealth, naverHealth] = await Promise.all([
+        domeggook.healthCheck(autopilot.getDomeggookCredentials()),
+        channels.checkCoupangHealth(autopilot.getCoupangCredentials()),
+        channels.checkNaverHealth(autopilot.getNaverCredentials()),
+      ]);
+
+      if (coupangHealth.ok) {
+        if (
+          coupangHealth.defaultOutboundCode &&
+          (!cfg.coupangOutboundCode || cfg.coupangOutboundCode === 'OUT-KR-SEOUL-01')
+        ) {
+          cfg.coupangOutboundCode = coupangHealth.defaultOutboundCode;
+        }
+        if (
+          coupangHealth.defaultReturnCenterCode &&
+          (!cfg.coupangReturnCenterCode || cfg.coupangReturnCenterCode === 'RET-KR-SEOUL-01')
+        ) {
+          cfg.coupangReturnCenterCode = coupangHealth.defaultReturnCenterCode;
+        }
+      }
+
       cfg.lastHealthCheckAt = new Date().toISOString();
       cfg.lastHealthStatus = health.ok ? 'OK' : 'DEGRADED';
       db.saveIntegrationConfig(cfg);
@@ -815,7 +879,7 @@ export function createApp(options?: {
         autopilot.stopScheduler();
       }
 
-      res.json({ config: cfg, health });
+      res.json({ config: cfg, health, coupangHealth, naverHealth });
     } catch (err) {
       next(err);
     }

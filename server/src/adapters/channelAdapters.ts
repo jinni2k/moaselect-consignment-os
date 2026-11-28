@@ -9,6 +9,11 @@ import {
   registerNaverSmartStoreProductLive,
   type NaverCommerceHealthResult,
 } from './naverCommerceApi.js';
+import {
+  buildCoupangWingHmacAuthorization,
+  checkCoupangWingHealth,
+  type CoupangWingHealthResult,
+} from './coupangWingApi.js';
 
 export interface CoupangWingCredentials {
   mode: AdapterMode;
@@ -167,6 +172,27 @@ export function buildNaverSmartStorePayload(
 }
 
 export class MarketplaceChannelAdapter {
+  public async checkCoupangHealth(
+    creds: CoupangWingCredentials,
+  ): Promise<CoupangWingHealthResult> {
+    if (
+      !creds.enabled ||
+      !creds.vendorId.trim() ||
+      !creds.accessKey.trim() ||
+      !creds.secretKey.trim()
+    ) {
+      return {
+        ok: false,
+        message: '쿠팡 윙 Open API 키 미등록(SANDBOX)',
+      };
+    }
+    return checkCoupangWingHealth({
+      vendorId: creds.vendorId,
+      accessKey: creds.accessKey,
+      secretKey: creds.secretKey,
+    });
+  }
+
   public async syncCoupangWingProduct(
     product: StoreProduct,
     plan: ChannelListingPlan,
@@ -191,8 +217,8 @@ export class MarketplaceChannelAdapter {
     }
 
     if (creds.mode === 'LIVE' && creds.enabled && creds.accessKey && creds.secretKey) {
-      const path = '/v2/providers/seller_api/apis/v1/marketplace/products';
-      const authHeader = buildCoupangHmacHeader({
+      const path = '/v2/providers/seller_api/apis/api/v1/marketplace/seller-products';
+      const authHeader = buildCoupangWingHmacAuthorization({
         method: 'POST',
         path,
         query: '',

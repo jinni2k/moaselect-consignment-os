@@ -217,6 +217,18 @@ export class ConsignmentDatabase {
         existingCfg.hasPassword = true;
         changed = true;
       }
+      if (process.env.COUPANG_VENDOR_ID && (!existingCfg.coupangVendorId || existingCfg.coupangVendorId === 'A00881234')) {
+        existingCfg.coupangVendorId = process.env.COUPANG_VENDOR_ID.trim();
+        changed = true;
+      }
+      if (process.env.COUPANG_OUTBOUND_CODE && (!existingCfg.coupangOutboundCode || existingCfg.coupangOutboundCode === 'OUT-KR-SEOUL-01')) {
+        existingCfg.coupangOutboundCode = process.env.COUPANG_OUTBOUND_CODE.trim();
+        changed = true;
+      }
+      if (process.env.COUPANG_RETURN_CENTER_CODE && (!existingCfg.coupangReturnCenterCode || existingCfg.coupangReturnCenterCode === 'RET-KR-SEOUL-01')) {
+        existingCfg.coupangReturnCenterCode = process.env.COUPANG_RETURN_CENTER_CODE.trim();
+        changed = true;
+      }
       if (process.env.COUPANG_ACCESS_KEY && !existingSecrets.coupangAccessKey) {
         existingSecrets.coupangAccessKey = process.env.COUPANG_ACCESS_KEY.trim();
         existingCfg.coupangAccessKeyConfigured = true;
