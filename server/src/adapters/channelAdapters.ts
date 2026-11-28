@@ -3,16 +3,34 @@ import {
   NAVER_LEAF_CATEGORY_IDS,
   type AdapterMode,
   type ChannelListingPlan,
+  type ChannelUploadMode,
   type StoreProduct,
 } from '../../../shared/src/index.js';
 import {
   checkNaverCommerceHealth,
+  confirmNaverProductOrders,
+  dispatchNaverProductOrders,
+  fetchNaverChangedOrders,
+  fetchNaverSellerSummary,
+  mapKoreanCourierToNaverCode,
   registerNaverSmartStoreProductLive,
   type NaverCommerceHealthResult,
+  type NaverOrdersPollResult,
 } from './naverCommerceApi.js';
 import {
+  acknowledgeCoupangOrdersheets,
   buildCoupangWingHmacAuthorization,
   checkCoupangWingHealth,
+  createCoupangSellerProduct,
+  fetchCoupangCategoryMeta,
+  fetchCoupangOrdersheets,
+  getCoupangSellerProduct,
+  mapKoreanCourierToCoupangCode,
+  predictCoupangCategory,
+  uploadCoupangInvoices,
+  type CoupangCategoryMeta,
+  type CoupangOrdersheetPollResult,
+  type CoupangShippingPlaceSummary,
   type CoupangWingHealthResult,
 } from './coupangWingApi.js';
 
@@ -38,6 +56,19 @@ export interface NaverSmartStoreCredentials {
   asContactPhone?: string;
 }
 
+export interface ChannelSyncItemResult {
+  synced: boolean;
+  externalProductId: string | null;
+  originProductNo?: string | null;
+  externalProductUrl?: string | null;
+  externalStatus?: string | null;
+  displayStatus?: string | null;
+  uploadMode: ChannelUploadMode;
+  mode: AdapterMode;
+  payload: Record<string, unknown>;
+  message: string;
+}
+
 export function buildCoupangHmacHeader(params: {
   method: string;
   path: string;
@@ -60,150 +91,379 @@ export function buildCoupangHmacHeader(params: {
   return `CEA algorithm=HmacSHA256, access-key=${params.accessKey}, signed-date=${signedDate}, signature=${signature}`;
 }
 
+function roundToTen(krw: number): number {
+  return Math.max(100, Math.round(krw / 10) * 10);
+}
+
+function buildCoupangItemAttributes(
+  optName: string,
+  optIdx: number,
+  categoryMeta?: CoupangCategoryMeta | null,
+): Array<Record<string, unknown>> {
+  if (!categoryMeta || categoryMeta.attributes.length === 0) {
+    return [
+      {
+        attributeTypeName: '옵션',
+        attributeValueName: optName || '기본',
+      },
+    ];
+  }
+
+  const mandatory = categoryMeta.attributes.filter(
+    (a) => a.required === 'MANDATORY' || a.exposed === 'EXPOSED',
+  );
+  const targets = mandatory.length > 0 ? mandatory : categoryMeta.attributes.slice(0, 1);
+  const cleanOpt = (optName || '기본').replace(/\s+/g, ' ').trim().slice(0, 30);
+
+  return targets.map((attr) => {
+    const typeName = attr.attributeTypeName;
+    if (attr.dataType === 'NUMBER') {
+      const unit = attr.basicUnit && attr.basicUnit !== '없음' ? attr.basicUnit : (attr.usableUnits[0] ?? '개');
+      const numVal = optIdx === 0 ? 1 : 1;
+      return {
+        attributeTypeName: typeName,
+        attributeValueName: `${numVal}${unit === '없음' ? '' : unit}`,
+      };
+    }
+    if (attr.attributeValues.length > 0) {
+      const picked =
+        attr.attributeValues[optIdx % attr.attributeValues.length]?.attributeValueName ||
+        attr.attributeValues[0]!.attributeValueName;
+      return {
+        attributeTypeName: typeName,
+        attributeValueName: picked,
+      };
+    }
+    if (/색상|컬러|옵션|모델|규격|사이즈|크기|종류|타입/.test(typeName)) {
+      return {
+        attributeTypeName: typeName,
+        attributeValueName: cleanOpt,
+      };
+    }
+    return {
+      attributeTypeName: typeName,
+      attributeValueName: optIdx === 0 ? cleanOpt : `${cleanOpt} (${optIdx + 1})`,
+    };
+  });
+}
+
+function buildCoupangItemNotices(
+  product: StoreProduct,
+  asPhone: string,
+  categoryMeta?: CoupangCategoryMeta | null,
+): Array<{ noticeCategoryName: string; noticeCategoryDetailName: string; content: string }> {
+  const resolveDetailValue = (detailName: string): string => {
+    if (/품명|모델/.test(detailName)) return `${product.title.slice(0, 80)} (MS-${product.supplierItemNo})`;
+    if (/KC|인증|허가/.test(detailName)) return product.kcCertNumber ?? '해당없음';
+    if (/제조국|원산지/.test(detailName)) return product.originCountry || '상세설명 참조';
+    if (/제조자|수입자/.test(detailName)) return product.supplierName || '모아셀렉트 협력공급사';
+    if (/전화번호|A\/S|소비자상담/.test(detailName)) {
+      return asPhone ? `모아셀렉트 고객센터 (${asPhone})` : '모아셀렉트 고객센터 (상세설명 참조)';
+    }
+    if (/품질보증/.test(detailName)) return '관련 법령 및 소비자분쟁해결기준에 따름';
+    if (/출시년월/.test(detailName)) return '2026-11';
+    return '상세설명 참조';
+  };
+
+  if (categoryMeta && categoryMeta.noticeCategories.length > 0) {
+    const preferred =
+      categoryMeta.noticeCategories.find((nc) => nc.noticeCategoryName === '기타 재화') ??
+      categoryMeta.noticeCategories[0]!;
+    return preferred.noticeCategoryDetailNames.map((d) => ({
+      noticeCategoryName: preferred.noticeCategoryName,
+      noticeCategoryDetailName: d.noticeCategoryDetailName,
+      content: resolveDetailValue(d.noticeCategoryDetailName),
+    }));
+  }
+
+  return [
+    { noticeCategoryName: '기타 재화', noticeCategoryDetailName: '품명 및 모델명', content: resolveDetailValue('품명 및 모델명') },
+    { noticeCategoryName: '기타 재화', noticeCategoryDetailName: '인증/허가 사항', content: resolveDetailValue('인증/허가 사항') },
+    { noticeCategoryName: '기타 재화', noticeCategoryDetailName: '제조국(원산지)', content: resolveDetailValue('제조국(원산지)') },
+    { noticeCategoryName: '기타 재화', noticeCategoryDetailName: '제조자(수입자)', content: resolveDetailValue('제조자(수입자)') },
+    { noticeCategoryName: '기타 재화', noticeCategoryDetailName: '소비자상담 관련 전화번호', content: resolveDetailValue('소비자상담 관련 전화번호') },
+  ];
+}
+
 export function buildCoupangWingProductPayload(
   product: StoreProduct,
   plan: ChannelListingPlan,
   creds: CoupangWingCredentials,
+  options?: {
+    uploadMode?: ChannelUploadMode;
+    returnCenter?: CoupangShippingPlaceSummary;
+    displayCategoryCodeOverride?: number;
+    categoryMeta?: CoupangCategoryMeta | null;
+  },
 ): Record<string, unknown> {
-  const deliveryChargeType = plan.customerShippingFeeKrw === 0 ? 'FREE' : 'CONDITIONAL_FREE';
+  const uploadMode: ChannelUploadMode = options?.uploadMode ?? 'DRY_RUN';
+  const requested = uploadMode === 'LIVE_PUBLIC';
+  const isFree = plan.customerShippingFeeKrw === 0;
+  const deliveryChargeType = isFree ? 'FREE' : 'CONDITIONAL_FREE';
   const outboundNum = Number(creds.outboundShippingPlaceCode);
-  const asPhone = creds.asContactPhone?.trim() || process.env.SELLER_CS_PHONE?.trim() || '';
-  return {
-    displayCategoryCode: Number(plan.displayCategoryCode) || 77832,
-    sellerProductName: product.title,
+  const ret = options?.returnCenter;
+  const asPhone =
+    creds.asContactPhone?.trim() ||
+    process.env.SELLER_CS_PHONE?.trim() ||
+    ret?.companyContactNumber?.trim() ||
+    '';
+  const vendorUserId =
+    creds.vendorUserId?.trim() ||
+    process.env.COUPANG_VENDOR_USER_ID?.trim() ||
+    process.env.DOMEGGOOK_USER_ID?.trim() ||
+    creds.vendorId ||
+    '';
+  const displayCategoryCode =
+    options?.displayCategoryCodeOverride || Number(plan.displayCategoryCode) || 77832;
+  const safeTitle = product.title.slice(0, 100);
+  const rawOptions =
+    product.options.length > 0
+      ? product.options
+      : [
+          {
+            optionCode: 'STD',
+            optionName: '단품',
+            supplyDeltaKrw: 0,
+            sellingDeltaKrw: 0,
+            stockQty: Math.max(1, product.stockQty),
+            active: true,
+          },
+        ];
+
+  const activeOpts = rawOptions.filter((o) => o.active && o.stockQty > 0);
+  const chosenOpts = (activeOpts.length > 0 ? activeOpts : rawOptions).slice(0, 10);
+
+  const supportsNotRequiredCert =
+    !options?.categoryMeta ||
+    options.categoryMeta.certifications.some((c) => c.certificationType === 'NOT_REQUIRED');
+
+  const certifications = product.kcCertNumber
+    ? [{ certificationType: 'KC_SAFETY', certificationCode: product.kcCertNumber }]
+    : supportsNotRequiredCert
+      ? [{ certificationType: 'NOT_REQUIRED', certificationCode: '' }]
+      : [];
+
+  const notices = buildCoupangItemNotices(product, asPhone, options?.categoryMeta);
+
+  const payload: Record<string, unknown> = {
+    displayCategoryCode,
+    sellerProductName: safeTitle,
     vendorId: creds.vendorId || '',
-    vendorUserId: creds.vendorUserId || creds.vendorId || '',
+    vendorUserId,
     saleStartedAt: new Date().toISOString().slice(0, 19),
     saleEndedAt: '2099-01-01T23:59:59',
+    generalProductName: safeTitle,
+    productGroup: product.categoryName || '생활용품',
     brand: '모아셀렉트',
+    manufacturer: product.supplierName || '모아셀렉트 협력공급사',
     deliveryMethod: 'SEQUENCIAL',
     deliveryCompanyCode: 'CJGLS',
     deliveryChargeType,
-    deliveryCharge: plan.customerShippingFeeKrw,
-    freeShipOverAmount: 50000,
+    deliveryCharge: isFree ? 0 : plan.customerShippingFeeKrw,
+    freeShipOverAmount: isFree ? 0 : 50000,
     deliveryChargeOnReturn: product.returnShippingFeeKrw,
     remoteAreaDeliverable: 'Y',
     unionDeliveryType: product.canMergeShipping ? 'UNION_DELIVERY' : 'NOT_UNION_DELIVERY',
-    outboundShippingPlaceCode: Number.isFinite(outboundNum) && outboundNum > 0 ? outboundNum : creds.outboundShippingPlaceCode,
-    returnCenterCode: creds.returnCenterCode || '',
+    outboundShippingPlaceCode:
+      Number.isFinite(outboundNum) && outboundNum > 0
+        ? outboundNum
+        : creds.outboundShippingPlaceCode,
+    returnCenterCode: creds.returnCenterCode || ret?.code || '',
+    returnChargeName: ret?.name || '판매자',
+    companyContactNumber: ret?.companyContactNumber || asPhone,
+    returnZipCode: ret?.zipCode || '',
+    returnAddress: ret?.address || '',
+    returnAddressDetail: ret?.addressDetail || '',
     returnCharge: product.returnShippingFeeKrw,
     afterServiceInformation: '모아셀렉트 자동화 고객센터 (24시간 SLA 응답)',
     afterServiceContactNumber: asPhone,
-    items: product.options.map((opt) => ({
-      itemName: opt.optionName,
-      originalPrice: Math.max(plan.recommendedSellingPriceKrw + opt.sellingDeltaKrw, product.marketReferencePriceKrw),
-      salePrice: plan.recommendedSellingPriceKrw + opt.sellingDeltaKrw,
-      maximumBuyCount: opt.stockQty,
-      maximumBuyForPerson: 10,
-      outboundShippingTimeDay: Math.max(1, Math.ceil(product.avgDispatchDays)),
-      unitCount: 1,
-      adultOnly: 'EVERYONE',
-      taxType: 'TAX',
-      parallelImported: 'NOT_PARALLEL_IMPORTED',
-      overseasPurchased: 'NOT_OVERSEAS_PURCHASED',
-      externalVendorSku: `${product.catalogCode}-${opt.optionCode}`,
-      modelNo: `MS-${product.supplierItemNo}`,
-      barcode: '',
-      emptyBarcode: true,
-      emptyBarcodeReason: '위탁판매 자체관리 상품으로 바코드 미부여',
-      attributes: [
-        {
-          attributeTypeName: '옵션',
-          attributeValueName: opt.optionName,
-        },
-      ],
-      certifications: product.kcCertNumber
-        ? [{ certificationType: 'KC_SAFETY', certificationCode: product.kcCertNumber }]
-        : [{ certificationType: 'NOT_REQUIRED', certificationCode: '' }],
-      images: [
-        {
-          imageOrder: 0,
-          imageType: 'REPRESENTATION',
-          vendorPath: product.thumbnailUrl,
-        },
-      ],
-      contents: [
-        {
-          contentsType: 'TEXT',
-          contentDetails: [{ content: `${product.description}\n\n${product.legalNotice}`, detailType: 'TEXT' }],
-        },
-      ],
-      notices: [
-        { noticeCategoryName: '기타 재화', noticeCategoryDetailName: '품명 및 모델명', content: product.title },
-        { noticeCategoryName: '기타 재화', noticeCategoryDetailName: 'KC 인증정보', content: product.kcCertNumber ?? '해당없음' },
-        { noticeCategoryName: '기타 재화', noticeCategoryDetailName: '제조국(원산지)', content: product.originCountry },
-        { noticeCategoryName: '기타 재화', noticeCategoryDetailName: '제조자(수입자)', content: product.supplierName },
-        { noticeCategoryName: '기타 재화', noticeCategoryDetailName: 'A/S 책임자와 전화번호', content: asPhone ? `모아셀렉트 고객센터 (${asPhone})` : '모아셀렉트 고객센터 (1:1 문의)' },
-      ],
-    })),
+    requested,
+    items: chosenOpts.map((opt, idx) => {
+      const salePrice = roundToTen(plan.recommendedSellingPriceKrw + opt.sellingDeltaKrw);
+      const originalPrice = roundToTen(
+        Math.max(salePrice, product.marketReferencePriceKrw + opt.sellingDeltaKrw),
+      );
+      return {
+        itemName: opt.optionName.slice(0, 100),
+        originalPrice,
+        salePrice,
+        maximumBuyCount: Math.min(99999, Math.max(1, opt.stockQty)),
+        maximumBuyForPerson: 10,
+        maximumBuyForPersonPeriod: 1,
+        outboundShippingTimeDay: Math.max(1, Math.ceil(product.avgDispatchDays)),
+        unitCount: 1,
+        adultOnly: 'EVERYONE',
+        taxType: 'TAX',
+        parallelImported: 'NOT_PARALLEL_IMPORTED',
+        overseasPurchased: 'NOT_OVERSEAS_PURCHASED',
+        pccNeeded: false,
+        offerCondition: 'NEW',
+        isAutoGenerated: false,
+        externalVendorSku: `${product.catalogCode}-${opt.optionCode}`.replace(/\s+/g, ''),
+        modelNo: `MS-${product.supplierItemNo}`,
+        barcode: '',
+        emptyBarcode: true,
+        emptyBarcodeReason: '위탁판매 자체관리 상품으로 바코드 미부여',
+        searchTags: product.keywords.filter(Boolean).slice(0, 10),
+        attributes: buildCoupangItemAttributes(opt.optionName, idx, options?.categoryMeta),
+        certifications,
+        images: [
+          {
+            imageOrder: 0,
+            imageType: 'REPRESENTATION',
+            vendorPath: product.thumbnailUrl,
+          },
+        ],
+        contents: [
+          {
+            contentsType: 'TEXT',
+            contentDetails: [
+              {
+                content: `${product.description}\n\n${product.legalNotice}`,
+                detailType: 'TEXT',
+              },
+            ],
+          },
+        ],
+        notices,
+      };
+    }),
   };
+
+  return payload;
 }
 
 export function buildNaverSmartStorePayload(
   product: StoreProduct,
   plan: ChannelListingPlan,
   creds?: Partial<NaverSmartStoreCredentials>,
+  options?: { uploadMode?: ChannelUploadMode },
 ): Record<string, unknown> {
+  const uploadMode: ChannelUploadMode = options?.uploadMode ?? 'DRY_RUN';
+  const isPrivateDraft = uploadMode === 'PRIVATE_DRAFT';
   const numericCat = /^\d{6,12}$/.test(plan.displayCategoryCode)
     ? plan.displayCategoryCode
     : (NAVER_LEAF_CATEGORY_IDS[product.categoryName] ?? '50004540');
   const asPhone = creds?.asContactPhone?.trim() || process.env.SELLER_CS_PHONE?.trim() || '';
+  const asPhoneDigits = asPhone.replace(/\D/g, '') || asPhone;
+  const safeTitle = product.title.slice(0, 100);
+  const salePrice = roundToTen(plan.recommendedSellingPriceKrw);
+  const isKoreaOrigin =
+    product.originCountry.includes('대한민국') ||
+    product.originCountry.includes('한국') ||
+    product.originCountry.includes('국산');
+
   const claimDeliveryInfo: Record<string, unknown> = {
+    returnDeliveryCompanyPriorityType: 'PRIMARY',
     returnDeliveryFee: product.returnShippingFeeKrw,
     exchangeDeliveryFee: product.returnShippingFeeKrw * 2,
   };
   if (creds?.releaseAddressBookNo) {
-    claimDeliveryInfo.releaseAddressBookNo = creds.releaseAddressBookNo;
+    claimDeliveryInfo.shippingAddressId = creds.releaseAddressBookNo;
   }
   if (creds?.returnAddressBookNo) {
-    claimDeliveryInfo.returnAddressBookNo = creds.returnAddressBookNo;
+    claimDeliveryInfo.returnAddressId = creds.returnAddressBookNo;
   }
+
+  const deliveryFee: Record<string, unknown> =
+    plan.customerShippingFeeKrw === 0
+      ? { deliveryFeeType: 'FREE' }
+      : {
+          deliveryFeeType: 'CONDITIONAL_FREE',
+          baseFee: plan.customerShippingFeeKrw,
+          freeConditionalAmount: 50000,
+          deliveryFeePayType: 'PREPAID',
+        };
+
+  const statusType = isPrivateDraft
+    ? 'WAIT'
+    : product.status === 'PUBLISHED'
+      ? 'SALE'
+      : 'SUSPENSION';
+  const channelProductDisplayStatusType = isPrivateDraft
+    ? 'SUSPENSION'
+    : product.status === 'PUBLISHED'
+      ? 'ON'
+      : 'SUSPENSION';
+  const naverShoppingRegistration = !isPrivateDraft;
+
+  const detailAttribute: Record<string, unknown> = {
+    afterServiceInfo: {
+      afterServiceTelephoneNumber: asPhone,
+      afterServiceGuideContent: '24시간 자동 CS 및 반품·교환 원클릭 처리',
+    },
+    originAreaInfo: isKoreaOrigin
+      ? {
+          originAreaCode: '00',
+          content: '국산',
+          plural: false,
+        }
+      : {
+          originAreaCode: '03',
+          content: '상세설명에 표시',
+          plural: false,
+        },
+    productInfoProvidedNotice: {
+      productInfoProvidedNoticeType: 'ETC',
+      etc: {
+        returnCostReason: '상품 상세정보에 별도 표기',
+        noRefundReason: '상품 상세정보에 별도 표기',
+        qualityAssuranceStandard: '관련 법령 및 소비자분쟁해결기준에 따름',
+        compensationProcedure: '관련 법령 및 소비자분쟁해결기준에 따름',
+        troubleShootingContents: '모아셀렉트 고객센터 1:1 문의',
+        itemName: safeTitle,
+        modelName: `MS-${product.supplierItemNo}`,
+        certificateDetails: product.kcCertNumber ?? '해당없음',
+        manufacturer: product.supplierName || '모아셀렉트 협력공급사',
+        customerServicePhoneNumber: asPhoneDigits,
+      },
+    },
+    minorPurchasable: true,
+  };
+
+  if (product.options.length > 1) {
+    detailAttribute.optionInfo = {
+      optionCombinationSortType: 'CREATE',
+      optionCombinationGroupNames: {
+        optionGroupName1: '옵션',
+      },
+      optionCombinations: product.options.slice(0, 20).map((o) => ({
+        optionName1: o.optionName.slice(0, 25),
+        stockQuantity: Math.max(0, o.stockQty),
+        price: roundToTen(Math.max(0, o.sellingDeltaKrw)) - (o.sellingDeltaKrw === 0 ? 100 : 0),
+        sellerManagerCode: `${product.catalogCode}-${o.optionCode}`.replace(/\s+/g, ''),
+        usable: o.active,
+      })),
+      useStockManagement: true,
+    };
+  }
+
   return {
     originProduct: {
-      statusType: product.status === 'PUBLISHED' ? 'SALE' : 'SUSPENSION',
+      statusType,
       saleType: 'NEW',
       leafCategoryId: numericCat,
-      name: product.title,
+      name: safeTitle,
       detailContent: `${product.description}\n\n${product.legalNotice}`,
       images: {
         representativeImage: { url: product.thumbnailUrl },
       },
-      salePrice: plan.recommendedSellingPriceKrw,
-      stockQuantity: product.stockQty,
+      salePrice,
+      stockQuantity: Math.max(1, product.stockQty),
       deliveryInfo: {
         deliveryType: 'DELIVERY',
         deliveryAttributeType: 'NORMAL',
         deliveryCompany: 'CJGLS',
-        deliveryFee: {
-          deliveryFeeType: plan.customerShippingFeeKrw === 0 ? 'FREE' : 'CONDITIONAL_FREE',
-          baseFee: plan.customerShippingFeeKrw,
-          freeConditionalAmount: 50000,
-        },
+        deliveryFee,
         claimDeliveryInfo,
       },
-      detailAttribute: {
-        afterServiceInfo: {
-          afterServiceTelephoneNumber: asPhone,
-          afterServiceGuideContent: '24시간 자동 CS 및 반품·교환 원클릭 처리',
-        },
-        originAreaInfo: {
-          originAreaCode: product.originCountry.includes('대한민국') || product.originCountry.includes('국산') ? '00' : '02',
-          content: product.originCountry,
-        },
-        optionInfo: {
-          optionCombinations: product.options.map((o) => ({
-            optionName1: o.optionName,
-            stockQuantity: o.stockQty,
-            price: o.sellingDeltaKrw,
-            sellerManagerCode: `${product.catalogCode}-${o.optionCode}`,
-            usable: o.active,
-          })),
-        },
-      },
+      detailAttribute,
     },
     smartstoreChannelProduct: {
-      naverShoppingRegistration: true,
-      channelProductDisplayStatusType: 'ON',
+      channelProductName: safeTitle,
+      storeKeepExclusiveProduct: false,
+      naverShoppingRegistration,
+      channelProductDisplayStatusType,
     },
   };
 }
@@ -234,72 +494,129 @@ export class MarketplaceChannelAdapter {
     product: StoreProduct,
     plan: ChannelListingPlan,
     creds: CoupangWingCredentials,
-    options?: { publishLive?: boolean },
-  ): Promise<{
-    synced: boolean;
-    externalProductId: string | null;
-    mode: AdapterMode;
-    payload: Record<string, unknown>;
-    message: string;
-  }> {
-    const payload = buildCoupangWingProductPayload(product, plan, creds);
+    options?: { publishLive?: boolean; uploadMode?: ChannelUploadMode },
+  ): Promise<ChannelSyncItemResult> {
+    const uploadMode: ChannelUploadMode =
+      options?.uploadMode ?? (options?.publishLive ? 'LIVE_PUBLIC' : 'DRY_RUN');
 
     if (plan.status !== 'SYNCED') {
+      const payload = buildCoupangWingProductPayload(product, plan, creds, { uploadMode });
       return {
         synced: false,
         externalProductId: null,
+        externalStatus: null,
+        uploadMode,
         mode: creds.mode,
         payload,
         message: `쿠팡 윙 매뉴얼/마진 규칙 차단: ${plan.blockedReasons.join(' / ')}`,
       };
     }
 
-    if (
-      options?.publishLive &&
+    const shouldCallLive =
+      uploadMode !== 'DRY_RUN' &&
       creds.mode === 'LIVE' &&
       creds.enabled &&
-      creds.accessKey &&
-      creds.secretKey
-    ) {
-      const path = '/v2/providers/seller_api/apis/api/v1/marketplace/seller-products';
-      const authHeader = buildCoupangWingHmacAuthorization({
-        method: 'POST',
-        path,
-        query: '',
-        accessKey: creds.accessKey,
-        secretKey: creds.secretKey,
+      Boolean(creds.vendorId.trim()) &&
+      Boolean(creds.accessKey.trim()) &&
+      Boolean(creds.secretKey.trim());
+
+    if (shouldCallLive) {
+      const auth = {
+        vendorId: creds.vendorId.trim(),
+        accessKey: creds.accessKey.trim(),
+        secretKey: creds.secretKey.trim(),
+      };
+
+      const [health, predicted] = await Promise.all([
+        checkCoupangWingHealth(auth),
+        predictCoupangCategory(auth, product.title).catch(() => ({ ok: false as const })),
+      ]);
+
+      const returnCenter =
+        health.returnCenters?.find((r) => r.code === creds.returnCenterCode) ??
+        health.returnCenters?.find((r) => r.usable) ??
+        health.returnCenters?.[0];
+      const outboundPlace =
+        health.outboundPlaces?.find((o) => o.code === creds.outboundShippingPlaceCode) ??
+        health.outboundPlaces?.find((o) => o.usable) ??
+        health.outboundPlaces?.[0];
+
+      const effectiveCreds: CoupangWingCredentials = {
+        ...creds,
+        outboundShippingPlaceCode:
+          creds.outboundShippingPlaceCode || outboundPlace?.code || '',
+        returnCenterCode: creds.returnCenterCode || returnCenter?.code || '',
+        asContactPhone:
+          creds.asContactPhone ||
+          returnCenter?.companyContactNumber ||
+          outboundPlace?.companyContactNumber ||
+          '',
+      };
+
+      const predictedCatNum =
+        predicted.ok && predicted.categoryId ? Number(predicted.categoryId) : undefined;
+      const targetCatCode =
+        predictedCatNum && Number.isFinite(predictedCatNum)
+          ? predictedCatNum
+          : Number(plan.displayCategoryCode) || 77832;
+
+      const categoryMeta = await fetchCoupangCategoryMeta(auth, targetCatCode).catch(
+        () => null,
+      );
+
+      const payload = buildCoupangWingProductPayload(product, plan, effectiveCreds, {
+        uploadMode,
+        returnCenter,
+        displayCategoryCodeOverride: targetCatCode,
+        categoryMeta,
       });
-      const res = await fetch(`https://api-gateway.coupang.com${path}`, {
-        method: 'POST',
-        headers: {
-          Authorization: authHeader,
-          'Content-Type': 'application/json;charset=UTF-8',
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10000),
-      });
-      const json = (await res.json()) as Record<string, unknown>;
-      if (!res.ok) {
+
+      // Double safety invariant: PRIVATE_DRAFT MUST NEVER request public approval
+      if (uploadMode === 'PRIVATE_DRAFT') {
+        payload.requested = false;
+      }
+
+      const created = await createCoupangSellerProduct(auth, payload);
+      if (!created.ok || !created.sellerProductId) {
         return {
           synced: false,
           externalProductId: null,
+          externalStatus: null,
+          uploadMode,
           mode: 'LIVE',
           payload,
-          message: `쿠팡 윙 LIVE API 응답 오류(${res.status}): ${JSON.stringify(json)}`,
+          message: `쿠팡 윙 LIVE API 응답 오류(${created.status}): ${created.message}`,
         };
       }
+
+      const verified = await getCoupangSellerProduct(auth, created.sellerProductId).catch(
+        () => null,
+      );
+      const statusName = verified?.statusName ?? (uploadMode === 'PRIVATE_DRAFT' ? '임시저장' : '심사중');
+
       return {
         synced: true,
-        externalProductId: String(json.data ?? `CPW-${product.supplierItemNo}`),
+        externalProductId: created.sellerProductId,
+        externalProductUrl: `https://wing.coupang.com/tenants/seller-web/vendor-inventory/modify?productId=${created.sellerProductId}`,
+        externalStatus: statusName,
+        displayStatus: statusName,
+        uploadMode,
         mode: 'LIVE',
         payload,
-        message: '쿠팡 윙 LIVE 상품 등록 완료',
+        message:
+          uploadMode === 'PRIVATE_DRAFT'
+            ? `쿠팡 윙 비공개 임시저장 등록 완료 (등록상품ID ${created.sellerProductId}, 상태 ${statusName}, 카테고리 ${targetCatCode})`
+            : `쿠팡 윙 LIVE 상품 등록 완료 (등록상품ID ${created.sellerProductId}, 상태 ${statusName})`,
       };
     }
 
+    const payload = buildCoupangWingProductPayload(product, plan, creds, { uploadMode });
     return {
       synced: true,
       externalProductId: plan.externalProductId ?? `CPW-${product.supplierItemNo}`,
+      externalProductUrl: plan.externalProductUrl,
+      externalStatus: 'DRY_RUN',
+      uploadMode,
       mode: creds.mode,
       payload,
       message:
@@ -328,50 +645,101 @@ export class MarketplaceChannelAdapter {
     product: StoreProduct,
     plan: ChannelListingPlan,
     creds: NaverSmartStoreCredentials,
-    options?: { publishLive?: boolean },
-  ): Promise<{
-    synced: boolean;
-    externalProductId: string | null;
-    mode: AdapterMode;
-    payload: Record<string, unknown>;
-    message: string;
-  }> {
-    const payload = buildNaverSmartStorePayload(product, plan, creds);
+    options?: { publishLive?: boolean; uploadMode?: ChannelUploadMode },
+  ): Promise<ChannelSyncItemResult> {
+    const uploadMode: ChannelUploadMode =
+      options?.uploadMode ?? (options?.publishLive ? 'LIVE_PUBLIC' : 'DRY_RUN');
+
     if (plan.status !== 'SYNCED') {
+      const payload = buildNaverSmartStorePayload(product, plan, creds, { uploadMode });
       return {
         synced: false,
         externalProductId: null,
+        externalStatus: null,
+        uploadMode,
         mode: creds.mode,
         payload,
         message: `스마트스토어 규칙 차단: ${plan.blockedReasons.join(' / ')}`,
       };
     }
 
-    if (
-      options?.publishLive &&
+    const shouldCallLive =
+      uploadMode !== 'DRY_RUN' &&
       creds.mode === 'LIVE' &&
       creds.enabled &&
-      creds.clientId.trim() &&
-      creds.clientSecret.trim()
-    ) {
+      Boolean(creds.clientId.trim()) &&
+      Boolean(creds.clientSecret.trim());
+
+    if (shouldCallLive) {
+      const summary = await fetchNaverSellerSummary({
+        clientId: creds.clientId.trim(),
+        clientSecret: creds.clientSecret.trim(),
+      }).catch(() => null);
+
+      const releaseAddr =
+        summary?.addressBooks.find((a) => a.addressType === 'RELEASE') ??
+        summary?.addressBooks[0];
+      const returnAddr =
+        summary?.addressBooks.find((a) => a.addressType === 'REFUND_OR_EXCHANGE') ??
+        summary?.addressBooks.find((a) => a.addressBookNo !== releaseAddr?.addressBookNo) ??
+        releaseAddr;
+
+      const enrichedCreds: NaverSmartStoreCredentials = {
+        ...creds,
+        releaseAddressBookNo: creds.releaseAddressBookNo ?? releaseAddr?.addressBookNo,
+        returnAddressBookNo: creds.returnAddressBookNo ?? returnAddr?.addressBookNo,
+        asContactPhone:
+          creds.asContactPhone ||
+          releaseAddr?.phoneNumber1 ||
+          returnAddr?.phoneNumber1 ||
+          '',
+      };
+
+      const payload = buildNaverSmartStorePayload(product, plan, enrichedCreds, {
+        uploadMode,
+      });
+
+      // Double safety invariant: PRIVATE_DRAFT MUST NEVER be SALE or ON
+      if (uploadMode === 'PRIVATE_DRAFT') {
+        const origin = payload.originProduct as Record<string, unknown>;
+        const channel = payload.smartstoreChannelProduct as Record<string, unknown>;
+        origin.statusType = 'WAIT';
+        channel.channelProductDisplayStatusType = 'SUSPENSION';
+        channel.naverShoppingRegistration = false;
+      }
+
       const liveRes = await registerNaverSmartStoreProductLive(
         { clientId: creds.clientId, clientSecret: creds.clientSecret },
         payload,
         product.thumbnailUrl,
       );
+      const extId =
+        liveRes.smartstoreChannelProductNo ?? liveRes.originProductNo ?? null;
       return {
         synced: liveRes.ok,
-        externalProductId:
-          liveRes.smartstoreChannelProductNo ?? liveRes.originProductNo ?? null,
+        externalProductId: extId,
+        originProductNo: liveRes.originProductNo ?? null,
+        externalProductUrl: liveRes.originProductNo
+          ? `https://sell.smartstore.naver.com/#/products/edit/${liveRes.originProductNo}`
+          : null,
+        externalStatus: liveRes.verifiedStatusType ?? (uploadMode === 'PRIVATE_DRAFT' ? 'WAIT' : null),
+        displayStatus:
+          liveRes.verifiedDisplayStatus ??
+          (uploadMode === 'PRIVATE_DRAFT' ? 'SUSPENSION' : null),
+        uploadMode,
         mode: 'LIVE',
         payload,
         message: liveRes.message,
       };
     }
 
+    const payload = buildNaverSmartStorePayload(product, plan, creds, { uploadMode });
     return {
       synced: true,
       externalProductId: plan.externalProductId ?? `NVS-${product.supplierItemNo}`,
+      externalProductUrl: plan.externalProductUrl,
+      externalStatus: 'DRY_RUN',
+      uploadMode,
       mode: creds.mode,
       payload,
       message:
@@ -388,5 +756,147 @@ export class MarketplaceChannelAdapter {
       chunks.push(productOrderIds.slice(i, i + 30));
     }
     return chunks;
+  }
+
+  public async pollCoupangOrders(
+    creds: CoupangWingCredentials,
+    hoursBack = 24,
+  ): Promise<CoupangOrdersheetPollResult> {
+    if (
+      creds.mode !== 'LIVE' ||
+      !creds.enabled ||
+      !creds.vendorId.trim() ||
+      !creds.accessKey.trim() ||
+      !creds.secretKey.trim()
+    ) {
+      return {
+        ok: true,
+        status: 200,
+        orders: [],
+        message: '쿠팡 윙 SANDBOX 또는 키 미설정 상태(신규 발주서 폴링 건너뜀)',
+      };
+    }
+    return fetchCoupangOrdersheets(
+      {
+        vendorId: creds.vendorId,
+        accessKey: creds.accessKey,
+        secretKey: creds.secretKey,
+      },
+      { status: 'ACCEPT', hoursBack },
+    );
+  }
+
+  public async acknowledgeCoupangOrders(
+    creds: CoupangWingCredentials,
+    shipmentBoxIds: string[],
+  ): Promise<{ ok: boolean; status: number; message: string }> {
+    if (creds.mode !== 'LIVE' || !creds.enabled || !creds.accessKey.trim()) {
+      return { ok: true, status: 200, message: 'SANDBOX 발주확인 모의 완료' };
+    }
+    return acknowledgeCoupangOrdersheets(
+      {
+        vendorId: creds.vendorId,
+        accessKey: creds.accessKey,
+        secretKey: creds.secretKey,
+      },
+      shipmentBoxIds,
+    );
+  }
+
+  public async pushCoupangTracking(
+    creds: CoupangWingCredentials,
+    params: {
+      shipmentBoxId: string;
+      orderId: string;
+      vendorItemIds: string[];
+      courierName: string | null;
+      trackingNumber: string;
+    },
+  ): Promise<{ ok: boolean; status: number; message: string }> {
+    if (creds.mode !== 'LIVE' || !creds.enabled || !creds.accessKey.trim()) {
+      return { ok: true, status: 200, message: 'SANDBOX 쿠팡 송장 모의 등록 완료' };
+    }
+    const deliveryCompanyCode = mapKoreanCourierToCoupangCode(params.courierName);
+    const items = params.vendorItemIds.filter(Boolean);
+    if (items.length === 0) {
+      return { ok: false, status: 400, message: '쿠팡 송장 등록에 필요한 vendorItemId가 없습니다.' };
+    }
+    return uploadCoupangInvoices(
+      {
+        vendorId: creds.vendorId,
+        accessKey: creds.accessKey,
+        secretKey: creds.secretKey,
+      },
+      items.map((vendorItemId) => ({
+        shipmentBoxId: params.shipmentBoxId,
+        orderId: params.orderId,
+        vendorItemId,
+        deliveryCompanyCode,
+        invoiceNumber: params.trackingNumber,
+      })),
+    );
+  }
+
+  public async pollNaverOrders(
+    creds: NaverSmartStoreCredentials,
+    hoursBack = 24,
+  ): Promise<NaverOrdersPollResult> {
+    if (
+      creds.mode !== 'LIVE' ||
+      !creds.enabled ||
+      !creds.clientId.trim() ||
+      !creds.clientSecret.trim()
+    ) {
+      return {
+        ok: true,
+        status: 200,
+        orders: [],
+        message: '네이버 스마트스토어 SANDBOX 또는 키 미설정 상태(신규 주문 폴링 건너뜀)',
+      };
+    }
+    return fetchNaverChangedOrders(
+      { clientId: creds.clientId, clientSecret: creds.clientSecret },
+      { hoursBack, lastChangedType: 'PAYED' },
+    );
+  }
+
+  public async confirmNaverOrders(
+    creds: NaverSmartStoreCredentials,
+    productOrderIds: string[],
+  ): Promise<{ ok: boolean; status: number; confirmedIds: string[]; message: string }> {
+    if (creds.mode !== 'LIVE' || !creds.enabled || !creds.clientId.trim()) {
+      return {
+        ok: true,
+        status: 200,
+        confirmedIds: productOrderIds,
+        message: 'SANDBOX 네이버 발주확인 모의 완료',
+      };
+    }
+    return confirmNaverProductOrders(
+      { clientId: creds.clientId, clientSecret: creds.clientSecret },
+      productOrderIds,
+    );
+  }
+
+  public async pushNaverTracking(
+    creds: NaverSmartStoreCredentials,
+    params: {
+      productOrderIds: string[];
+      courierName: string | null;
+      trackingNumber: string;
+    },
+  ): Promise<{ ok: boolean; status: number; message: string }> {
+    if (creds.mode !== 'LIVE' || !creds.enabled || !creds.clientId.trim()) {
+      return { ok: true, status: 200, message: 'SANDBOX 네이버 송장 모의 등록 완료' };
+    }
+    const deliveryCompanyCode = mapKoreanCourierToNaverCode(params.courierName);
+    return dispatchNaverProductOrders(
+      { clientId: creds.clientId, clientSecret: creds.clientSecret },
+      params.productOrderIds.filter(Boolean).map((productOrderId) => ({
+        productOrderId,
+        deliveryCompanyCode,
+        trackingNumber: params.trackingNumber,
+      })),
+    );
   }
 }

@@ -7,6 +7,7 @@ await build({
   format: 'esm',
   platform: 'neutral',
   target: 'es2022',
+  charset: 'utf8',
   mainFields: ['module', 'main'],
   conditions: ['worker', 'browser', 'import'],
   outfile: path.resolve('dist/worker/index.js'),

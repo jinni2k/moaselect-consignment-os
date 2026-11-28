@@ -13,6 +13,7 @@ import {
   resolveClaimAutomatically,
   solveBestShippingAndPrice,
   type AutopilotEventRecord,
+  type ChannelUploadMode,
   type ClaimReason,
   type ClaimRecord,
   type ClaimType,
@@ -79,6 +80,7 @@ export class AutopilotService {
       secretKey: secrets.coupangSecretKey,
       outboundShippingPlaceCode: cfg.coupangOutboundCode,
       returnCenterCode: cfg.coupangReturnCenterCode,
+      vendorUserId: process.env.COUPANG_VENDOR_USER_ID?.trim() || cfg.userId || undefined,
     };
   }
 
@@ -138,6 +140,7 @@ export class AutopilotService {
     categoryCode?: string;
     supplierItemUrlOrNo?: string;
     limit?: number;
+    initialStatus?: 'PUBLISHED' | 'REVIEW_QUEUE';
   } = {}): Promise<{
     scannedCount: number;
     publishedCount: number;
@@ -196,7 +199,9 @@ export class AutopilotService {
         continue;
       }
 
-      if (evaluation.verdict === 'PUBLISHED') {
+      const effectiveStatus =
+        params.initialStatus === 'REVIEW_QUEUE' ? 'REVIEW_QUEUE' : evaluation.verdict;
+      if (effectiveStatus === 'PUBLISHED') {
         publishedCount += 1;
       } else {
         reviewQueueCount += 1;
@@ -217,8 +222,11 @@ export class AutopilotService {
         title: evaluation.compliance.sanitizedTitle,
         categoryCode: raw.categoryCode,
         categoryName: raw.categoryName,
-        status: evaluation.verdict,
-        statusReason: summaryReason,
+        status: effectiveStatus,
+        statusReason:
+          params.initialStatus === 'REVIEW_QUEUE'
+            ? `[비공개 검토대기] ${summaryReason}`
+            : summaryReason,
         supplyPriceKrw: raw.supplyPriceKrw,
         supplierShippingFeeKrw: raw.supplierShippingFeeKrw,
         marketReferencePriceKrw: raw.marketReferencePriceKrw,
@@ -831,7 +839,12 @@ export class AutopilotService {
       }
 
       if ((order.status === 'SUPPLIER_ORDERED' || order.status === 'SHIPPED') && order.supplierOrderNo) {
-        const track = await this.domeggook.pollOrderTracking(creds, order.supplierOrderNo, true);
+        let track;
+        try {
+          track = await this.domeggook.pollOrderTracking(creds, order.supplierOrderNo, true);
+        } catch {
+          continue;
+        }
         const now = new Date().toISOString();
 
         if (track.status === 'SHIPPED' && order.status === 'SUPPLIER_ORDERED' && track.trackingNumber) {
@@ -840,13 +853,59 @@ export class AutopilotService {
           order.trackingNumber = track.trackingNumber;
           order.shippedAt = now;
           order.updatedAt = now;
+
+          let pushNote = '';
+          if (
+            !order.marketplaceTrackingPushedAt &&
+            order.salesChannel === 'COUPANG_WING' &&
+            order.externalShipmentId &&
+            order.externalChannelOrderNo &&
+            order.externalVendorItemIds &&
+            order.externalVendorItemIds.length > 0
+          ) {
+            const pushRes = await this.channels
+              .pushCoupangTracking(this.getCoupangCredentials(), {
+                shipmentBoxId: order.externalShipmentId,
+                orderId: order.externalChannelOrderNo,
+                vendorItemIds: order.externalVendorItemIds,
+                courierName: track.courierName,
+                trackingNumber: track.trackingNumber,
+              })
+              .catch((err) => ({ ok: false, message: err instanceof Error ? err.message : String(err) }));
+            if (pushRes.ok) {
+              order.marketplaceTrackingPushedAt = now;
+              pushNote = ` (${pushRes.message})`;
+            } else {
+              pushNote = ` (쿠팡 송장 역전송 대기: ${pushRes.message})`;
+            }
+          } else if (
+            !order.marketplaceTrackingPushedAt &&
+            order.salesChannel === 'NAVER_SMARTSTORE' &&
+            order.externalProductOrderIds &&
+            order.externalProductOrderIds.length > 0
+          ) {
+            const pushRes = await this.channels
+              .pushNaverTracking(this.getNaverCredentials(), {
+                productOrderIds: order.externalProductOrderIds,
+                courierName: track.courierName,
+                trackingNumber: track.trackingNumber,
+              })
+              .catch((err) => ({ ok: false, message: err instanceof Error ? err.message : String(err) }));
+            if (pushRes.ok) {
+              order.marketplaceTrackingPushedAt = now;
+              pushNote = ` (${pushRes.message})`;
+            } else {
+              pushNote = ` (네이버 송장 역전송 대기: ${pushRes.message})`;
+            }
+          }
+
           this.db.saveOrder(order);
           shippedCount += 1;
           this.emitEvent(
             'P4_TRACKING_SYNC',
             'SUCCESS',
             `[송장 자동 수집·전송] ${order.orderNumber}`,
-            `${track.courierName} ${track.trackingNumber} 확보 완료. 고객 및 판매 채널에 송장을 자동 반영했습니다.`,
+            `${track.courierName} ${track.trackingNumber} 확보 완료. 고객 및 판매 채널에 송장을 자동 반영했습니다.${pushNote}`,
             'ORDER',
             order.id,
           );
@@ -1142,21 +1201,545 @@ export class AutopilotService {
   }
 
   // =========================================================================
+  // P3-EXT: Marketplace Live Order Ingestion (Coupang WING + Naver SmartStore)
+  //         -> Product Matching -> Idempotent Order Creation -> Real Supplier Dispatch
+  //         -> Channel Order Acknowledgement (INSTRUCT / Confirm)
+  // =========================================================================
+  private matchCatalogProductForExternalOrder(params: {
+    channel: 'COUPANG_WING' | 'NAVER_SMARTSTORE';
+    externalProductId?: string;
+    sellerSkuCode?: string;
+    productName?: string;
+  }): { product: StoreProduct; optionCode: string } | null {
+    const allProducts = this.db.listProducts();
+    const extId = (params.externalProductId ?? '').trim();
+    const sku = (params.sellerSkuCode ?? '').trim();
+    const name = (params.productName ?? '').trim().toLowerCase();
+
+    const findOpt = (p: StoreProduct): string => {
+      if (sku) {
+        const byOpt = p.options.find(
+          (o) =>
+            sku.endsWith(`-${o.optionCode}`) ||
+            sku === o.optionCode ||
+            sku.includes(o.optionCode),
+        );
+        if (byOpt) return byOpt.optionCode;
+      }
+      return p.options[0]?.optionCode ?? 'STD';
+    };
+
+    if (extId) {
+      const byPlan = allProducts.find((p) =>
+        p.channelPlans.some(
+          (cp) => cp.channel === params.channel && cp.externalProductId === extId,
+        ),
+      );
+      if (byPlan) return { product: byPlan, optionCode: findOpt(byPlan) };
+    }
+
+    if (sku) {
+      const normalizedSku = sku.replace(/\s+/g, '');
+      const bySku = allProducts.find((p) => {
+        const compactCat = p.catalogCode.replace(/\s+/g, '');
+        return (
+          normalizedSku.startsWith(compactCat) ||
+          normalizedSku.includes(p.supplierItemNo)
+        );
+      });
+      if (bySku) return { product: bySku, optionCode: findOpt(bySku) };
+    }
+
+    if (name.length >= 4) {
+      const byTitle = allProducts.find(
+        (p) =>
+          p.title.toLowerCase() === name ||
+          p.originalTitle.toLowerCase() === name,
+      );
+      if (byTitle) return { product: byTitle, optionCode: findOpt(byTitle) };
+    }
+
+    return null;
+  }
+
+  public async pollAndIngestMarketplaceOrders(options?: {
+    hoursBack?: number;
+    autoDispatch?: boolean;
+  }): Promise<{
+    coupang: {
+      ok: boolean;
+      fetchedCount: number;
+      ingestedCount: number;
+      dispatchedCount: number;
+      acknowledgedCount: number;
+      skippedCount: number;
+      message: string;
+    };
+    naver: {
+      ok: boolean;
+      fetchedCount: number;
+      ingestedCount: number;
+      dispatchedCount: number;
+      acknowledgedCount: number;
+      skippedCount: number;
+      message: string;
+    };
+    ingestedOrders: OrderRecord[];
+    checkedAt: string;
+  }> {
+    const hoursBack = options?.hoursBack ?? 24;
+    const policy = this.db.getMarginPolicy();
+    const shouldDispatch = options?.autoDispatch ?? policy.autoDispatchOrders;
+    const wingCreds = this.getCoupangCredentials();
+    const naverCreds = this.getNaverCredentials();
+
+    const [cpPoll, nvPoll] = await Promise.all([
+      this.channels.pollCoupangOrders(wingCreds, hoursBack),
+      this.channels.pollNaverOrders(naverCreds, hoursBack),
+    ]);
+
+    const ingestedOrders: OrderRecord[] = [];
+    const cpStats = {
+      ok: cpPoll.ok,
+      fetchedCount: cpPoll.orders.length,
+      ingestedCount: 0,
+      dispatchedCount: 0,
+      acknowledgedCount: 0,
+      skippedCount: 0,
+      message: cpPoll.message,
+    };
+    const nvStats = {
+      ok: nvPoll.ok,
+      fetchedCount: nvPoll.orders.length,
+      ingestedCount: 0,
+      dispatchedCount: 0,
+      acknowledgedCount: 0,
+      skippedCount: 0,
+      message: nvPoll.message,
+    };
+
+    // 1. Ingest Coupang Wing ACCEPT ordersheets
+    for (const sheet of cpPoll.orders) {
+      const idempotencyKey = `CPW_${sheet.orderId}_${sheet.shipmentBoxId}`;
+      if (this.db.getOrderByIdempotencyKey(idempotencyKey)) {
+        cpStats.skippedCount += 1;
+        continue;
+      }
+
+      const matchedLines: Array<{
+        product: StoreProduct;
+        optionCode: string;
+        quantity: number;
+        unitSellingPriceKrw: number;
+        vendorItemId: string;
+      }> = [];
+
+      for (const item of sheet.items) {
+        const hit = this.matchCatalogProductForExternalOrder({
+          channel: 'COUPANG_WING',
+          externalProductId: item.sellerProductId,
+          sellerSkuCode: item.externalVendorSkuCode,
+          productName: item.sellerProductName,
+        });
+        if (hit) {
+          matchedLines.push({
+            product: hit.product,
+            optionCode: hit.optionCode,
+            quantity: item.shippingCount,
+            unitSellingPriceKrw: item.salesPriceKrw || hit.product.sellingPriceKrw,
+            vendorItemId: item.vendorItemId,
+          });
+        }
+      }
+
+      if (matchedLines.length === 0) {
+        cpStats.skippedCount += 1;
+        this.emitEvent(
+          'P3_AUTO_DISPATCH',
+          'WARN',
+          `[쿠팡 주문 미매칭 스킵] 주문 ${sheet.orderId}`,
+          '자사 위탁 카탈로그와 매칭되는 SKU/등록상품 ID가 없어 자동발주를 건너뛰었습니다.',
+        );
+        continue;
+      }
+
+      const created = await this.ingestExternalOrderRecord({
+        idempotencyKey,
+        salesChannel: 'COUPANG_WING',
+        externalChannelOrderNo: sheet.orderId,
+        externalShipmentId: sheet.shipmentBoxId,
+        externalVendorItemIds: matchedLines.map((l) => l.vendorItemId).filter(Boolean),
+        customerName: sheet.receiverName,
+        customerPhone: sheet.receiverPhone,
+        postalCode: sheet.postalCode,
+        address: sheet.address,
+        addressDetail: sheet.addressDetail,
+        deliveryMemo: sheet.deliveryMemo,
+        customerShippingFeeKrw: sheet.shippingPriceKrw,
+        lines: matchedLines,
+        autoDispatch: shouldDispatch,
+      });
+
+      cpStats.ingestedCount += 1;
+      ingestedOrders.push(created);
+
+      if (created.status === 'SUPPLIER_ORDERED') {
+        cpStats.dispatchedCount += 1;
+        const ack = await this.channels
+          .acknowledgeCoupangOrders(wingCreds, [sheet.shipmentBoxId])
+          .catch(() => ({ ok: false, message: '발주확인 호출 실패' }));
+        if (ack.ok) {
+          created.marketplaceAcknowledgedAt = new Date().toISOString();
+          this.db.saveOrder(created);
+          cpStats.acknowledgedCount += 1;
+        }
+      }
+    }
+
+    // 2. Ingest Naver SmartStore PAYED product orders (grouped by orderId)
+    const naverByOrderId = new Map<string, typeof nvPoll.orders>();
+    for (const po of nvPoll.orders) {
+      const list = naverByOrderId.get(po.orderId) ?? [];
+      list.push(po);
+      naverByOrderId.set(po.orderId, list);
+    }
+
+    for (const [orderId, group] of naverByOrderId.entries()) {
+      const poIds = group.map((g) => g.productOrderId).filter(Boolean);
+      const idempotencyKey = `NVS_${orderId}_${poIds.join('_')}`;
+      if (this.db.getOrderByIdempotencyKey(idempotencyKey)) {
+        nvStats.skippedCount += 1;
+        continue;
+      }
+
+      const matchedLines: Array<{
+        product: StoreProduct;
+        optionCode: string;
+        quantity: number;
+        unitSellingPriceKrw: number;
+      }> = [];
+
+      for (const po of group) {
+        const hit = this.matchCatalogProductForExternalOrder({
+          channel: 'NAVER_SMARTSTORE',
+          externalProductId: po.originProductNo || po.productId,
+          sellerSkuCode: po.sellerProductCode,
+          productName: po.productName,
+        });
+        if (hit) {
+          matchedLines.push({
+            product: hit.product,
+            optionCode: hit.optionCode,
+            quantity: po.quantity,
+            unitSellingPriceKrw: po.unitPriceKrw || hit.product.sellingPriceKrw,
+          });
+        }
+      }
+
+      if (matchedLines.length === 0) {
+        nvStats.skippedCount += 1;
+        this.emitEvent(
+          'P3_AUTO_DISPATCH',
+          'WARN',
+          `[네이버 주문 미매칭 스킵] 주문 ${orderId}`,
+          '자사 위탁 카탈로그와 매칭되는 상품번호/판매자코드가 없어 자동발주를 건너뛰었습니다.',
+        );
+        continue;
+      }
+
+      const first = group[0]!;
+      const created = await this.ingestExternalOrderRecord({
+        idempotencyKey,
+        salesChannel: 'NAVER_SMARTSTORE',
+        externalChannelOrderNo: orderId,
+        externalShipmentId: poIds.join(','),
+        externalProductOrderIds: poIds,
+        customerName: first.receiverName,
+        customerPhone: first.receiverPhone,
+        postalCode: first.postalCode,
+        address: first.address,
+        addressDetail: first.addressDetail,
+        deliveryMemo: first.deliveryMemo,
+        customerShippingFeeKrw: first.deliveryFeeAmountKrw,
+        lines: matchedLines,
+        autoDispatch: shouldDispatch,
+      });
+
+      nvStats.ingestedCount += 1;
+      ingestedOrders.push(created);
+
+      if (created.status === 'SUPPLIER_ORDERED') {
+        nvStats.dispatchedCount += 1;
+        const conf = await this.channels
+          .confirmNaverOrders(naverCreds, poIds)
+          .catch(() => ({ ok: false, confirmedIds: [] as string[] }));
+        if (conf.ok) {
+          created.marketplaceAcknowledgedAt = new Date().toISOString();
+          this.db.saveOrder(created);
+          nvStats.acknowledgedCount += 1;
+        }
+      }
+    }
+
+    if (cpStats.ingestedCount > 0 || nvStats.ingestedCount > 0) {
+      this.emitEvent(
+        'P3_AUTO_DISPATCH',
+        'SUCCESS',
+        `마켓 주문 자동 수집·발주 완료 (쿠팡 ${cpStats.ingestedCount}건 / 네이버 ${nvStats.ingestedCount}건)`,
+        `공급사 자동발주 ${cpStats.dispatchedCount + nvStats.dispatchedCount}건, 마켓 발주확인 ${cpStats.acknowledgedCount + nvStats.acknowledgedCount}건 처리 완료.`,
+      );
+    }
+
+    return {
+      coupang: cpStats,
+      naver: nvStats,
+      ingestedOrders,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  private async ingestExternalOrderRecord(params: {
+    idempotencyKey: string;
+    salesChannel: 'COUPANG_WING' | 'NAVER_SMARTSTORE';
+    externalChannelOrderNo: string;
+    externalShipmentId: string;
+    externalVendorItemIds?: string[];
+    externalProductOrderIds?: string[];
+    customerName: string;
+    customerPhone: string;
+    postalCode: string;
+    address: string;
+    addressDetail: string;
+    deliveryMemo: string;
+    customerShippingFeeKrw: number;
+    lines: Array<{
+      product: StoreProduct;
+      optionCode: string;
+      quantity: number;
+      unitSellingPriceKrw: number;
+    }>;
+    autoDispatch: boolean;
+  }): Promise<OrderRecord> {
+    const policy = this.db.getMarginPolicy();
+    const orderId = uuid('ord');
+    const prefix = params.salesChannel === 'COUPANG_WING' ? 'CPW' : 'NVS';
+    const orderNumber = `${prefix}-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+
+    const orderItems: OrderItem[] = [];
+    let itemsSubtotalKrw = 0;
+    let supplySubtotalKrw = 0;
+    let supplierShippingFeeKrw = 0;
+    let firstCategory = '주방·생활용품';
+    let allTaxInvoice = true;
+    const seenSuppliers = new Set<string>();
+
+    for (const line of params.lines) {
+      const opt =
+        line.product.options.find((o) => o.optionCode === line.optionCode) ??
+        line.product.options[0] ?? {
+          optionCode: line.optionCode,
+          optionName: '기본',
+          supplyDeltaKrw: 0,
+          sellingDeltaKrw: 0,
+        };
+      const unitSupply = line.product.supplyPriceKrw + opt.supplyDeltaKrw;
+      const lineRev = line.unitSellingPriceKrw * line.quantity;
+      const lineSup = unitSupply * line.quantity;
+      itemsSubtotalKrw += lineRev;
+      supplySubtotalKrw += lineSup;
+      firstCategory = line.product.categoryName;
+      if (!line.product.taxInvoiceAvailable) allTaxInvoice = false;
+      if (!line.product.canMergeShipping || !seenSuppliers.has(line.product.supplierId)) {
+        supplierShippingFeeKrw += line.product.supplierShippingFeeKrw;
+        seenSuppliers.add(line.product.supplierId);
+      }
+
+      orderItems.push({
+        id: uuid('oit'),
+        orderId,
+        productId: line.product.id,
+        supplierItemNo: line.product.supplierItemNo,
+        productTitle: line.product.title,
+        optionCode: opt.optionCode,
+        optionName: opt.optionName,
+        quantity: line.quantity,
+        unitSellingPriceKrw: line.unitSellingPriceKrw,
+        unitSupplyPriceKrw: unitSupply,
+        lineRevenueKrw: lineRev,
+        lineSupplyCostKrw: lineSup,
+        thumbnailUrl: line.product.thumbnailUrl,
+      });
+    }
+
+    const isRemoteArea = isRemotePostalCode(params.postalCode);
+    const remoteAreaSurchargeKrw = isRemoteArea ? policy.remoteAreaSurchargeKrw : 0;
+    const totalPaidKrw =
+      itemsSubtotalKrw + params.customerShippingFeeKrw + remoteAreaSurchargeKrw;
+
+    const marginCheck = calculateMarginBreakdown({
+      sellingPriceKrw: itemsSubtotalKrw,
+      customerShippingFeeKrw: params.customerShippingFeeKrw + remoteAreaSurchargeKrw,
+      supplyPriceKrw: supplySubtotalKrw,
+      supplierShippingFeeKrw: supplierShippingFeeKrw + remoteAreaSurchargeKrw,
+      marketReferencePriceKrw: itemsSubtotalKrw,
+      taxInvoiceAvailable: allTaxInvoice,
+      categoryName: firstCategory,
+      salesChannel: params.salesChannel,
+      policy,
+    });
+
+    const now = new Date();
+    const slaDeadline = new Date(
+      now.getTime() +
+        CHANNEL_FEE_PROFILES[params.salesChannel].dispatchSlaBusinessDays * 86400000,
+    ).toISOString();
+
+    const order: OrderRecord = {
+      id: orderId,
+      orderNumber,
+      salesChannel: params.salesChannel,
+      idempotencyKey: params.idempotencyKey,
+      status: 'PAID',
+      customerName: params.customerName,
+      customerPhone: params.customerPhone,
+      customerEmail: 'marketplace@moaselect.kr',
+      postalCode: params.postalCode,
+      address: params.address,
+      addressDetail: params.addressDetail,
+      deliveryMemo: params.deliveryMemo,
+      isRemoteArea,
+      itemsSubtotalKrw,
+      customerShippingFeeKrw: params.customerShippingFeeKrw,
+      remoteAreaSurchargeKrw,
+      totalPaidKrw,
+      supplySubtotalKrw,
+      supplierShippingFeeKrw,
+      estimatedPgFeeKrw: marginCheck.pgFeeKrw,
+      estimatedChannelFeeKrw:
+        marginCheck.channelFeeKrw + marginCheck.shippingCommissionFeeKrw,
+      estimatedVatPayableKrw: marginCheck.vatPayableKrw,
+      estimatedNetProfitKrw: marginCheck.netProfitKrw,
+      estimatedNetMarginRate: marginCheck.netMarginRate,
+      supplierOrderNo: null,
+      externalChannelOrderNo: params.externalChannelOrderNo,
+      externalShipmentId: params.externalShipmentId,
+      externalVendorItemIds: params.externalVendorItemIds,
+      externalProductOrderIds: params.externalProductOrderIds,
+      marketplaceAcknowledgedAt: null,
+      marketplaceTrackingPushedAt: null,
+      courierName: null,
+      trackingNumber: null,
+      slaDispatchDeadlineAt: slaDeadline,
+      dispatchedAt: null,
+      shippedAt: null,
+      deliveredAt: null,
+      confirmedAt: null,
+      delayAlertSent: false,
+      notes: `[${CHANNEL_FEE_PROFILES[params.salesChannel].label}] 외부 마켓 주문 자동 수집 (${params.externalChannelOrderNo})`,
+      items: orderItems,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+
+    this.db.saveOrder(order);
+    this.db.insertLedgerEntry({
+      id: uuid('ldg'),
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      salesChannel: order.salesChannel,
+      entryType: 'SALE',
+      grossRevenueKrw: order.totalPaidKrw,
+      supplyCostKrw: order.supplySubtotalKrw,
+      shippingCostKrw:
+        order.supplierShippingFeeKrw + (order.isRemoteArea ? order.remoteAreaSurchargeKrw : 0),
+      pgFeeKrw: order.estimatedPgFeeKrw,
+      channelFeeKrw: order.estimatedChannelFeeKrw,
+      vatPayableKrw: order.estimatedVatPayableKrw,
+      claimLossKrw: 0,
+      netProfitKrw: order.estimatedNetProfitKrw,
+      taxInvoiceStatus: allTaxInvoice ? 'ISSUED' : 'PENDING',
+      settled: false,
+      memo: `[${CHANNEL_FEE_PROFILES[params.salesChannel].label}] 마켓 주문 자동 수집 (${params.externalChannelOrderNo})`,
+      createdAt: now.toISOString(),
+    });
+
+    if (params.autoDispatch) {
+      try {
+        const res = await this.dispatchOrderToSupplier(order.id);
+        return res.order;
+      } catch (err) {
+        const latest = this.db.getOrderById(order.id) ?? order;
+        latest.notes = `공급사 자동발주 대기 (${err instanceof Error ? err.message : String(err)})`;
+        latest.updatedAt = new Date().toISOString();
+        this.db.saveOrder(latest);
+        this.emitEvent(
+          'P3_AUTO_DISPATCH',
+          'WARN',
+          `[공급사 발주 재시도 대기] ${latest.orderNumber}`,
+          latest.notes,
+          'ORDER',
+          latest.id,
+        );
+        return latest;
+      }
+    }
+
+    return order;
+  }
+
+  // =========================================================================
   // P11: Multi-Channel Payload Generation & Sync (Coupang WING + Naver SmartStore)
   // =========================================================================
-  public async syncChannelPayloads(productId?: string): Promise<{
+  public async syncChannelPayloads(
+    input?:
+      | string
+      | {
+          productId?: string;
+          uploadMode?: ChannelUploadMode;
+          channels?: Array<'COUPANG_WING' | 'NAVER_SMARTSTORE'>;
+        },
+  ): Promise<{
+    uploadMode: ChannelUploadMode;
     syncedCount: number;
     blockedCount: number;
     results: Array<{
       productId: string;
       catalogCode: string;
       title: string;
-      coupang: { synced: boolean; externalProductId: string | null; message: string; payload: Record<string, unknown> };
-      naver: { synced: boolean; externalProductId: string | null; message: string; payload: Record<string, unknown> };
+      productStatus: StoreProduct['status'];
+      coupang: {
+        synced: boolean;
+        externalProductId: string | null;
+        externalProductUrl?: string | null;
+        externalStatus?: string | null;
+        displayStatus?: string | null;
+        uploadMode: ChannelUploadMode;
+        message: string;
+        payload: Record<string, unknown>;
+      };
+      naver: {
+        synced: boolean;
+        externalProductId: string | null;
+        originProductNo?: string | null;
+        externalProductUrl?: string | null;
+        externalStatus?: string | null;
+        displayStatus?: string | null;
+        uploadMode: ChannelUploadMode;
+        message: string;
+        payload: Record<string, unknown>;
+      };
     }>;
   }> {
-    const products = productId
-      ? ([this.db.getProductById(productId)].filter(Boolean) as StoreProduct[])
+    const opts = typeof input === 'string' ? { productId: input } : (input ?? {});
+    const uploadMode: ChannelUploadMode = opts.uploadMode ?? 'DRY_RUN';
+    const targetChannels = new Set<'COUPANG_WING' | 'NAVER_SMARTSTORE'>(
+      opts.channels && opts.channels.length > 0
+        ? opts.channels
+        : ['COUPANG_WING', 'NAVER_SMARTSTORE'],
+    );
+
+    const products = opts.productId
+      ? ([this.db.getProductById(opts.productId)].filter(Boolean) as StoreProduct[])
       : this.db.listProducts({ status: 'PUBLISHED' });
 
     const wingCreds = this.getCoupangCredentials();
@@ -1168,8 +1751,28 @@ export class AutopilotService {
       productId: string;
       catalogCode: string;
       title: string;
-      coupang: { synced: boolean; externalProductId: string | null; message: string; payload: Record<string, unknown> };
-      naver: { synced: boolean; externalProductId: string | null; message: string; payload: Record<string, unknown> };
+      productStatus: StoreProduct['status'];
+      coupang: {
+        synced: boolean;
+        externalProductId: string | null;
+        externalProductUrl?: string | null;
+        externalStatus?: string | null;
+        displayStatus?: string | null;
+        uploadMode: ChannelUploadMode;
+        message: string;
+        payload: Record<string, unknown>;
+      };
+      naver: {
+        synced: boolean;
+        externalProductId: string | null;
+        originProductNo?: string | null;
+        externalProductUrl?: string | null;
+        externalStatus?: string | null;
+        displayStatus?: string | null;
+        uploadMode: ChannelUploadMode;
+        message: string;
+        payload: Record<string, unknown>;
+      };
     }> = [];
 
     for (const product of products) {
@@ -1177,18 +1780,78 @@ export class AutopilotService {
       const naverPlan = product.channelPlans.find((c) => c.channel === 'NAVER_SMARTSTORE');
       if (!wingPlan || !naverPlan) continue;
 
-      const wingRes = await this.channels.syncCoupangWingProduct(product, wingPlan, wingCreds);
-      const naverRes = await this.channels.syncNaverSmartStoreProduct(product, naverPlan, naverCreds);
+      const wingRes = targetChannels.has('COUPANG_WING')
+        ? await this.channels.syncCoupangWingProduct(product, wingPlan, wingCreds, {
+            uploadMode,
+          })
+        : {
+            synced: false,
+            externalProductId: wingPlan.externalProductId,
+            externalProductUrl: wingPlan.externalProductUrl,
+            externalStatus: 'SKIPPED',
+            uploadMode,
+            mode: wingCreds.mode,
+            payload: {},
+            message: '요청 대상 채널에서 제외됨',
+          };
 
-      if (wingRes.synced) syncedCount += 1;
-      else blockedCount += 1;
-      if (naverRes.synced) syncedCount += 1;
-      else blockedCount += 1;
+      const naverRes = targetChannels.has('NAVER_SMARTSTORE')
+        ? await this.channels.syncNaverSmartStoreProduct(product, naverPlan, naverCreds, {
+            uploadMode,
+          })
+        : {
+            synced: false,
+            externalProductId: naverPlan.externalProductId,
+            originProductNo: null,
+            externalProductUrl: naverPlan.externalProductUrl,
+            externalStatus: 'SKIPPED',
+            displayStatus: null,
+            uploadMode,
+            mode: naverCreds.mode,
+            payload: {},
+            message: '요청 대상 채널에서 제외됨',
+          };
+
+      if (targetChannels.has('COUPANG_WING')) {
+        if (wingRes.synced) syncedCount += 1;
+        else blockedCount += 1;
+      }
+      if (targetChannels.has('NAVER_SMARTSTORE')) {
+        if (naverRes.synced) syncedCount += 1;
+        else blockedCount += 1;
+      }
+
+      // Persist live external product IDs and URLs back into the product catalog
+      if (uploadMode !== 'DRY_RUN') {
+        const updated = structuredClone(product);
+        if (wingRes.synced && wingRes.externalProductId) {
+          const planRef = updated.channelPlans.find((c) => c.channel === 'COUPANG_WING');
+          if (planRef) {
+            planRef.externalProductId = wingRes.externalProductId;
+            if (wingRes.externalProductUrl) {
+              planRef.externalProductUrl = wingRes.externalProductUrl;
+            }
+          }
+        }
+        if (naverRes.synced && (naverRes.originProductNo || naverRes.externalProductId)) {
+          const planRef = updated.channelPlans.find((c) => c.channel === 'NAVER_SMARTSTORE');
+          if (planRef) {
+            planRef.externalProductId =
+              naverRes.originProductNo ?? naverRes.externalProductId;
+            if (naverRes.externalProductUrl) {
+              planRef.externalProductUrl = naverRes.externalProductUrl;
+            }
+          }
+        }
+        updated.updatedAt = new Date().toISOString();
+        this.db.upsertProduct(updated);
+      }
 
       results.push({
         productId: product.id,
         catalogCode: product.catalogCode,
         title: product.title,
+        productStatus: product.status,
         coupang: wingRes,
         naver: naverRes,
       });
@@ -1196,12 +1859,16 @@ export class AutopilotService {
 
     this.emitEvent(
       'P11_CHANNEL_SYNC',
-      'SUCCESS',
-      `멀티채널 등록 동기화 완료 (성공 ${syncedCount}건 / 규정차단 ${blockedCount}건)`,
-      '쿠팡 윙(HMAC-SHA256 규격) 및 네이버 스마트스토어 상품 등록 페이로드 검증·동기화를 완료했습니다.',
+      blockedCount > 0 && syncedCount === 0 ? 'WARN' : 'SUCCESS',
+      uploadMode === 'PRIVATE_DRAFT'
+        ? `비공개 채널 실업로드 완료 (성공 ${syncedCount}건 / 실패·차단 ${blockedCount}건)`
+        : `멀티채널 등록 동기화 완료 (성공 ${syncedCount}건 / 규정차단 ${blockedCount}건)`,
+      uploadMode === 'PRIVATE_DRAFT'
+        ? '쿠팡 윙 임시저장(requested=false) 및 네이버 스마트스토어 판매대기·전시중지(WAIT/SUSPENSION) 비공개 업로드를 수행했습니다.'
+        : '쿠팡 윙(HMAC-SHA256 규격) 및 네이버 스마트스토어 상품 등록 페이로드 검증·동기화를 완료했습니다.',
     );
 
-    return { syncedCount, blockedCount, results };
+    return { uploadMode, syncedCount, blockedCount, results };
   }
 
   // =========================================================================
@@ -1469,16 +2136,18 @@ export class AutopilotService {
   }
 
   public async runFullAutopilotCycle(): Promise<{
+    marketplaceOrders?: Awaited<ReturnType<AutopilotService['pollAndIngestMarketplaceOrders']>>;
     sync: Awaited<ReturnType<AutopilotService['runRealTimeInventoryAndMarginSync']>>;
     fulfillment: Awaited<ReturnType<AutopilotService['runTrackingAndFulfillmentSync']>>;
     pruning: ReturnType<AutopilotService['runCatalogPruning']>;
     emoneyAsset?: DomeggookAssetResult;
   }> {
+    const marketplaceOrders = await this.pollAndIngestMarketplaceOrders().catch(() => undefined);
     const emoneySync = await this.syncLiveEmoneyBalance({ silentIfPending: true }).catch(() => null);
     const sync = await this.runRealTimeInventoryAndMarginSync();
     const fulfillment = await this.runTrackingAndFulfillmentSync(false);
     const pruning = this.runCatalogPruning();
-    return { sync, fulfillment, pruning, emoneyAsset: emoneySync?.asset };
+    return { marketplaceOrders, sync, fulfillment, pruning, emoneyAsset: emoneySync?.asset };
   }
 
   public startScheduler(): void {

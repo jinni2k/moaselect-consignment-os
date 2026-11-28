@@ -4,6 +4,7 @@ export const taxRegimeSchema = z.enum(['GENERAL', 'SIMPLIFIED']);
 export const psychologicalEndingSchema = z.enum(['NONE', 'ROUND_100', 'END_900']);
 export const domeggookMarketSchema = z.enum(['supply', 'dome']);
 export const adapterModeSchema = z.enum(['SANDBOX', 'LIVE']);
+export const channelUploadModeSchema = z.enum(['DRY_RUN', 'PRIVATE_DRAFT', 'LIVE_PUBLIC']);
 export const salesChannelSchema = z.enum([
   'OWN_MALL',
   'COUPANG_WING',
@@ -101,6 +102,13 @@ export const sourcingRunSchema = z.object({
   categoryCode: z.string().trim().max(32).optional(),
   supplierItemUrlOrNo: z.string().trim().max(300).optional(),
   limit: z.number().int().min(1).max(100).default(24),
+  initialStatus: z.enum(['PUBLISHED', 'REVIEW_QUEUE']).optional(),
+});
+
+export const channelSyncRequestSchema = z.object({
+  productId: z.string().trim().min(1).optional(),
+  uploadMode: channelUploadModeSchema.default('DRY_RUN'),
+  channels: z.array(z.enum(['COUPANG_WING', 'NAVER_SMARTSTORE'])).min(1).optional(),
 });
 
 export const marginSimulateSchema = z.object({

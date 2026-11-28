@@ -404,7 +404,12 @@ async function nextCatalogCode(db: D1Database): Promise<string> {
 async function runLiveDomemeSourcing(
   db: D1Database,
   env: WorkerEnv,
-  params: { keyword?: string; supplierItemUrlOrNo?: string; limit?: number },
+  params: {
+    keyword?: string;
+    supplierItemUrlOrNo?: string;
+    limit?: number;
+    initialStatus?: 'PUBLISHED' | 'REVIEW_QUEUE';
+  },
 ) {
   const policy = await getPolicy(db);
   const cfg = await getConfig(db, env);
@@ -491,7 +496,9 @@ async function runLiveDomemeSourcing(
       rejectedCount += 1;
       continue;
     }
-    if (ev.verdict === 'PUBLISHED') publishedCount += 1;
+    const effectiveStatus =
+      params.initialStatus === 'REVIEW_QUEUE' ? 'REVIEW_QUEUE' : ev.verdict;
+    if (effectiveStatus === 'PUBLISHED') publishedCount += 1;
     else reviewQueueCount += 1;
 
     const existing = await getProduct(db, raw.supplierItemNo);
@@ -509,8 +516,11 @@ async function runLiveDomemeSourcing(
       title: ev.compliance.sanitizedTitle,
       categoryCode: raw.categoryCode,
       categoryName: raw.categoryName,
-      status: ev.verdict,
-      statusReason: summaryReason,
+      status: effectiveStatus,
+      statusReason:
+        params.initialStatus === 'REVIEW_QUEUE'
+          ? `[비공개 검토대기] ${summaryReason}`
+          : summaryReason,
       supplyPriceKrw: raw.supplyPriceKrw,
       supplierShippingFeeKrw: raw.supplierShippingFeeKrw,
       marketReferencePriceKrw: raw.marketReferencePriceKrw,
@@ -1588,10 +1598,15 @@ export default {
 
       if (pathname === '/api/admin/sourcing/run' && req.method === 'POST') {
         const raw = asObj(await req.json().catch(() => ({})));
+        const initSt =
+          raw.initialStatus === 'REVIEW_QUEUE' || raw.initialStatus === 'PUBLISHED'
+            ? raw.initialStatus
+            : undefined;
         const result = await runLiveDomemeSourcing(env.DB, env, {
           keyword: asStr(raw.keyword) || undefined,
           supplierItemUrlOrNo: asStr(raw.supplierItemUrlOrNo) || undefined,
           limit: Math.min(30, Math.max(1, Math.round(asNum(raw.limit, 15)))),
+          initialStatus: initSt,
         });
         return jsonResp(req, env, result);
       }
@@ -1761,11 +1776,149 @@ export default {
         });
       }
 
+      if (pathname === '/api/admin/orders/poll-channels' && req.method === 'POST') {
+        const raw = asObj(await req.json().catch(() => ({})));
+        try {
+          const relay = await fetch(`${fixedIpBase}/api/admin/orders/poll-channels`, {
+            method: 'POST',
+            headers: {
+              'x-admin-key': adminKey,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({
+              hoursBack: asNum(raw.hoursBack, 24),
+              autoDispatch: typeof raw.autoDispatch === 'boolean' ? raw.autoDispatch : true,
+            }),
+            signal: AbortSignal.timeout(25000),
+          });
+          if (relay.ok) {
+            const payload = (await relay.json()) as {
+              ingestedOrders?: OrderRecord[];
+              [k: string]: unknown;
+            };
+            const ingested = Array.isArray(payload.ingestedOrders) ? payload.ingestedOrders : [];
+            for (const ord of ingested) {
+              await env.DB.prepare(
+                `INSERT INTO orders (id, order_number, idempotency_key, status, customer_phone, supplier_order_no, data_json, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET status = excluded.status, supplier_order_no = excluded.supplier_order_no, data_json = excluded.data_json, updated_at = excluded.updated_at`,
+              )
+                .bind(
+                  ord.id,
+                  ord.orderNumber,
+                  ord.idempotencyKey,
+                  ord.status,
+                  ord.customerPhone,
+                  ord.supplierOrderNo,
+                  JSON.stringify(ord),
+                  ord.createdAt,
+                  ord.updatedAt,
+                )
+                .run();
+            }
+            return jsonResp(req, env, payload);
+          }
+        } catch {
+          // Relay unreachable fallback below
+        }
+        return jsonResp(
+          req,
+          env,
+          {
+            error: 'RELAY_UNAVAILABLE',
+            message: '고정 IP 마켓 주문 수집 서버 일시 응답 지연 (잠시 후 다시 시도하세요)',
+          },
+          503,
+        );
+      }
+
       if (pathname === '/api/admin/channels/sync' && req.method === 'POST') {
-        const body = (await req.json().catch(() => ({}))) as { productId?: string };
+        const body = (await req.json().catch(() => ({}))) as {
+          productId?: string;
+          uploadMode?: 'DRY_RUN' | 'PRIVATE_DRAFT' | 'LIVE_PUBLIC';
+          channels?: Array<'COUPANG_WING' | 'NAVER_SMARTSTORE'>;
+        };
+        const uploadMode =
+          body.uploadMode === 'PRIVATE_DRAFT' || body.uploadMode === 'LIVE_PUBLIC'
+            ? body.uploadMode
+            : 'DRY_RUN';
         const products = body.productId
           ? ([await getProduct(env.DB, body.productId)].filter(Boolean) as StoreProduct[])
           : await listProducts(env.DB, 'PUBLISHED');
+
+        if (uploadMode !== 'DRY_RUN') {
+          const singleProduct = body.productId ? products[0] : undefined;
+          try {
+            const relay = await fetch(`${fixedIpBase}/api/admin/channels/sync`, {
+              method: 'POST',
+              headers: {
+                'x-admin-key': adminKey,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+              },
+              body: JSON.stringify({
+                productId: body.productId,
+                product: singleProduct,
+                uploadMode,
+                channels: body.channels,
+              }),
+              signal: AbortSignal.timeout(45000),
+            });
+            const relayJson = (await relay.json().catch(() => ({}))) as {
+              results?: Array<{
+                productId: string;
+                coupang?: { synced?: boolean; externalProductId?: string | null; externalProductUrl?: string | null };
+                naver?: { synced?: boolean; externalProductId?: string | null; originProductNo?: string | null; externalProductUrl?: string | null };
+              }>;
+              [k: string]: unknown;
+            };
+            if (relay.ok && Array.isArray(relayJson.results)) {
+              for (const r of relayJson.results) {
+                const prd = await getProduct(env.DB, r.productId);
+                if (!prd) continue;
+                if (r.coupang?.synced && r.coupang.externalProductId) {
+                  const cp = prd.channelPlans.find((c) => c.channel === 'COUPANG_WING');
+                  if (cp) {
+                    cp.externalProductId = r.coupang.externalProductId;
+                    if (r.coupang.externalProductUrl) cp.externalProductUrl = r.coupang.externalProductUrl;
+                  }
+                }
+                if (r.naver?.synced && (r.naver.originProductNo || r.naver.externalProductId)) {
+                  const nv = prd.channelPlans.find((c) => c.channel === 'NAVER_SMARTSTORE');
+                  if (nv) {
+                    nv.externalProductId = r.naver.originProductNo ?? r.naver.externalProductId ?? nv.externalProductId;
+                    if (r.naver.externalProductUrl) nv.externalProductUrl = r.naver.externalProductUrl;
+                  }
+                }
+                prd.updatedAt = new Date().toISOString();
+                await upsertProduct(env.DB, prd);
+              }
+              await emitEvent(
+                env.DB,
+                'P11_CHANNEL_SYNC',
+                'SUCCESS',
+                uploadMode === 'PRIVATE_DRAFT'
+                  ? `비공개 채널 실업로드 완료 (${relayJson.results.length}건)`
+                  : `실채널 상품 업로드 완료 (${relayJson.results.length}건)`,
+                '고정 IP 릴레이 서버를 통해 쿠팡 윙·네이버 스마트스토어 실업로드 및 ID 동기화를 완료했습니다.',
+              );
+              return jsonResp(req, env, relayJson);
+            }
+            return jsonResp(req, env, relayJson, relay.status || 502);
+          } catch (err) {
+            return jsonResp(
+              req,
+              env,
+              {
+                error: 'RELAY_UPLOAD_FAILED',
+                message: `고정 IP 실업로드 릴레이 오류: ${err instanceof Error ? err.message : String(err)}`,
+              },
+              502,
+            );
+          }
+        }
+
         const results = products.map((p) => {
           const wing = p.channelPlans.find((c) => c.channel === 'COUPANG_WING');
           const naver = p.channelPlans.find((c) => c.channel === 'NAVER_SMARTSTORE');
@@ -1780,6 +1933,7 @@ export default {
                 displayCategoryCode: Number(wing?.displayCategoryCode ?? COUPANG_DISPLAY_CATEGORY_CODES[p.categoryName] ?? 77832),
                 sellerProductName: p.title,
                 salePrice: wing?.recommendedSellingPriceKrw ?? p.sellingPriceKrw,
+                requested: false,
                 brand: '모아셀렉트',
                 modelNo: `MS-${p.supplierItemNo}`,
                 images: [{ imageType: 'REPRESENTATION', vendorPath: p.thumbnailUrl }],
@@ -1790,18 +1944,23 @@ export default {
               externalProductId: naver?.externalProductId ?? null,
               payload: {
                 originProduct: {
+                  statusType: 'WAIT',
                   leafCategoryId: NAVER_LEAF_CATEGORY_IDS[p.categoryName] ?? '50004540',
                   name: p.title,
                   salePrice: naver?.recommendedSellingPriceKrw ?? p.sellingPriceKrw,
                   stockQuantity: p.stockQty,
                   images: { representativeImage: { url: p.thumbnailUrl } },
                 },
+                smartstoreChannelProduct: {
+                  naverShoppingRegistration: false,
+                  channelProductDisplayStatusType: 'SUSPENSION',
+                },
               },
             },
           };
         });
         await emitEvent(env.DB, 'P11_CHANNEL_SYNC', 'SUCCESS', `7대 채널 등록 페이로드 동기화 (${results.length}건)`, '쿠팡 윙·스마트스토어 등록 페이로드 검증 완료.');
-        return jsonResp(req, env, { syncedCount: results.length * 2, blockedCount: 0, results });
+        return jsonResp(req, env, { uploadMode, syncedCount: results.length * 2, blockedCount: 0, results });
       }
 
       if (pathname === '/api/admin/autopilot/tick' && req.method === 'POST') {

@@ -183,8 +183,8 @@ describe('Pre-Launch QA Security, Compliance, Parity & Marketplace Payload Regre
     const nvOrigin = nvPayload.originProduct as Record<string, unknown>;
     expect(nvOrigin.leafCategoryId).toBe('50001581');
     const nvClaimDeli = (nvOrigin.deliveryInfo as Record<string, unknown>).claimDeliveryInfo as Record<string, unknown>;
-    expect(nvClaimDeli.releaseAddressBookNo).toBe(100910731);
-    expect(nvClaimDeli.returnAddressBookNo).toBe(100910732);
+    expect(nvClaimDeli.shippingAddressId).toBe(100910731);
+    expect(nvClaimDeli.returnAddressId).toBe(100910732);
 
     // Safety guard: syncCoupangWingProduct in LIVE mode without publishLive=true MUST NOT fire external HTTP!
     const adapter = new MarketplaceChannelAdapter();

@@ -1,10 +1,11 @@
+import { useState } from 'react';
 import type {
   ClaimRecord,
   CsTicketRecord,
   LedgerEntryRecord,
   OrderRecord,
 } from '@shared/types';
-import { Download, Send } from 'lucide-react';
+import { Download, RefreshCw, Send } from 'lucide-react';
 import { apiRequest, buildApiUrl, getAdminAuthHeaders } from '../../lib/apiClient';
 import {
   CLAIM_REASON_LABELS,
@@ -31,6 +32,30 @@ export function OperationsAndLedgerTab({
   onRefresh,
   onNotify,
 }: Props) {
+  const [pollingOrders, setPollingOrders] = useState(false);
+
+  const handlePollMarketplaceOrders = async () => {
+    setPollingOrders(true);
+    try {
+      const res = await apiRequest<{
+        coupang: { fetchedCount: number; ingestedCount: number; dispatchedCount: number; message: string };
+        naver: { fetchedCount: number; ingestedCount: number; dispatchedCount: number; message: string };
+      }>('/api/admin/orders/poll-channels', {
+        method: 'POST',
+        admin: true,
+        body: { hoursBack: 24, autoDispatch: true },
+      });
+      onNotify(
+        `마켓 주문 수집 완료 — 쿠팡 신규 ${res.coupang.ingestedCount}건(발주 ${res.coupang.dispatchedCount}건) / 네이버 신규 ${res.naver.ingestedCount}건(발주 ${res.naver.dispatchedCount}건)`,
+      );
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '마켓 주문 수집 실패');
+    } finally {
+      setPollingOrders(false);
+    }
+  };
+
   const handleManualDispatch = async (orderId: string) => {
     try {
       await apiRequest(`/api/admin/orders/${orderId}/dispatch`, {
@@ -86,9 +111,20 @@ export function OperationsAndLedgerTab({
     <div className="space-y-6">
       {/* Orders Pipeline */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <h3 className="text-sm font-extrabold text-slate-900">
-          실시간 주문 · 자동 발주 · 송장 추적 파이프라인 ({orders.length}건)
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-extrabold text-slate-900">
+            실시간 주문 · 자동 발주 · 송장 추적 파이프라인 ({orders.length}건)
+          </h3>
+          <button
+            type="button"
+            disabled={pollingOrders}
+            onClick={handlePollMarketplaceOrders}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#0F4C3A] px-3 py-1.5 text-xs font-extrabold text-white hover:bg-[#0B3B2D] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${pollingOrders ? 'animate-spin' : ''}`} />
+            {pollingOrders ? '쿠팡·네이버 주문 수집 중...' : '쿠팡·네이버 신규주문 수집·자동발주'}
+          </button>
+        </div>
         {orders.length === 0 ? (
           <p className="mt-3 text-xs text-slate-500">
             아직 접수된 주문이 없습니다. 스토어프론트에서 주문을 생성하면 자동 발주와 송장 흐름이 실시간 표시됩니다.

@@ -73,10 +73,15 @@ export function SourcingAndProductsTab({
 }: Props) {
   const [keyword, setKeyword] = useState('');
   const [itemUrlOrNo, setItemUrlOrNo] = useState('');
+  const [privateSourcingOnly, setPrivateSourcingOnly] = useState(true);
   const [gradeFilter, setGradeFilter] = useState<'ALL' | 'S' | 'A' | 'B' | 'CD'>('ALL');
   const [running, setRunning] = useState(false);
+  const [uploadingProductId, setUploadingProductId] = useState<string | null>(null);
   const [payloadModal, setPayloadModal] = useState<{
     title: string;
+    modeLabel: string;
+    coupangSummary?: string;
+    naverSummary?: string;
     coupang: unknown;
     naver: unknown;
   } | null>(null);
@@ -94,6 +99,7 @@ export function SourcingAndProductsTab({
       const res = await apiRequest<{
         scannedCount: number;
         publishedCount: number;
+        reviewQueueCount?: number;
         rejectedCount: number;
       }>('/api/admin/sourcing/run', {
         method: 'POST',
@@ -102,10 +108,13 @@ export function SourcingAndProductsTab({
           keyword: params.keyword?.trim() || undefined,
           supplierItemUrlOrNo: params.supplierItemUrlOrNo?.trim() || undefined,
           limit: 30,
+          initialStatus: privateSourcingOnly ? 'REVIEW_QUEUE' : undefined,
         },
       });
       onNotify(
-        `소싱 스캔 ${res.scannedCount}건 완료: 자동진열 ${res.publishedCount}건 / 탈락 ${res.rejectedCount}건`,
+        privateSourcingOnly
+          ? `소싱 스캔 ${res.scannedCount}건 완료: 비공개 검토대기 ${res.reviewQueueCount ?? 0}건 / 탈락 ${res.rejectedCount}건`
+          : `소싱 스캔 ${res.scannedCount}건 완료: 자동진열 ${res.publishedCount}건 / 탈락 ${res.rejectedCount}건`,
       );
       onRefresh();
     } catch (err) {
@@ -171,36 +180,70 @@ export function SourcingAndProductsTab({
     }
   };
 
-  const inspectChannelPayloads = async (product: StoreProduct) => {
+  const inspectChannelPayloads = async (
+    product: StoreProduct,
+    uploadMode: 'DRY_RUN' | 'PRIVATE_DRAFT' = 'DRY_RUN',
+  ) => {
     if (!isAuthenticated) {
-      onRequireAuth('판매채널 API 등록 페이로드 조회·동기화는 어드민 로그인 후 이용할 수 있습니다.');
+      onRequireAuth('판매채널 API 등록 페이로드 조회·업로드는 어드민 로그인 후 이용할 수 있습니다.');
       return;
+    }
+    if (uploadMode === 'PRIVATE_DRAFT') {
+      setUploadingProductId(product.id);
     }
     try {
       const res = await apiRequest<{
         results: Array<{
-          coupang: { payload: unknown };
-          naver: { payload: unknown };
+          coupang: {
+            synced: boolean;
+            externalProductId: string | null;
+            externalStatus?: string | null;
+            message?: string;
+            payload: unknown;
+          };
+          naver: {
+            synced: boolean;
+            externalProductId: string | null;
+            originProductNo?: string | null;
+            externalStatus?: string | null;
+            displayStatus?: string | null;
+            message?: string;
+            payload: unknown;
+          };
         }>;
       }>('/api/admin/channels/sync', {
         method: 'POST',
         admin: true,
-        body: { productId: product.id },
+        body: { productId: product.id, uploadMode },
       });
       const first = res.results[0];
       if (first) {
         setPayloadModal({
           title: `${product.catalogCode} ${product.title}`,
+          modeLabel:
+            uploadMode === 'PRIVATE_DRAFT'
+              ? '비공개 실업로드 결과 (쿠팡 임시저장 · 네이버 판매대기/전시중지)'
+              : '쿠팡 윙 & 네이버 스마트스토어 실규격 API 등록 JSON (드라이런)',
+          coupangSummary: first.coupang.message,
+          naverSummary: first.naver.message,
           coupang: first.coupang.payload,
           naver: first.naver.payload,
         });
+        if (uploadMode === 'PRIVATE_DRAFT') {
+          onNotify(
+            `비공개 실업로드 완료 — 쿠팡: ${first.coupang.externalProductId ?? '실패'} (${first.coupang.externalStatus ?? '-'}) / 네이버: ${first.naver.originProductNo ?? first.naver.externalProductId ?? '실패'} (${first.naver.externalStatus ?? '-'})`,
+          );
+          onRefresh();
+        }
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onRequireAuth(err.message);
       } else {
-        onNotify(err instanceof Error ? err.message : '페이로드 조회 실패');
+        onNotify(err instanceof Error ? err.message : '채널 업로드/조회 실패');
       }
+    } finally {
+      setUploadingProductId(null);
     }
   };
 
@@ -325,6 +368,17 @@ export function SourcingAndProductsTab({
               {running ? '6단계 자동 심사 중...' : '자동 소싱·마진 선별 실행'}
             </button>
           </div>
+          <label className="md:col-span-12 flex items-center gap-2 text-xs text-slate-600">
+            <input
+              type="checkbox"
+              checked={privateSourcingOnly}
+              onChange={(e) => setPrivateSourcingOnly(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 accent-[#0F4C3A]"
+            />
+            <span>
+              <strong>비공개(검토대기)로 소싱</strong> — 합격 상품을 자사몰에 즉시 공개하지 않고 운영자 검수 대기 상태로 저장합니다.
+            </span>
+          </label>
         </form>
       </section>
 
@@ -484,12 +538,21 @@ export function SourcingAndProductsTab({
                         </button>
                         <button
                           type="button"
-                          onClick={() => inspectChannelPayloads(p)}
+                          onClick={() => inspectChannelPayloads(p, 'DRY_RUN')}
                           title="쿠팡 윙 / 스마트스토어 API JSON 확인"
                           className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-slate-700 hover:bg-slate-100"
                         >
                           <Code2 className="h-3 w-3" />
                           API JSON
+                        </button>
+                        <button
+                          type="button"
+                          disabled={uploadingProductId === p.id}
+                          onClick={() => inspectChannelPayloads(p, 'PRIVATE_DRAFT')}
+                          title="쿠팡 임시저장(requested=false) + 네이버 판매대기·전시중지(WAIT/SUSPENSION) 비공개 실업로드"
+                          className="inline-flex items-center gap-1 rounded border border-[#0F4C3A] bg-[#0F4C3A] px-2 py-1 text-[10px] font-bold text-white hover:bg-[#0B3B2D] disabled:opacity-50"
+                        >
+                          {uploadingProductId === p.id ? '업로드중...' : '비공개 실업로드'}
                         </button>
                       </div>
                     </td>
@@ -583,7 +646,7 @@ export function SourcingAndProductsTab({
           <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
               <div className="text-sm font-extrabold text-slate-900">
-                쿠팡 윙 & 네이버 스마트스토어 실규격 API 등록 JSON ({payloadModal.title})
+                {payloadModal.modeLabel} ({payloadModal.title})
               </div>
               <button
                 type="button"
@@ -593,6 +656,16 @@ export function SourcingAndProductsTab({
                 닫기
               </button>
             </div>
+            {(payloadModal.coupangSummary || payloadModal.naverSummary) && (
+              <div className="grid gap-2 border-b border-slate-200 bg-slate-50 px-5 py-3 text-xs md:grid-cols-2">
+                <div className="rounded-lg border border-emerald-200 bg-white px-3 py-2 text-slate-800">
+                  <strong className="text-[#0F4C3A]">쿠팡 윙:</strong> {payloadModal.coupangSummary ?? '-'}
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-slate-800">
+                  <strong className="text-slate-900">네이버 스마트스토어:</strong> {payloadModal.naverSummary ?? '-'}
+                </div>
+              </div>
+            )}
             <div className="grid gap-4 overflow-y-auto p-5 md:grid-cols-2">
               <div>
                 <div className="mb-1.5 text-xs font-extrabold text-[#0F4C3A]">

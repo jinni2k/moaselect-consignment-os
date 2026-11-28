@@ -12,6 +12,7 @@ import {
   SELLER_MANUAL_RULES,
   WINNING_NICHE_PRESETS,
   calculateMarginBreakdown,
+  channelSyncRequestSchema,
   compareMultiChannelMargins,
   createClaimSchema,
   createCsTicketSchema,
@@ -917,10 +918,51 @@ export function createApp(options?: {
     res.json({ retiredCount: targets.length, retiredIds: targets.map((t) => t.id) });
   });
 
+  app.post('/api/admin/orders/poll-channels', requireAdmin, async (req, res, next) => {
+    try {
+      const hoursBackRaw = Number(req.body?.hoursBack ?? 24);
+      const hoursBack = Number.isFinite(hoursBackRaw) ? Math.min(168, Math.max(1, hoursBackRaw)) : 24;
+      const autoDispatch =
+        typeof req.body?.autoDispatch === 'boolean' ? req.body.autoDispatch : undefined;
+      const result = await autopilot.pollAndIngestMarketplaceOrders({
+        hoursBack,
+        autoDispatch,
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/admin/products/mirror', requireApiKeyOnly, (req, res) => {
+    const product = req.body?.product;
+    if (!product || typeof product !== 'object' || !product.id || !product.supplierItemNo) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: '유효한 상품 객체가 필요합니다.' });
+      return;
+    }
+    db.upsertProduct(product);
+    res.json({ ok: true, id: product.id, status: product.status });
+  });
+
   app.post('/api/admin/channels/sync', requireAdmin, async (req, res, next) => {
     try {
-      const productId = typeof req.body?.productId === 'string' ? req.body.productId : undefined;
-      const result = await autopilot.syncChannelPayloads(productId);
+      const parsed = channelSyncRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      // If Cloudflare Pages relays a newly sourced product not yet present in GCP SQLite, mirror it first
+      const relayedProduct = req.body?.product;
+      if (
+        relayedProduct &&
+        typeof relayedProduct === 'object' &&
+        relayedProduct.id &&
+        relayedProduct.supplierItemNo &&
+        !db.getProductById(String(relayedProduct.id))
+      ) {
+        db.upsertProduct(relayedProduct);
+      }
+      const result = await autopilot.syncChannelPayloads(parsed.data);
       res.json(result);
     } catch (err) {
       next(err);

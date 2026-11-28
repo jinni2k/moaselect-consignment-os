@@ -20,6 +20,7 @@ export interface NaverAddressBookSummary {
   addressType: string;
   postalCode: string;
   baseAddress: string;
+  phoneNumber1?: string;
 }
 
 export interface NaverCommerceHealthResult {
@@ -29,6 +30,46 @@ export interface NaverCommerceHealthResult {
   channelUrl?: string;
   addressBookCount?: number;
   productCount?: number;
+  message: string;
+}
+
+export interface NaverOriginProductDetailResult {
+  ok: boolean;
+  status: number;
+  originProductNo: string;
+  statusType?: string;
+  channelProductDisplayStatusType?: string;
+  naverShoppingRegistration?: boolean;
+  name?: string;
+  message?: string;
+}
+
+export interface NaverProductOrderItem {
+  productOrderId: string;
+  orderId: string;
+  productOrderStatus: string;
+  productId: string;
+  originProductNo: string;
+  productName: string;
+  productOption: string;
+  sellerProductCode: string;
+  quantity: number;
+  unitPriceKrw: number;
+  totalPaymentAmountKrw: number;
+  deliveryFeeAmountKrw: number;
+  receiverName: string;
+  receiverPhone: string;
+  postalCode: string;
+  address: string;
+  addressDetail: string;
+  deliveryMemo: string;
+  paymentDate: string;
+}
+
+export interface NaverOrdersPollResult {
+  ok: boolean;
+  status: number;
+  orders: NaverProductOrderItem[];
   message: string;
 }
 
@@ -158,6 +199,7 @@ export async function fetchNaverSellerSummary(creds: NaverCommerceAuthInput): Pr
       addressType: String(rec.addressType ?? ''),
       postalCode: String(rec.postalCode ?? ''),
       baseAddress: String(rec.baseAddress ?? ''),
+      phoneNumber1: String(rec.phoneNumber1 ?? '').trim() || undefined,
     };
   });
 
@@ -211,14 +253,16 @@ export async function uploadNaverProductImage(
   if (!imgRes.ok) {
     return null;
   }
-  const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
-  const ext = contentType.includes('png') ? 'png' : 'jpg';
+  const rawType = (imgRes.headers.get('content-type') || 'image/jpeg').split(';')[0]?.trim() || 'image/jpeg';
+  const isPng = rawType.includes('png');
+  const mime = isPng ? 'image/png' : 'image/jpeg';
+  const ext = isPng ? 'png' : 'jpg';
   const buf = await imgRes.arrayBuffer();
 
   const form = new FormData();
   form.append(
     'imageFiles',
-    new Blob([buf], { type: contentType }),
+    new Blob([buf], { type: mime }),
     `product.${ext}`,
   );
 
@@ -235,6 +279,48 @@ export async function uploadNaverProductImage(
   return json.images?.[0]?.url ?? null;
 }
 
+export async function getNaverOriginProduct(
+  creds: NaverCommerceAuthInput,
+  originProductNo: string,
+): Promise<NaverOriginProductDetailResult> {
+  const { accessToken } = await issueNaverCommerceToken(creds);
+  const res = await fetch(
+    `${NAVER_COMMERCE_BASE}/v2/products/origin-products/${encodeURIComponent(originProductNo)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      signal: AbortSignal.timeout(10000),
+    },
+  );
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      originProductNo,
+      message: String(json.message ?? `HTTP ${res.status}`),
+    };
+  }
+  const op = (json.originProduct ?? {}) as Record<string, unknown>;
+  const sc = (json.smartstoreChannelProduct ?? {}) as Record<string, unknown>;
+  return {
+    ok: true,
+    status: res.status,
+    originProductNo,
+    statusType: op.statusType ? String(op.statusType) : undefined,
+    channelProductDisplayStatusType: sc.channelProductDisplayStatusType
+      ? String(sc.channelProductDisplayStatusType)
+      : undefined,
+    naverShoppingRegistration:
+      typeof sc.naverShoppingRegistration === 'boolean'
+        ? sc.naverShoppingRegistration
+        : undefined,
+    name: op.name ? String(op.name) : undefined,
+  };
+}
+
 export async function registerNaverSmartStoreProductLive(
   creds: NaverCommerceAuthInput,
   payload: Record<string, unknown>,
@@ -243,21 +329,39 @@ export async function registerNaverSmartStoreProductLive(
   ok: boolean;
   originProductNo?: string;
   smartstoreChannelProductNo?: string;
+  uploadedImageUrl?: string;
+  verifiedStatusType?: string;
+  verifiedDisplayStatus?: string;
   message: string;
 }> {
   const { accessToken } = await issueNaverCommerceToken(creds);
   const bodyPayload = structuredClone(payload);
+  let uploadedUrl: string | undefined;
 
   if (representativeImageUrl && representativeImageUrl.startsWith('http')) {
-    const uploadedUrl = await uploadNaverProductImage(
+    const naverImg = await uploadNaverProductImage(
       accessToken,
       representativeImageUrl,
     );
-    if (uploadedUrl) {
-      const origin = (bodyPayload.originProduct ?? {}) as Record<string, unknown>;
-      origin.images = { representativeImage: { url: uploadedUrl } };
-      bodyPayload.originProduct = origin;
+    if (!naverImg) {
+      return {
+        ok: false,
+        message: '네이버 상품 이미지 업로드(/v1/product-images/upload)에 실패했습니다.',
+      };
     }
+    uploadedUrl = naverImg;
+    const origin = (bodyPayload.originProduct ?? {}) as Record<string, unknown>;
+    origin.images = { representativeImage: { url: naverImg } };
+    const existingDetail = String(origin.detailContent ?? '');
+    if (!existingDetail.includes('<img')) {
+      const escapedText = existingDetail
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/\n/g, '<br/>');
+      origin.detailContent = `<div style="max-width:860px;margin:0 auto;font-family:sans-serif;line-height:1.7;"><div style="text-align:center;margin-bottom:24px;"><img src="${naverImg}" alt="상품 대표 이미지" style="max-width:100%;height:auto;" /></div><div style="padding:16px;background:#f8fafc;border-radius:8px;font-size:14px;color:#1e293b;">${escapedText}</div></div>`;
+    }
+    bodyPayload.originProduct = origin;
   }
 
   const res = await fetch(`${NAVER_COMMERCE_BASE}/v2/products`, {
@@ -269,19 +373,253 @@ export async function registerNaverSmartStoreProductLive(
     body: JSON.stringify(bodyPayload),
     signal: AbortSignal.timeout(15000),
   });
-  const json = (await res.json()) as Record<string, unknown>;
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
     return {
       ok: false,
+      uploadedImageUrl: uploadedUrl,
       message: `네이버 상품 등록 오류(${res.status}): ${JSON.stringify(json)}`,
     };
   }
+
+  const originProductNo = json.originProductNo ? String(json.originProductNo) : undefined;
+  const smartstoreChannelProductNo = json.smartstoreChannelProductNo
+    ? String(json.smartstoreChannelProductNo)
+    : undefined;
+
+  let verifiedStatusType: string | undefined;
+  let verifiedDisplayStatus: string | undefined;
+  if (originProductNo) {
+    const check = await getNaverOriginProduct(creds, originProductNo).catch(() => null);
+    if (check?.ok) {
+      verifiedStatusType = check.statusType;
+      verifiedDisplayStatus = check.channelProductDisplayStatusType;
+    }
+  }
+
   return {
     ok: true,
-    originProductNo: json.originProductNo ? String(json.originProductNo) : undefined,
-    smartstoreChannelProductNo: json.smartstoreChannelProductNo
-      ? String(json.smartstoreChannelProductNo)
-      : undefined,
-    message: '네이버 스마트스토어 LIVE 상품 등록 완료',
+    originProductNo,
+    smartstoreChannelProductNo,
+    uploadedImageUrl: uploadedUrl,
+    verifiedStatusType,
+    verifiedDisplayStatus,
+    message:
+      verifiedStatusType && verifiedStatusType !== 'SALE'
+        ? `네이버 스마트스토어 비공개 등록 완료 (원상품 ${originProductNo}, 상태 ${verifiedStatusType} / 전시 ${verifiedDisplayStatus ?? 'SUSPENSION'})`
+        : `네이버 스마트스토어 LIVE 상품 등록 완료 (원상품 ${originProductNo ?? '-'})`,
+  };
+}
+
+export function mapKoreanCourierToNaverCode(courierName: string | null | undefined): string {
+  const raw = (courierName ?? '').trim();
+  if (/한진/i.test(raw)) return 'HANJIN';
+  if (/롯데|현대/i.test(raw)) return 'HYUNDAI';
+  if (/우체국/i.test(raw)) return 'EPOST';
+  if (/로젠/i.test(raw)) return 'KGB';
+  if (/경동/i.test(raw)) return 'KDEXP';
+  return 'CJGLS';
+}
+
+function formatNaverKstIso(dt: Date): string {
+  const kst = new Date(dt.getTime() + 9 * 60 * 60 * 1000);
+  const pad = (n: number, len = 2) => String(n).padStart(len, '0');
+  return `${kst.getUTCFullYear()}-${pad(kst.getUTCMonth() + 1)}-${pad(kst.getUTCDate())}T${pad(kst.getUTCHours())}:${pad(kst.getUTCMinutes())}:${pad(kst.getUTCSeconds())}.${pad(kst.getUTCMilliseconds(), 3)}+09:00`;
+}
+
+export async function fetchNaverChangedOrders(
+  creds: NaverCommerceAuthInput,
+  options?: { hoursBack?: number; lastChangedType?: 'PAYED' | 'DISPATCHED' | 'PURCHASE_DECIDED' },
+): Promise<NaverOrdersPollResult> {
+  try {
+    const { accessToken } = await issueNaverCommerceToken(creds);
+    const headers = {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    };
+    const hoursBack = Math.min(24, Math.max(1, options?.hoursBack ?? 24));
+    const fromDt = new Date(Date.now() - hoursBack * 60 * 60 * 1000);
+    const params = new URLSearchParams({
+      lastChangedFrom: formatNaverKstIso(fromDt),
+      lastChangedType: options?.lastChangedType ?? 'PAYED',
+      limitCount: '100',
+    });
+
+    const listRes = await fetch(
+      `${NAVER_COMMERCE_BASE}/v1/pay-order/seller/product-orders/last-changed-statuses?${params.toString()}`,
+      { headers, signal: AbortSignal.timeout(10000) },
+    );
+    const listJson = (await listRes.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!listRes.ok) {
+      return {
+        ok: false,
+        status: listRes.status,
+        orders: [],
+        message: `네이버 주문 변경내역 조회 오류(${listRes.status}): ${String(listJson.message ?? '실패')}`,
+      };
+    }
+
+    const dataObj = (listJson.data ?? {}) as Record<string, unknown>;
+    const rawChanged = Array.isArray(dataObj.lastChangeStatuses)
+      ? (dataObj.lastChangeStatuses as Record<string, unknown>[])
+      : [];
+    const productOrderIds = Array.from(
+      new Set(
+        rawChanged
+          .map((r) => String(r.productOrderId ?? '').trim())
+          .filter(Boolean),
+      ),
+    );
+
+    if (productOrderIds.length === 0) {
+      return {
+        ok: true,
+        status: listRes.status,
+        orders: [],
+        message: `네이버 스마트스토어 최근 ${hoursBack}시간 신규 결제완료(PAYED) 주문 0건`,
+      };
+    }
+
+    // Manual Rule NAVER-ORDER-001: Query in chunks of max 30 productOrderIds
+    const detailed: NaverProductOrderItem[] = [];
+    for (let i = 0; i < productOrderIds.length; i += 30) {
+      const chunk = productOrderIds.slice(i, i + 30);
+      const qRes = await fetch(
+        `${NAVER_COMMERCE_BASE}/v1/pay-order/seller/product-orders/query`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ productOrderIds: chunk }),
+          signal: AbortSignal.timeout(12000),
+        },
+      );
+      if (!qRes.ok) continue;
+      const qJson = (await qRes.json().catch(() => ({}))) as Record<string, unknown>;
+      const rows = Array.isArray(qJson.data) ? (qJson.data as Record<string, unknown>[]) : [];
+      for (const row of rows) {
+        const ord = (row.order ?? {}) as Record<string, unknown>;
+        const po = (row.productOrder ?? {}) as Record<string, unknown>;
+        const ship = (po.shippingAddress ?? {}) as Record<string, unknown>;
+        detailed.push({
+          productOrderId: String(po.productOrderId ?? ''),
+          orderId: String(ord.orderId ?? ''),
+          productOrderStatus: String(po.productOrderStatus ?? ''),
+          productId: String(po.productId ?? ''),
+          originProductNo: String(po.originalProductId ?? po.productId ?? ''),
+          productName: String(po.productName ?? '').trim(),
+          productOption: String(po.productOption ?? '').trim(),
+          sellerProductCode: String(po.sellerProductCode ?? po.sellerCustomCode1 ?? '').trim(),
+          quantity: Math.max(1, Number(po.quantity ?? 1) || 1),
+          unitPriceKrw: Number(po.unitPrice ?? 0) || 0,
+          totalPaymentAmountKrw: Number(po.totalPaymentAmount ?? 0) || 0,
+          deliveryFeeAmountKrw: Number(po.deliveryFeeAmount ?? 0) || 0,
+          receiverName: String(ship.name ?? ord.ordererName ?? '네이버 고객').trim(),
+          receiverPhone: String(ship.tel1 ?? ord.ordererTel ?? '010-0000-0000').trim(),
+          postalCode: String(ship.zipCode ?? '06236').replace(/\D/g, '').slice(0, 5) || '06236',
+          address: String(ship.baseAddress ?? '').trim() || '주소 확인 필요',
+          addressDetail: String(ship.detailedAddress ?? '').trim(),
+          deliveryMemo: String(po.shippingMemo ?? '문 앞에 놓아주세요').trim(),
+          paymentDate: String(ord.paymentDate ?? new Date().toISOString()),
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      status: listRes.status,
+      orders: detailed,
+      message: `네이버 스마트스토어 신규 결제완료(PAYED) 상품주문 ${detailed.length}건 조회 완료`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      orders: [],
+      message: `네이버 주문 수집 오류: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export async function confirmNaverProductOrders(
+  creds: NaverCommerceAuthInput,
+  productOrderIds: string[],
+): Promise<{ ok: boolean; status: number; confirmedIds: string[]; message: string }> {
+  const cleanIds = Array.from(new Set(productOrderIds.map((id) => id.trim()).filter(Boolean)));
+  if (cleanIds.length === 0) {
+    return { ok: true, status: 200, confirmedIds: [], message: '발주확인 대상 없음' };
+  }
+  const { accessToken } = await issueNaverCommerceToken(creds);
+  const confirmedIds: string[] = [];
+  let lastStatus = 200;
+
+  for (let i = 0; i < cleanIds.length; i += 30) {
+    const chunk = cleanIds.slice(i, i + 30);
+    const res = await fetch(
+      `${NAVER_COMMERCE_BASE}/v1/pay-order/seller/product-orders/confirm`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ productOrderIds: chunk }),
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+    lastStatus = res.status;
+    if (res.ok) {
+      confirmedIds.push(...chunk);
+    }
+  }
+
+  return {
+    ok: confirmedIds.length === cleanIds.length,
+    status: lastStatus,
+    confirmedIds,
+    message: `네이버 스마트스토어 발주확인 ${confirmedIds.length}/${cleanIds.length}건 완료`,
+  };
+}
+
+export async function dispatchNaverProductOrders(
+  creds: NaverCommerceAuthInput,
+  dispatches: Array<{
+    productOrderId: string;
+    deliveryCompanyCode: string;
+    trackingNumber: string;
+    dispatchDate?: string;
+  }>,
+): Promise<{ ok: boolean; status: number; message: string }> {
+  if (dispatches.length === 0) {
+    return { ok: true, status: 200, message: '발송처리 대상 없음' };
+  }
+  const { accessToken } = await issueNaverCommerceToken(creds);
+  const nowKst = formatNaverKstIso(new Date());
+  const res = await fetch(
+    `${NAVER_COMMERCE_BASE}/v1/pay-order/seller/product-orders/dispatch`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        dispatchProductOrders: dispatches.map((d) => ({
+          productOrderId: d.productOrderId,
+          deliveryMethod: 'DELIVERY',
+          deliveryCompanyCode: d.deliveryCompanyCode,
+          trackingNumber: d.trackingNumber,
+          dispatchDate: d.dispatchDate ?? nowKst,
+        })),
+      }),
+      signal: AbortSignal.timeout(12000),
+    },
+  );
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  return {
+    ok: res.ok,
+    status: res.status,
+    message: res.ok
+      ? `네이버 스마트스토어 송장 발송처리 ${dispatches.length}건 완료`
+      : `네이버 송장 발송처리 오류(${res.status}): ${String(json.message ?? JSON.stringify(json))}`,
   };
 }

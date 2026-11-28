@@ -8,6 +8,7 @@ export type SupplierSource =
   | 'DOMETOPIA'
   | 'ZENTRADE';
 export type AdapterMode = 'SANDBOX' | 'LIVE';
+export type ChannelUploadMode = 'DRY_RUN' | 'PRIVATE_DRAFT' | 'LIVE_PUBLIC';
 export type SalesChannel =
   | 'OWN_MALL'
   | 'COUPANG_WING'
@@ -470,6 +471,11 @@ export interface OrderRecord {
   estimatedNetMarginRate: number;
   supplierOrderNo: string | null;
   externalChannelOrderNo: string | null;
+  externalShipmentId?: string | null;
+  externalVendorItemIds?: string[];
+  externalProductOrderIds?: string[];
+  marketplaceAcknowledgedAt?: string | null;
+  marketplaceTrackingPushedAt?: string | null;
   courierName: string | null;
   trackingNumber: string | null;
   slaDispatchDeadlineAt: string;
