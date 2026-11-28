@@ -508,6 +508,14 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
     await upsertProduct(db, updated);
   }
 
+  await emitEvent(
+    db,
+    'P2_MARGIN_GUARD',
+    outOfStockCount > 0 || pausedMarginCount > 0 ? 'WARN' : 'INFO',
+    `[실시간 재고·마진 정기 점검 완료] ${checkedCount}건 라이브 확인`,
+    `재가격 ${repricedCount}건 / 품절차단 ${outOfStockCount}건 / 마진차단 ${pausedMarginCount}건 / 재입고 ${restockedCount}건 (정상 유지 ${Math.max(0, checkedCount - outOfStockCount - pausedMarginCount)}건).`,
+  );
+
   return { checkedCount, repricedCount, pausedMarginCount, outOfStockCount, restockedCount };
 }
 
@@ -571,7 +579,7 @@ export default {
       if (pathname === '/api/admin/bootstrap-info') {
         return jsonResp(req, env, {
           requiresKey: true,
-          localDemoKey: adminKey,
+          localDemoKey: null,
         });
       }
 
