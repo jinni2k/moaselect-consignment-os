@@ -1,8 +1,11 @@
 import {
   CHANNEL_FEE_PROFILES,
+  COUPANG_DISPLAY_CATEGORY_CODES,
   DEFAULT_MARGIN_POLICY,
+  NAVER_LEAF_CATEGORY_IDS,
   isRemotePostalCode,
 } from '../../shared/src/constants.js';
+import { escapeCsvCell, stripHtmlTags } from '../../shared/src/utils/csv.js';
 import {
   calculateMarginBreakdown,
   compareMultiChannelMargins,
@@ -26,12 +29,12 @@ import {
   fetchLiveDomeggookApiItem,
   searchLiveDomeggookApiItems,
 } from '../../shared/src/adapters/domeggookOpenApi.js';
+import type { ConsignmentExceptionScenario } from '../../shared/src/manuals/exceptionPlaybook.js';
 import type {
   AutopilotEventRecord,
   ClaimReason,
   ClaimRecord,
   ClaimType,
-  ConsignmentExceptionScenario,
   CsTicketRecord,
   LedgerEntryRecord,
   MarginPolicy,
@@ -97,6 +100,7 @@ interface WorkerEnv {
   ASSETS?: { fetch(req: Request): Promise<Response> };
   ADMIN_API_KEY?: string;
   CORS_ORIGINS?: string;
+  FIXED_IP_API_BASE?: string;
   DOMEGGOOK_USER_ID?: string;
   DOMEGGOOK_API_KEY?: string;
   DOMEGGOOK_USER_PW?: string;
@@ -109,8 +113,79 @@ interface WorkerEnv {
   NAVER_CLIENT_SECRET?: string;
 }
 
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://moaselect-consignment-os.pages.dev',
+  'https://35-212-218-148.sslip.io',
+  'http://localhost:5173',
+  'http://localhost:4000',
+];
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+};
+
 function uid(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
+async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(a)),
+    crypto.subtle.digest('SHA-256', enc.encode(b)),
+  ]);
+  const bytesA = new Uint8Array(hashA);
+  const bytesB = new Uint8Array(hashB);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < bytesA.length; i += 1) {
+    diff |= bytesA[i]! ^ bytesB[i]!;
+  }
+  return diff === 0;
+}
+
+function toPublicStoreProduct(p: StoreProduct) {
+  return {
+    id: p.id,
+    catalogCode: p.catalogCode,
+    supplierSource: p.supplierSource,
+    supplierItemNo: p.supplierItemNo,
+    title: p.title,
+    categoryName: p.categoryName,
+    sellingPriceKrw: p.sellingPriceKrw,
+    marketReferencePriceKrw: p.marketReferencePriceKrw,
+    customerShippingFeeKrw: p.customerShippingFeeKrw,
+    returnShippingFeeKrw: p.returnShippingFeeKrw,
+    remoteAreaShippingFeeKrw: p.remoteAreaShippingFeeKrw,
+    stockQty: p.stockQty,
+    originCountry: p.originCountry,
+    kcCertNumber: p.kcCertNumber,
+    avgDispatchDays: p.avgDispatchDays,
+    thumbnailUrl: p.thumbnailUrl,
+    imageUrls: p.imageUrls,
+    description: p.description,
+    legalNotice: stripHtmlTags(p.legalNotice),
+    options: p.options.map((o) => ({
+      optionCode: o.optionCode,
+      optionName: o.optionName,
+      sellingDeltaKrw: o.sellingDeltaKrw,
+      stockQty: o.stockQty,
+      active: o.active,
+    })),
+    keywords: p.keywords,
+    salesCount: p.salesCount,
+    channelBadges: p.channelPlans
+      .filter((cp) => cp.status === 'SYNCED')
+      .map((cp) => ({
+        channel: cp.channel,
+        label: cp.channelLabel,
+        priceKrw: cp.recommendedSellingPriceKrw,
+        url: cp.externalProductUrl,
+      })),
+  };
 }
 
 function parseItemNoFromInput(input: string): string | null {
@@ -121,19 +196,34 @@ function parseItemNoFromInput(input: string): string | null {
 }
 
 function corsHeaders(req: Request, env: WorkerEnv): Record<string, string> {
-  const origin = req.headers.get('Origin') ?? '*';
-  const allowed = (env.CORS_ORIGINS ?? '')
+  const origin = req.headers.get('Origin') ?? '';
+  const extraAllowed = (env.CORS_ORIGINS ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  const allowOrigin =
-    allowed.length === 0 || allowed.includes(origin) ? origin : allowed[0] ?? '*';
-  return {
-    'Access-Control-Allow-Origin': allowOrigin,
+  const allowed = new Set([...DEFAULT_ALLOWED_ORIGINS, ...extraAllowed]);
+  const headers: Record<string, string> = {
     'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type,Accept,x-admin-key',
-    'X-Content-Type-Options': 'nosniff',
+    Vary: 'Origin',
+    ...SECURITY_HEADERS,
   };
+  if (origin && allowed.has(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+  }
+  return headers;
+}
+
+function withSecurityHeaders(res: Response): Response {
+  const nextHeaders = new Headers(res.headers);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    nextHeaders.set(k, v);
+  }
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: nextHeaders,
+  });
 }
 
 function jsonResp(req: Request, env: WorkerEnv, data: unknown, status = 200): Response {
@@ -593,7 +683,7 @@ function getDefaultAdaptation(suppliers: SupplierDirectoryEntry[]) {
       supplyPricePaths: ['lItemPrice', 'domeggook.price.supply', 'price.supply'],
       stockPaths: ['lInfoQty', 'domeggook.qty.inventory', 'stockQty'],
       shippingFeePaths: ['lInfoDeli', 'domeggook.deli.fee', 'shippingFee'],
-      lastDriftStatus: 'HEALTHY' as const,
+      lastDriftStatus: 'HEALTHY' as 'HEALTHY' | 'FALLBACK_USED' | 'DRIFT_ALERT',
       lastDriftMessage: `${s.name} 라이브 스키마 정상 일치`,
     })),
     channelOverrides: [],
@@ -613,16 +703,26 @@ export default {
     if (!pathname.startsWith('/api/') && env.ASSETS) {
       const assetRes = await env.ASSETS.fetch(req);
       if (assetRes.status === 404 && !pathname.includes('.')) {
-        return env.ASSETS.fetch(new Request(new URL('/index.html', req.url), req));
+        const spaRes = await env.ASSETS.fetch(new Request(new URL('/index.html', req.url), req));
+        return withSecurityHeaders(spaRes);
       }
-      return assetRes;
+      return withSecurityHeaders(assetRes);
     }
 
-    const adminKey = env.ADMIN_API_KEY || 'moaselect-admin-2026-local-key';
+    const adminKey = env.ADMIN_API_KEY?.trim() || '';
+    const fixedIpBase = (env.FIXED_IP_API_BASE?.trim() || 'https://35-212-218-148.sslip.io').replace(/\/$/, '');
 
-    const checkAdmin = (): Response | null => {
+    const checkAdmin = async (): Promise<Response | null> => {
+      if (!adminKey) {
+        return jsonResp(
+          req,
+          env,
+          { error: 'MISCONFIGURED_AUTH', message: '서버에 ADMIN_API_KEY 시크릿이 설정되지 않았습니다.' },
+          500,
+        );
+      }
       const provided = req.headers.get('x-admin-key') || url.searchParams.get('adminKey') || '';
-      if (provided !== adminKey) {
+      if (!provided || !(await timingSafeEqualStr(provided, adminKey))) {
         return jsonResp(req, env, { error: 'UNAUTHORIZED_ADMIN', message: '운영자 인증 키가 필요합니다.' }, 401);
       }
       return null;
@@ -633,7 +733,12 @@ export default {
         const published = await listProducts(env.DB, 'PUBLISHED');
         return jsonResp(req, env, {
           status: 'ok',
-          runtime: 'cloudflare-workers-d1',
+          runtime: 'cloudflare-pages-d1',
+          authHardened: Boolean(adminKey),
+          domeggookOpenApiConfigured: Boolean(env.DOMEGGOOK_API_KEY?.trim()),
+          naverSmartStoreConfigured: Boolean(env.NAVER_CLIENT_ID?.trim() && env.NAVER_CLIENT_SECRET?.trim()),
+          coupangWingConfigured: Boolean(env.COUPANG_ACCESS_KEY?.trim() && env.COUPANG_SECRET_KEY?.trim()),
+          fixedIpRelay: fixedIpBase,
           publishedProducts: published.length,
           timestamp: new Date().toISOString(),
         });
@@ -665,17 +770,7 @@ export default {
         });
         const policy = await getPolicy(env.DB);
         return jsonResp(req, env, {
-          products: products.map((p) => ({
-            ...p,
-            channelBadges: p.channelPlans
-              .filter((cp) => cp.status === 'SYNCED')
-              .map((cp) => ({
-                channel: cp.channel,
-                label: cp.channelLabel,
-                priceKrw: cp.recommendedSellingPriceKrw,
-                url: cp.externalProductUrl,
-              })),
-          })),
+          products: products.map((p) => toPublicStoreProduct(p)),
           categories: Array.from(new Set(allPublished.map((p) => p.categoryName))),
           shippingPolicy: {
             baseShippingFeeKrw: policy.customerShippingFeeKrw,
@@ -692,17 +787,7 @@ export default {
           return jsonResp(req, env, { error: 'NOT_FOUND', message: '상품을 찾을 수 없거나 판매 중지 상태입니다.' }, 404);
         }
         return jsonResp(req, env, {
-          product: {
-            ...p,
-            channelBadges: p.channelPlans
-              .filter((cp) => cp.status === 'SYNCED')
-              .map((cp) => ({
-                channel: cp.channel,
-                label: cp.channelLabel,
-                priceKrw: cp.recommendedSellingPriceKrw,
-                url: cp.externalProductUrl,
-              })),
-          },
+          product: toPublicStoreProduct(p),
         });
       }
 
@@ -929,6 +1014,12 @@ export default {
       if (pathname === '/api/store/orders/lookup' && req.method === 'GET') {
         const orderNumber = url.searchParams.get('orderNumber')?.trim() ?? '';
         const phone = (url.searchParams.get('phone') ?? '').replace(/\D/g, '');
+        if (!orderNumber && !phone) {
+          return jsonResp(req, env, { error: 'MISSING_QUERY', message: '주문번호 또는 연락처를 입력하세요.' }, 400);
+        }
+        if (phone && phone.length < 8) {
+          return jsonResp(req, env, { error: 'INVALID_PHONE', message: '유효한 연락처(숫자 8자리 이상)를 입력하세요.' }, 400);
+        }
         const allOrders = (
           await env.DB.prepare('SELECT data_json FROM orders ORDER BY created_at DESC LIMIT 50').all<{ data_json: string }>()
         ).results.map((r) => JSON.parse(r.data_json) as OrderRecord);
@@ -936,7 +1027,7 @@ export default {
         const matched = allOrders.filter((o) => {
           if (orderNumber && o.orderNumber !== orderNumber) return false;
           if (phone && o.customerPhone.replace(/\D/g, '') !== phone) return false;
-          return Boolean(orderNumber || phone);
+          return true;
         });
         const allClaims = (
           await env.DB.prepare('SELECT data_json FROM claims ORDER BY created_at DESC LIMIT 50').all<{ data_json: string }>()
@@ -1059,7 +1150,7 @@ export default {
 
       // === ADMIN ROUTES ===
       if (pathname.startsWith('/api/admin/')) {
-        const denied = checkAdmin();
+        const denied = await checkAdmin();
         if (denied) return denied;
       }
 
@@ -1290,12 +1381,32 @@ export default {
 
       if (pathname === '/api/admin/ledger/export.csv' && req.method === 'GET') {
         const entries = (await env.DB.prepare('SELECT data_json FROM ledger_entries ORDER BY created_at DESC LIMIT 1000').all<{ data_json: string }>()).results.map((r) => JSON.parse(r.data_json) as LedgerEntryRecord);
-        const header = '발생일시,주문번호,판매채널,분개유형,매출액(원),공급매입원가(원),배송비원가(원),PG수수료(원),채널수수료(원),예상부가세(원),실질순이익(원),적요';
-        const rows = entries.map((e) => `${e.createdAt},${e.orderNumber},${e.salesChannel},${e.entryType},${e.grossRevenueKrw},${e.supplyCostKrw},${e.shippingCostKrw},${e.pgFeeKrw},${e.channelFeeKrw},${e.vatPayableKrw},${e.netProfitKrw},"${e.memo.replace(/"/g, '""')}"`);
+        const header = '발생일시,주문번호,판매채널,분개유형,매출액(원),공급매입원가(원),배송비원가(원),PG수수료(원),채널수수료(원),예상부가세(원),클레임손실(원),실질순이익(원),세금계산서상태,정산확정,적요';
+        const rows = entries.map((e) =>
+          [
+            e.createdAt,
+            e.orderNumber,
+            e.salesChannel,
+            e.entryType,
+            e.grossRevenueKrw,
+            e.supplyCostKrw,
+            e.shippingCostKrw,
+            e.pgFeeKrw,
+            e.channelFeeKrw,
+            e.vatPayableKrw,
+            e.claimLossKrw ?? 0,
+            e.netProfitKrw,
+            e.taxInvoiceStatus ?? 'ISSUED',
+            e.settled ? '확정' : '미정산',
+            e.memo ?? '',
+          ]
+            .map((cell) => escapeCsvCell(cell))
+            .join(','),
+        );
         return new Response(`\uFEFF${header}\n${rows.join('\n')}`, {
           headers: {
             'Content-Type': 'text/csv; charset=utf-8',
-            'Content-Disposition': 'attachment; filename="moaselect-vat-ledger.csv"',
+            'Content-Disposition': `attachment; filename="moaselect-vat-ledger-${new Date().toISOString().slice(0, 10)}.csv"`,
             ...corsHeaders(req, env),
           },
         });
@@ -1347,10 +1458,11 @@ export default {
               synced: wing?.status === 'SYNCED',
               externalProductId: wing?.externalProductId ?? null,
               payload: {
-                displayCategoryCode: Number(wing?.displayCategoryCode ?? 77832),
+                displayCategoryCode: Number(wing?.displayCategoryCode ?? COUPANG_DISPLAY_CATEGORY_CODES[p.categoryName] ?? 77832),
                 sellerProductName: p.title,
                 salePrice: wing?.recommendedSellingPriceKrw ?? p.sellingPriceKrw,
-                sourceUrl: p.sourceUrl,
+                brand: '모아셀렉트',
+                modelNo: `MS-${p.supplierItemNo}`,
                 images: [{ imageType: 'REPRESENTATION', vendorPath: p.thumbnailUrl }],
               },
             },
@@ -1359,6 +1471,7 @@ export default {
               externalProductId: naver?.externalProductId ?? null,
               payload: {
                 originProduct: {
+                  leafCategoryId: NAVER_LEAF_CATEGORY_IDS[p.categoryName] ?? '50004540',
                   name: p.title,
                   salePrice: naver?.recommendedSellingPriceKrw ?? p.sellingPriceKrw,
                   stockQuantity: p.stockQty,
@@ -1442,8 +1555,43 @@ export default {
       }
 
       if (pathname === '/api/admin/integrations' && req.method === 'GET') {
-        const cfg = await getConfig(env.DB, env);
         const bundle = await getStaticBundle(req, env);
+        try {
+          const relayRes = await fetch(`${fixedIpBase}/api/admin/integrations`, {
+            headers: { 'x-admin-key': adminKey, Accept: 'application/json' },
+            signal: AbortSignal.timeout(12000),
+          });
+          if (relayRes.ok) {
+            const relayed = (await relayRes.json()) as Record<string, unknown>;
+            const relayCfg = asObj(relayed.config);
+            if (Object.keys(relayCfg).length > 0) {
+              const cur = await getConfig(env.DB, env);
+              await setKv(env.DB, 'integration_config', {
+                ...cur,
+                mode: relayCfg.mode === 'SANDBOX' || relayCfg.mode === 'LIVE' ? relayCfg.mode : cur.mode,
+                market: relayCfg.market === 'dome' || relayCfg.market === 'supply' ? relayCfg.market : cur.market,
+                userId: asStr(relayCfg.userId) || cur.userId,
+                apiKeyConfigured: Boolean(relayCfg.apiKeyConfigured ?? cur.apiKeyConfigured),
+                hasPassword: Boolean(relayCfg.hasPassword ?? cur.hasPassword),
+                coupangWingEnabled: typeof relayCfg.coupangWingEnabled === 'boolean' ? relayCfg.coupangWingEnabled : cur.coupangWingEnabled,
+                coupangVendorId: asStr(relayCfg.coupangVendorId) || cur.coupangVendorId,
+                coupangAccessKeyConfigured: Boolean(relayCfg.coupangAccessKeyConfigured ?? cur.coupangAccessKeyConfigured),
+                coupangOutboundCode: asStr(relayCfg.coupangOutboundCode) || cur.coupangOutboundCode,
+                coupangReturnCenterCode: asStr(relayCfg.coupangReturnCenterCode) || cur.coupangReturnCenterCode,
+                naverSmartStoreEnabled: typeof relayCfg.naverSmartStoreEnabled === 'boolean' ? relayCfg.naverSmartStoreEnabled : cur.naverSmartStoreEnabled,
+                naverClientIdConfigured: Boolean(relayCfg.naverClientIdConfigured ?? cur.naverClientIdConfigured),
+                autopilotEnabled: typeof relayCfg.autopilotEnabled === 'boolean' ? relayCfg.autopilotEnabled : cur.autopilotEnabled,
+                autopilotIntervalSec: asNum(relayCfg.autopilotIntervalSec, cur.autopilotIntervalSec),
+                lastHealthCheckAt: new Date().toISOString(),
+                lastHealthStatus: 'OK',
+              });
+            }
+            return jsonResp(req, env, { ...relayed, suppliers: bundle.suppliers });
+          }
+        } catch {
+          // Graceful fallback to D1 + Domeggook Open API if fixed-IP relay is unreachable
+        }
+        const cfg = await getConfig(env.DB, env);
         const health = env.DOMEGGOOK_API_KEY?.trim()
           ? await checkDomeggookOpenApiHealth({
               apiKey: env.DOMEGGOOK_API_KEY,
@@ -1454,34 +1602,103 @@ export default {
         return jsonResp(req, env, {
           config: cfg,
           health,
+          coupangHealth: {
+            ok: false,
+            message: '고정 IP 릴레이 서버 일시 응답 지연 (잠시 후 다시 점검하세요)',
+          },
+          naverHealth: {
+            ok: false,
+            message: '고정 IP 릴레이 서버 일시 응답 지연 (잠시 후 다시 점검하세요)',
+          },
           suppliers: bundle.suppliers,
+        });
+      }
+
+      if (pathname === '/api/admin/integrations/test' && req.method === 'POST') {
+        try {
+          const relayRes = await fetch(`${fixedIpBase}/api/admin/integrations/test`, {
+            method: 'POST',
+            headers: {
+              'x-admin-key': adminKey,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: '{}',
+            signal: AbortSignal.timeout(15000),
+          });
+          if (relayRes.ok) {
+            const relayed = (await relayRes.json()) as Record<string, unknown>;
+            return jsonResp(req, env, relayed);
+          }
+        } catch {
+          // Fallback below
+        }
+        const cfg = await getConfig(env.DB, env);
+        const health = env.DOMEGGOOK_API_KEY?.trim()
+          ? await checkDomeggookOpenApiHealth({
+              apiKey: env.DOMEGGOOK_API_KEY,
+              endpoint: cfg.endpoint,
+              market: cfg.market,
+            })
+          : { ok: false, message: '도매꾹 Open API 키 미등록' };
+        return jsonResp(req, env, {
+          config: cfg,
+          health,
+          coupangHealth: { ok: false, message: '고정 IP 릴레이 서버 응답 지연' },
+          naverHealth: { ok: false, message: '고정 IP 릴레이 서버 응답 지연' },
         });
       }
 
       if (pathname === '/api/admin/integrations' && req.method === 'PUT') {
         const rawPatch = asObj(await req.json().catch(() => ({})));
         const current = await getConfig(env.DB, env);
-        // Never persist raw API keys or passwords into D1 kv_settings; secrets live strictly in Cloudflare Pages secret_text bindings.
+        // Never persist raw API keys or passwords into D1 kv_settings; forward full payload securely over HTTPS to GCP fixed-IP server.
+        let relayedResult: Record<string, unknown> | null = null;
+        try {
+          const relayRes = await fetch(`${fixedIpBase}/api/admin/integrations`, {
+            method: 'PUT',
+            headers: {
+              'x-admin-key': adminKey,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify(rawPatch),
+            signal: AbortSignal.timeout(15000),
+          });
+          if (relayRes.ok) {
+            relayedResult = (await relayRes.json()) as Record<string, unknown>;
+          }
+        } catch {
+          // Continue with non-secret D1 persistence below
+        }
+
+        const relayCfg = asObj(relayedResult?.config);
         const safeCfg: PlatformIntegrationConfig = {
           ...current,
           mode: rawPatch.mode === 'SANDBOX' || rawPatch.mode === 'LIVE' ? rawPatch.mode : current.mode,
           endpoint: asStr(rawPatch.endpoint) || current.endpoint,
           market: rawPatch.market === 'dome' || rawPatch.market === 'supply' ? rawPatch.market : current.market,
           userId: rawPatch.userId !== undefined ? asStr(rawPatch.userId) : current.userId,
+          apiKeyConfigured: Boolean(relayCfg.apiKeyConfigured ?? current.apiKeyConfigured),
+          hasPassword: Boolean(relayCfg.hasPassword ?? current.hasPassword),
           coupangWingEnabled:
             typeof rawPatch.coupangWingEnabled === 'boolean' ? rawPatch.coupangWingEnabled : current.coupangWingEnabled,
           coupangVendorId:
             rawPatch.coupangVendorId !== undefined ? asStr(rawPatch.coupangVendorId) : current.coupangVendorId,
+          coupangAccessKeyConfigured: Boolean(relayCfg.coupangAccessKeyConfigured ?? current.coupangAccessKeyConfigured),
           coupangOutboundCode:
-            rawPatch.coupangOutboundCode !== undefined ? asStr(rawPatch.coupangOutboundCode) : current.coupangOutboundCode,
+            asStr(relayCfg.coupangOutboundCode) ||
+            (rawPatch.coupangOutboundCode !== undefined ? asStr(rawPatch.coupangOutboundCode) : current.coupangOutboundCode),
           coupangReturnCenterCode:
-            rawPatch.coupangReturnCenterCode !== undefined
+            asStr(relayCfg.coupangReturnCenterCode) ||
+            (rawPatch.coupangReturnCenterCode !== undefined
               ? asStr(rawPatch.coupangReturnCenterCode)
-              : current.coupangReturnCenterCode,
+              : current.coupangReturnCenterCode),
           naverSmartStoreEnabled:
             typeof rawPatch.naverSmartStoreEnabled === 'boolean'
               ? rawPatch.naverSmartStoreEnabled
               : current.naverSmartStoreEnabled,
+          naverClientIdConfigured: Boolean(relayCfg.naverClientIdConfigured ?? current.naverClientIdConfigured),
           autopilotEnabled:
             typeof rawPatch.autopilotEnabled === 'boolean' ? rawPatch.autopilotEnabled : current.autopilotEnabled,
           autopilotIntervalSec:
@@ -1489,17 +1706,24 @@ export default {
               ? Math.max(60, Math.round(asNum(rawPatch.autopilotIntervalSec, current.autopilotIntervalSec)))
               : current.autopilotIntervalSec,
         };
-        const health = env.DOMEGGOOK_API_KEY?.trim()
-          ? await checkDomeggookOpenApiHealth({
-              apiKey: env.DOMEGGOOK_API_KEY,
-              endpoint: safeCfg.endpoint,
-              market: safeCfg.market,
-            })
-          : { ok: true, message: 'Cloudflare Workers + D1 설정 저장 완료 (시크릿 키는 Cloudflare 암호화 환경변수에서 관리)' };
+        const health = relayedResult?.health
+          ? (relayedResult.health as { ok: boolean; message: string })
+          : env.DOMEGGOOK_API_KEY?.trim()
+            ? await checkDomeggookOpenApiHealth({
+                apiKey: env.DOMEGGOOK_API_KEY,
+                endpoint: safeCfg.endpoint,
+                market: safeCfg.market,
+              })
+            : { ok: true, message: 'Cloudflare Workers + D1 설정 저장 완료' };
         safeCfg.lastHealthCheckAt = new Date().toISOString();
         safeCfg.lastHealthStatus = health.ok ? 'OK' : 'DEGRADED';
         await setKv(env.DB, 'integration_config', safeCfg);
-        return jsonResp(req, env, { config: safeCfg, health });
+        return jsonResp(req, env, {
+          config: safeCfg,
+          health,
+          coupangHealth: relayedResult?.coupangHealth,
+          naverHealth: relayedResult?.naverHealth,
+        });
       }
 
       if (pathname === '/api/admin/adaptation' && req.method === 'GET') {

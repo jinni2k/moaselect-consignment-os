@@ -121,7 +121,7 @@ DOMEGGOOK_API_ENDPOINT=https://www.domeggook.com/ssl/api/
 DOMEGGOOK_MARKET=supply
 DATABASE_PATH=./data/consignment.db
 AUTOPILOT_ENABLED=true
-AUTOPILOT_TICK_MS=30000
+AUTOPILOT_TICK_MS=1800000
 ENVFILE
   chmod 600 .env
   echo "[INFO] Generated fresh 48-char ADMIN_API_KEY in ${APP_DIR}/.env"

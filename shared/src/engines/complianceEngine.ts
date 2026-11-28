@@ -1,4 +1,5 @@
 import {
+  CUSTOM_B2B_KEYWORDS,
   PROHIBITED_ADVERTISING_TERMS,
   PROTECTED_BRAND_TERMS,
   RESTRICTED_CATEGORY_KEYWORDS,
@@ -83,6 +84,17 @@ export function screenCompliance(item: SupplierItemRaw): ComplianceResult {
         ruleCode: 'RESTRICTED_CATEGORY',
         matchedTerm: restricted,
         message: `취급 불가 또는 법정 제한 품목 키워드("${restricted}")가 감지되었습니다.`,
+      });
+    }
+  }
+
+  for (const b2b of CUSTOM_B2B_KEYWORDS) {
+    if (combinedText.includes(b2b.toLowerCase())) {
+      issues.push({
+        severity: 'BLOCK',
+        ruleCode: 'RESTRICTED_CATEGORY',
+        matchedTerm: b2b,
+        message: `B2B 주문제작·인쇄 판촉 상품("${b2b}")은 낱개 위탁판매 대상에서 자동 제외됩니다.`,
       });
     }
   }

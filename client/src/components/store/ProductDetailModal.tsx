@@ -254,7 +254,11 @@ export function ProductDetailModal({ product, onClose, onAddToCart, onToast }: P
                 전자상거래법 상품정보제공고시 및 교환·반품 정책 보기
               </summary>
               <pre className="mt-2.5 whitespace-pre-wrap font-sans leading-relaxed text-[#5C6068]">
-                {product.legalNotice}
+                {product.legalNotice
+                  .replace(/<br\s*\/?>/gi, '\n')
+                  .replace(/<\/p>\s*<p>/gi, '\n')
+                  .replace(/<\/?[^>]+(>|$)/g, '')
+                  .trim()}
               </pre>
             </details>
           </div>

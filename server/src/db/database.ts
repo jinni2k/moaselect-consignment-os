@@ -160,23 +160,25 @@ export class ConsignmentDatabase {
       this.setKv('margin_policy', DEFAULT_MARGIN_POLICY, now);
     }
     if (!this.getKv<PlatformIntegrationConfig>('integration_config')) {
+      const isLiveMode = process.env.DOMEGGOOK_MODE === 'LIVE';
+      const defaultTickMs = isLiveMode ? 1800000 : 30000;
       const initialConfig: PlatformIntegrationConfig = {
-        mode: (process.env.DOMEGGOOK_MODE === 'LIVE' ? 'LIVE' : 'SANDBOX'),
+        mode: isLiveMode ? 'LIVE' : 'SANDBOX',
         endpoint: process.env.DOMEGGOOK_API_ENDPOINT || 'https://www.domeggook.com/ssl/api/',
         market: process.env.DOMEGGOOK_MARKET === 'dome' ? 'dome' : 'supply',
         apiKeyConfigured: Boolean(process.env.DOMEGGOOK_API_KEY),
         userId: process.env.DOMEGGOOK_USER_ID || '',
         hasPassword: Boolean(process.env.DOMEGGOOK_USER_PW),
-        emoneyBalanceKrw: 1200000,
+        emoneyBalanceKrw: isLiveMode ? 0 : 1200000,
         coupangWingEnabled: true,
-        coupangVendorId: process.env.COUPANG_VENDOR_ID || 'A00881234',
+        coupangVendorId: process.env.COUPANG_VENDOR_ID || (isLiveMode ? '' : 'A00881234'),
         coupangAccessKeyConfigured: Boolean(process.env.COUPANG_ACCESS_KEY),
-        coupangOutboundCode: process.env.COUPANG_OUTBOUND_CODE || 'OUT-KR-SEOUL-01',
-        coupangReturnCenterCode: process.env.COUPANG_RETURN_CENTER_CODE || 'RET-KR-SEOUL-01',
+        coupangOutboundCode: process.env.COUPANG_OUTBOUND_CODE || (isLiveMode ? '' : 'OUT-KR-SEOUL-01'),
+        coupangReturnCenterCode: process.env.COUPANG_RETURN_CENTER_CODE || (isLiveMode ? '' : 'RET-KR-SEOUL-01'),
         naverSmartStoreEnabled: true,
         naverClientIdConfigured: Boolean(process.env.NAVER_CLIENT_ID),
         autopilotEnabled: process.env.AUTOPILOT_ENABLED !== 'false',
-        autopilotIntervalSec: Math.max(10, Math.round(Number(process.env.AUTOPILOT_TICK_MS || 30000) / 1000)),
+        autopilotIntervalSec: Math.max(10, Math.round(Number(process.env.AUTOPILOT_TICK_MS || defaultTickMs) / 1000)),
         lastHealthCheckAt: now,
         lastHealthStatus: 'OK',
       };

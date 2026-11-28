@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { MarginBreakdown, MarginPolicy, SalesChannel } from '@shared/types';
 import { Calculator, Save, Shield } from 'lucide-react';
 import { apiRequest } from '../../lib/apiClient';
@@ -23,6 +23,10 @@ const CHANNEL_LABELS: Record<SalesChannel, string> = {
 export function MarginLabTab({ policy, onPolicySaved, onNotify }: Props) {
   const [form, setForm] = useState<MarginPolicy>(policy);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setForm(policy);
+  }, [policy]);
 
   // Simulator inputs
   const [supplyPrice, setSupplyPrice] = useState(11000);

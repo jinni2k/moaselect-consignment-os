@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
-import type {
-  AdapterMode,
-  ChannelListingPlan,
-  StoreProduct,
+import {
+  NAVER_LEAF_CATEGORY_IDS,
+  type AdapterMode,
+  type ChannelListingPlan,
+  type StoreProduct,
 } from '../../../shared/src/index.js';
 import {
   checkNaverCommerceHealth,
@@ -23,6 +24,8 @@ export interface CoupangWingCredentials {
   secretKey: string;
   outboundShippingPlaceCode: string;
   returnCenterCode: string;
+  vendorUserId?: string;
+  asContactPhone?: string;
 }
 
 export interface NaverSmartStoreCredentials {
@@ -30,6 +33,9 @@ export interface NaverSmartStoreCredentials {
   enabled: boolean;
   clientId: string;
   clientSecret: string;
+  releaseAddressBookNo?: number;
+  returnAddressBookNo?: number;
+  asContactPhone?: string;
 }
 
 export function buildCoupangHmacHeader(params: {
@@ -60,10 +66,13 @@ export function buildCoupangWingProductPayload(
   creds: CoupangWingCredentials,
 ): Record<string, unknown> {
   const deliveryChargeType = plan.customerShippingFeeKrw === 0 ? 'FREE' : 'CONDITIONAL_FREE';
+  const outboundNum = Number(creds.outboundShippingPlaceCode);
+  const asPhone = creds.asContactPhone?.trim() || process.env.SELLER_CS_PHONE?.trim() || '';
   return {
     displayCategoryCode: Number(plan.displayCategoryCode) || 77832,
     sellerProductName: product.title,
-    vendorId: creds.vendorId || 'A00000000',
+    vendorId: creds.vendorId || '',
+    vendorUserId: creds.vendorUserId || creds.vendorId || '',
     saleStartedAt: new Date().toISOString().slice(0, 19),
     saleEndedAt: '2099-01-01T23:59:59',
     brand: '모아셀렉트',
@@ -75,11 +84,11 @@ export function buildCoupangWingProductPayload(
     deliveryChargeOnReturn: product.returnShippingFeeKrw,
     remoteAreaDeliverable: 'Y',
     unionDeliveryType: product.canMergeShipping ? 'UNION_DELIVERY' : 'NOT_UNION_DELIVERY',
-    outboundShippingPlaceCode: creds.outboundShippingPlaceCode || 'OUT-DEFAULT',
-    returnCenterCode: creds.returnCenterCode || 'RET-DEFAULT',
+    outboundShippingPlaceCode: Number.isFinite(outboundNum) && outboundNum > 0 ? outboundNum : creds.outboundShippingPlaceCode,
+    returnCenterCode: creds.returnCenterCode || '',
     returnCharge: product.returnShippingFeeKrw,
     afterServiceInformation: '모아셀렉트 자동화 고객센터 (24시간 SLA 응답)',
-    afterServiceContactNumber: '070-0000-0000',
+    afterServiceContactNumber: asPhone,
     items: product.options.map((opt) => ({
       itemName: opt.optionName,
       originalPrice: Math.max(plan.recommendedSellingPriceKrw + opt.sellingDeltaKrw, product.marketReferencePriceKrw),
@@ -93,6 +102,16 @@ export function buildCoupangWingProductPayload(
       parallelImported: 'NOT_PARALLEL_IMPORTED',
       overseasPurchased: 'NOT_OVERSEAS_PURCHASED',
       externalVendorSku: `${product.catalogCode}-${opt.optionCode}`,
+      modelNo: `MS-${product.supplierItemNo}`,
+      barcode: '',
+      emptyBarcode: true,
+      emptyBarcodeReason: '위탁판매 자체관리 상품으로 바코드 미부여',
+      attributes: [
+        {
+          attributeTypeName: '옵션',
+          attributeValueName: opt.optionName,
+        },
+      ],
       certifications: product.kcCertNumber
         ? [{ certificationType: 'KC_SAFETY', certificationCode: product.kcCertNumber }]
         : [{ certificationType: 'NOT_REQUIRED', certificationCode: '' }],
@@ -103,12 +122,18 @@ export function buildCoupangWingProductPayload(
           vendorPath: product.thumbnailUrl,
         },
       ],
+      contents: [
+        {
+          contentsType: 'TEXT',
+          contentDetails: [{ content: `${product.description}\n\n${product.legalNotice}`, detailType: 'TEXT' }],
+        },
+      ],
       notices: [
         { noticeCategoryName: '기타 재화', noticeCategoryDetailName: '품명 및 모델명', content: product.title },
         { noticeCategoryName: '기타 재화', noticeCategoryDetailName: 'KC 인증정보', content: product.kcCertNumber ?? '해당없음' },
         { noticeCategoryName: '기타 재화', noticeCategoryDetailName: '제조국(원산지)', content: product.originCountry },
         { noticeCategoryName: '기타 재화', noticeCategoryDetailName: '제조자(수입자)', content: product.supplierName },
-        { noticeCategoryName: '기타 재화', noticeCategoryDetailName: 'A/S 책임자와 전화번호', content: '모아셀렉트 고객센터' },
+        { noticeCategoryName: '기타 재화', noticeCategoryDetailName: 'A/S 책임자와 전화번호', content: asPhone ? `모아셀렉트 고객센터 (${asPhone})` : '모아셀렉트 고객센터 (1:1 문의)' },
       ],
     })),
   };
@@ -117,12 +142,27 @@ export function buildCoupangWingProductPayload(
 export function buildNaverSmartStorePayload(
   product: StoreProduct,
   plan: ChannelListingPlan,
+  creds?: Partial<NaverSmartStoreCredentials>,
 ): Record<string, unknown> {
+  const numericCat = /^\d{6,12}$/.test(plan.displayCategoryCode)
+    ? plan.displayCategoryCode
+    : (NAVER_LEAF_CATEGORY_IDS[product.categoryName] ?? '50004540');
+  const asPhone = creds?.asContactPhone?.trim() || process.env.SELLER_CS_PHONE?.trim() || '';
+  const claimDeliveryInfo: Record<string, unknown> = {
+    returnDeliveryFee: product.returnShippingFeeKrw,
+    exchangeDeliveryFee: product.returnShippingFeeKrw * 2,
+  };
+  if (creds?.releaseAddressBookNo) {
+    claimDeliveryInfo.releaseAddressBookNo = creds.releaseAddressBookNo;
+  }
+  if (creds?.returnAddressBookNo) {
+    claimDeliveryInfo.returnAddressBookNo = creds.returnAddressBookNo;
+  }
   return {
     originProduct: {
       statusType: product.status === 'PUBLISHED' ? 'SALE' : 'SUSPENSION',
       saleType: 'NEW',
-      leafCategoryId: plan.displayCategoryCode,
+      leafCategoryId: numericCat,
       name: product.title,
       detailContent: `${product.description}\n\n${product.legalNotice}`,
       images: {
@@ -139,18 +179,15 @@ export function buildNaverSmartStorePayload(
           baseFee: plan.customerShippingFeeKrw,
           freeConditionalAmount: 50000,
         },
-        claimDeliveryInfo: {
-          returnDeliveryFee: product.returnShippingFeeKrw,
-          exchangeDeliveryFee: product.returnShippingFeeKrw * 2,
-        },
+        claimDeliveryInfo,
       },
       detailAttribute: {
         afterServiceInfo: {
-          afterServiceTelephoneNumber: '070-0000-0000',
+          afterServiceTelephoneNumber: asPhone,
           afterServiceGuideContent: '24시간 자동 CS 및 반품·교환 원클릭 처리',
         },
         originAreaInfo: {
-          originAreaCode: product.originCountry.includes('대한민국') ? '00' : '02',
+          originAreaCode: product.originCountry.includes('대한민국') || product.originCountry.includes('국산') ? '00' : '02',
           content: product.originCountry,
         },
         optionInfo: {
@@ -197,6 +234,7 @@ export class MarketplaceChannelAdapter {
     product: StoreProduct,
     plan: ChannelListingPlan,
     creds: CoupangWingCredentials,
+    options?: { publishLive?: boolean },
   ): Promise<{
     synced: boolean;
     externalProductId: string | null;
@@ -216,7 +254,13 @@ export class MarketplaceChannelAdapter {
       };
     }
 
-    if (creds.mode === 'LIVE' && creds.enabled && creds.accessKey && creds.secretKey) {
+    if (
+      options?.publishLive &&
+      creds.mode === 'LIVE' &&
+      creds.enabled &&
+      creds.accessKey &&
+      creds.secretKey
+    ) {
       const path = '/v2/providers/seller_api/apis/api/v1/marketplace/seller-products';
       const authHeader = buildCoupangWingHmacAuthorization({
         method: 'POST',
@@ -256,9 +300,12 @@ export class MarketplaceChannelAdapter {
     return {
       synced: true,
       externalProductId: plan.externalProductId ?? `CPW-${product.supplierItemNo}`,
-      mode: 'SANDBOX',
+      mode: creds.mode,
       payload,
-      message: '쿠팡 윙 매뉴얼 전 항목 검증 통과 및 등록 페이로드 동기화 완료(SANDBOX)',
+      message:
+        creds.mode === 'LIVE' && creds.enabled && creds.accessKey && creds.secretKey
+          ? '쿠팡 윙 Open API LIVE 인증 준비 완료 (실등록 대기 · 드라이런 검증 통과)'
+          : '쿠팡 윙 매뉴얼 전 항목 검증 통과 및 등록 페이로드 동기화 완료(SANDBOX)',
     };
   }
 
@@ -289,7 +336,7 @@ export class MarketplaceChannelAdapter {
     payload: Record<string, unknown>;
     message: string;
   }> {
-    const payload = buildNaverSmartStorePayload(product, plan);
+    const payload = buildNaverSmartStorePayload(product, plan, creds);
     if (plan.status !== 'SYNCED') {
       return {
         synced: false,

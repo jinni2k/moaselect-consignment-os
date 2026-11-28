@@ -2,6 +2,7 @@ import {
   ALL_SALES_CHANNELS,
   CHANNEL_FEE_PROFILES,
   COUPANG_DISPLAY_CATEGORY_CODES,
+  NAVER_LEAF_CATEGORY_IDS,
   getChannelCommissionRate,
 } from '../constants.js';
 import { auditItemAgainstChannelManual } from '../manuals/sellerManuals.js';
@@ -77,7 +78,9 @@ export function buildChannelListingPlans(
     const displayCategoryCode =
       channel === 'COUPANG_WING'
         ? (COUPANG_DISPLAY_CATEGORY_CODES[item.categoryName] ?? '77832')
-        : item.categoryCode;
+        : channel === 'NAVER_SMARTSTORE'
+          ? (NAVER_LEAF_CATEGORY_IDS[item.categoryName] ?? '50004540')
+          : item.categoryCode;
 
     const prefixMap: Record<SalesChannel, string> = {
       OWN_MALL: 'OWN',

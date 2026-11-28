@@ -282,7 +282,7 @@ export const CHANNEL_FEE_PROFILES: Record<SalesChannel, ChannelFeeProfile> = {
 export const COUPANG_DISPLAY_CATEGORY_CODES: Record<string, string> = {
   '주방·생활용품': '77832',
   '수납·정리': '78415',
-  '디지털·PC주변': '78647',
+  '디지털·PC주변': '62895',
   '홈데코·조명': '77421',
   '캠핑·아웃도어': '79204',
   '차량용품': '79611',
@@ -290,6 +290,20 @@ export const COUPANG_DISPLAY_CATEGORY_CODES: Record<string, string> = {
   '패션·잡화': '69182',
   '뷰티·퍼스널케어': '56137',
   '건강·피트니스': '79388',
+};
+
+// Verified live against Naver Commerce API (/external/v1/categories?last=true)
+export const NAVER_LEAF_CATEGORY_IDS: Record<string, string> = {
+  '주방·생활용품': '50004540',
+  '디지털·PC주변': '50001581',
+  '수납·정리': '50002467',
+  '홈데코·조명': '50003332',
+  '캠핑·아웃도어': '50009361',
+  '차량용품': '50004113',
+  '반려동물': '50006674',
+  '건강·피트니스': '50001527',
+  '패션·잡화': '50015340',
+  '뷰티·퍼스널케어': '50004379',
 };
 
 export const CATEGORY_RETURN_RESERVE_RATES: Record<string, number> = {
@@ -373,6 +387,19 @@ export const RESTRICTED_CATEGORY_KEYWORDS: readonly string[] = [
   '이미테이션',
 ];
 
+export const CUSTOM_B2B_KEYWORDS: readonly string[] = [
+  '주문제작',
+  '레이저 각인',
+  '인쇄 제작',
+  '로고 인쇄',
+  '판촉물',
+  '기념품 제작',
+  '답례품 제작',
+  '맞춤제작',
+  '단체인쇄',
+  '인쇄제작',
+];
+
 export const TITLE_SPAM_PATTERNS: readonly RegExp[] = [
   /\[[^\]]*(무료배송|당일출고|특가|최저가|도매|공급|할인|이벤트|사은품|인기|강력추천)[^\]]*\]/gi,
   /\([^)]*(도매가|위탁|배송대행|최저가|초특가|한정수량)[^)]*\)/gi,
@@ -393,6 +420,7 @@ export const JEJU_POSTAL_PREFIXES: readonly string[] = [
 export const REMOTE_ISLAND_POSTAL_PREFIXES: readonly string[] = [
   '231', // 인천 옹진군
   '402', // 울릉군
+  '530', // 경남 통영 도서
   '588', // 전남 신안군
   '591', // 전남 완도 도서
 ];

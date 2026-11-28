@@ -689,6 +689,9 @@ export function ManualsAndAdaptationTab({
               />
             </div>
           </div>
+          <p className="text-[11px] text-slate-500">
+            쿠팡 Open API 키는 발급일 기준 180일마다 만료되므로 만료 전 쿠팡 윙에서 재발급 후 이 화면에서 즉시 갱신할 수 있습니다.
+          </p>
         </div>
 
         {/* Section 4: Naver SmartStore */}

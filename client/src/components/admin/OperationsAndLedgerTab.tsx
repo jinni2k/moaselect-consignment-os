@@ -60,12 +60,27 @@ export function OperationsAndLedgerTab({
     }
   };
 
-  const downloadCsv = () => {
+  const downloadCsv = async () => {
     const key = getStoredAdminKey();
-    window.open(
-      buildApiUrl(`/api/admin/ledger/export.csv?adminKey=${encodeURIComponent(key)}`),
-      '_blank',
-    );
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/ledger/export.csv'), {
+        headers: key ? { 'x-admin-key': key } : {},
+      });
+      if (!res.ok) {
+        throw new Error(`CSV 다운로드 실패 (${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `moaselect-vat-ledger-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'CSV 다운로드 실패');
+    }
   };
 
   return (

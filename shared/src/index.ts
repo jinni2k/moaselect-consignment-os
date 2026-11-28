@@ -9,3 +9,4 @@ export * from './engines/selectionEngine.js';
 export * from './engines/orderStateMachine.js';
 export * from './adapters/domemeLivePublicScraper.js';
 export * from './adapters/domeggookOpenApi.js';
+export * from './utils/csv.js';

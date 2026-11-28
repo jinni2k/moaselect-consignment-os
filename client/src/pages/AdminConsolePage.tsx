@@ -51,6 +51,7 @@ interface LiveRule extends SellerManualRule {
 export function AdminConsolePage() {
   const [activeTab, setActiveTab] = useState<AdminTab>('OVERVIEW');
   const [authReady, setAuthReady] = useState(false);
+  const [authVerified, setAuthVerified] = useState(false);
   const [needsManualKey, setNeedsManualKey] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [keyInput, setKeyInput] = useState('');
@@ -105,10 +106,12 @@ export function AdminConsolePage() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [dash, prds, aud, ords, clms, cs, ldg, man] = await Promise.all([
-        apiRequest<DashboardPayload & { policy: MarginPolicy }>('/api/admin/dashboard', {
-          admin: true,
-        }),
+      // Authenticate via primary dashboard first before fanning out 7 secondary requests
+      const dash = await apiRequest<DashboardPayload & { policy: MarginPolicy }>(
+        '/api/admin/dashboard',
+        { admin: true },
+      );
+      const [prds, aud, ords, clms, cs, ldg, man] = await Promise.all([
         apiRequest<{ products: StoreProduct[] }>('/api/admin/products', { admin: true }),
         apiRequest<{ audits: typeof audits }>('/api/admin/sourcing/audits', { admin: true }),
         apiRequest<{ orders: OrderRecord[] }>('/api/admin/orders', { admin: true }),
@@ -134,11 +137,13 @@ export function AdminConsolePage() {
       setExceptions(man.exceptions);
       setAdaptation(man.adaptation);
       setAuthError(null);
+      setAuthVerified(true);
       setNeedsManualKey(false);
     } catch (err) {
       if (err instanceof Error && err.message.includes('인증')) {
         setStoredAdminKey('');
         setAuthReady(false);
+        setAuthVerified(false);
         setAuthError('운영자 인증 키가 유효하지 않습니다. 전용 ADMIN_API_KEY를 입력해 주세요.');
         setNeedsManualKey(true);
       } else {
@@ -163,7 +168,10 @@ export function AdminConsolePage() {
   useEffect(() => {
     if (!authReady) return;
     void loadAll();
+  }, [authReady, loadAll]);
 
+  useEffect(() => {
+    if (!authVerified) return;
     const key = getStoredAdminKey();
     if (!key) return;
 
@@ -188,7 +196,7 @@ export function AdminConsolePage() {
     return () => {
       es.close();
     };
-  }, [authReady, loadAll]);
+  }, [authVerified]);
 
   const handleRunTick = async (forceConfirm: boolean) => {
     setBusyAction('tick');
@@ -337,6 +345,7 @@ export function AdminConsolePage() {
                 setStoredAdminKey('');
                 setKeyInput('');
                 setAuthReady(false);
+                setAuthVerified(false);
                 setNeedsManualKey(true);
               }}
               className="btn-press inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700 hover:bg-slate-100"

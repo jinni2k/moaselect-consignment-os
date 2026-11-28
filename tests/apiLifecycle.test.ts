@@ -266,8 +266,8 @@ describe('Full Autonomous Consignment Platform E2E API Lifecycle', () => {
       const blockedRes = await request(restricted.app)
         .get('/api/health')
         .set('Origin', 'https://evil-site.example')
-        .expect(500);
-      expect(blockedRes.body.message).toContain('허용되지 않은 Origin');
+        .expect(200);
+      expect(blockedRes.headers['access-control-allow-origin']).toBeUndefined();
     } finally {
       restricted.db.close();
       if (prevCors === undefined) delete process.env.CORS_ORIGINS;

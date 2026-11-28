@@ -17,7 +17,7 @@ interface Props {
 export function OrderTrackingAndCsModal({ initialOrderNumber = '', onClose }: Props) {
   const [tab, setTab] = useState<'TRACK' | 'CLAIM' | 'CS'>('TRACK');
   const [orderNumber, setOrderNumber] = useState(initialOrderNumber);
-  const [phone, setPhone] = useState('010-4821-7790');
+  const [phone, setPhone] = useState('');
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [claims, setClaims] = useState<ClaimRecord[]>([]);
   const [lookupError, setLookupError] = useState<string | null>(null);
@@ -26,14 +26,14 @@ export function OrderTrackingAndCsModal({ initialOrderNumber = '', onClose }: Pr
   // Claim state
   const [claimType, setClaimType] = useState<ClaimType>('RETURN');
   const [claimReason, setClaimReason] = useState<ClaimReason>('SUPPLIER_STOCKOUT_ERROR');
-  const [claimDetail, setClaimDetail] = useState('공급사 재고 오류로 상품이 오출고되어 무료 반품 신청합니다.');
+  const [claimDetail, setClaimDetail] = useState('');
   const [claimResult, setClaimResult] = useState<ClaimRecord | null>(null);
 
   // CS state
-  const [csName, setCsName] = useState('김도현');
-  const [csEmail, setCsEmail] = useState('buyer@moaselect.kr');
-  const [csSubject, setCsSubject] = useState('배송 및 송장번호 확인 부탁드립니다');
-  const [csMessage, setCsMessage] = useState('주문한 상품 송장번호와 출고 예정일을 알고 싶습니다.');
+  const [csName, setCsName] = useState('');
+  const [csEmail, setCsEmail] = useState('');
+  const [csSubject, setCsSubject] = useState('');
+  const [csMessage, setCsMessage] = useState('');
   const [csResult, setCsResult] = useState<CsTicketRecord | null>(null);
 
   const handleLookup = async (e: React.FormEvent) => {
@@ -321,6 +321,7 @@ export function OrderTrackingAndCsModal({ initialOrderNumber = '', onClose }: Pr
                   rows={3}
                   value={claimDetail}
                   onChange={(e) => setClaimDetail(e.target.value)}
+                  placeholder="취소·반품·교환 사유를 상세히 입력해 주세요"
                   required
                   className="w-full rounded-lg border border-[#DFDDD4] p-3 text-sm"
                 />

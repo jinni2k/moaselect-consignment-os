@@ -22,6 +22,7 @@ import {
   simulatorShockSchema,
   solveBestShippingAndPrice,
   sourcingRunSchema,
+  stripHtmlTags,
   type SupplierSource,
 } from '../../shared/src/index.js';
 import { MarketplaceChannelAdapter } from './adapters/channelAdapters.js';
@@ -82,8 +83,14 @@ export function createApp(options?: {
     helmet({
       contentSecurityPolicy: false,
       crossOriginResourcePolicy: { policy: 'cross-origin' },
+      frameguard: { action: 'deny' },
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
     }),
   );
+  app.use((_req, res, next) => {
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
   app.use(
     cors({
       origin: (origin, callback) => {
@@ -91,7 +98,7 @@ export function createApp(options?: {
           callback(null, true);
           return;
         }
-        callback(new Error(`허용되지 않은 Origin입니다: ${origin}`));
+        callback(null, false);
       },
       credentials: false,
     }),
@@ -188,7 +195,7 @@ export function createApp(options?: {
         thumbnailUrl: p.thumbnailUrl,
         imageUrls: p.imageUrls,
         description: p.description,
-        legalNotice: p.legalNotice,
+        legalNotice: stripHtmlTags(p.legalNotice),
         options: p.options,
         keywords: p.keywords,
         salesCount: p.salesCount,
@@ -236,7 +243,7 @@ export function createApp(options?: {
         thumbnailUrl: product.thumbnailUrl,
         imageUrls: product.imageUrls,
         description: product.description,
-        legalNotice: product.legalNotice,
+        legalNotice: stripHtmlTags(product.legalNotice),
         options: product.options,
         keywords: product.keywords,
         salesCount: product.salesCount,
@@ -289,6 +296,11 @@ export function createApp(options?: {
     }
 
     if (phone) {
+      const digits = phone.replace(/\D/g, '');
+      if (digits.length < 8) {
+        res.status(400).json({ error: 'INVALID_PHONE', message: '유효한 연락처(숫자 8자리 이상)를 입력하세요.' });
+        return;
+      }
       const orders = db.listOrders({ phone });
       const claims = db
         .listClaims()

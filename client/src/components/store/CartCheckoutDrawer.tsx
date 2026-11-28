@@ -29,13 +29,13 @@ export function CartCheckoutDrawer({
   onClearCart,
   onOrderComplete,
 }: Props) {
-  const [customerName, setCustomerName] = useState('김도현');
-  const [customerPhone, setCustomerPhone] = useState('010-4821-7790');
-  const [customerEmail, setCustomerEmail] = useState('buyer@moaselect.kr');
-  const [postalCode, setPostalCode] = useState('06236');
-  const [address, setAddress] = useState('서울특별시 강남구 테헤란로 152');
-  const [addressDetail, setAddressDetail] = useState('12층 1204호');
-  const [deliveryMemo, setDeliveryMemo] = useState('문 앞에 놓아주세요');
+  const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [customerEmail, setCustomerEmail] = useState('');
+  const [postalCode, setPostalCode] = useState('');
+  const [address, setAddress] = useState('');
+  const [addressDetail, setAddressDetail] = useState('');
+  const [deliveryMemo, setDeliveryMemo] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [completedResult, setCompletedResult] = useState<{
@@ -289,6 +289,7 @@ export function CartCheckoutDrawer({
                     <input
                       value={customerName}
                       onChange={(e) => setCustomerName(e.target.value)}
+                      placeholder="수령인 성함"
                       required
                       className="h-10 w-full rounded-lg border border-[#DFDDD4] px-3 text-sm focus:border-[#0F4C3A] focus:outline-none"
                     />
@@ -298,6 +299,7 @@ export function CartCheckoutDrawer({
                     <input
                       value={customerPhone}
                       onChange={(e) => setCustomerPhone(e.target.value)}
+                      placeholder="010-0000-0000"
                       required
                       className="h-10 w-full rounded-lg border border-[#DFDDD4] px-3 text-sm tabular-nums focus:border-[#0F4C3A] focus:outline-none"
                     />
@@ -310,6 +312,7 @@ export function CartCheckoutDrawer({
                     <input
                       value={postalCode}
                       onChange={(e) => setPostalCode(e.target.value)}
+                      placeholder="5자리 (예: 06236)"
                       maxLength={5}
                       required
                       className="h-10 w-full rounded-lg border border-[#DFDDD4] px-3 text-sm tabular-nums focus:border-[#0F4C3A] focus:outline-none"
@@ -321,6 +324,7 @@ export function CartCheckoutDrawer({
                       type="email"
                       value={customerEmail}
                       onChange={(e) => setCustomerEmail(e.target.value)}
+                      placeholder="example@email.com"
                       required
                       className="h-10 w-full rounded-lg border border-[#DFDDD4] px-3 text-sm focus:border-[#0F4C3A] focus:outline-none"
                     />
@@ -332,6 +336,7 @@ export function CartCheckoutDrawer({
                   <input
                     value={address}
                     onChange={(e) => setAddress(e.target.value)}
+                    placeholder="도로명 또는 지번 주소를 입력하세요"
                     required
                     className="h-10 w-full rounded-lg border border-[#DFDDD4] px-3 text-sm focus:border-[#0F4C3A] focus:outline-none"
                   />
@@ -343,6 +348,7 @@ export function CartCheckoutDrawer({
                     <input
                       value={addressDetail}
                       onChange={(e) => setAddressDetail(e.target.value)}
+                      placeholder="동·호수 입력"
                       className="h-10 w-full rounded-lg border border-[#DFDDD4] px-3 text-sm focus:border-[#0F4C3A] focus:outline-none"
                     />
                   </div>

@@ -7,6 +7,7 @@ import {
   calculateMarginBreakdown,
   canTransitionOrder,
   classifyAndDraftCsReply,
+  escapeCsvCell,
   evaluateSupplierItem,
   isRemotePostalCode,
   resolveClaimAutomatically,
@@ -1414,8 +1415,10 @@ export class AutopilotService {
         e.netProfitKrw,
         e.taxInvoiceStatus,
         e.settled ? '확정' : '미정산',
-        `"${e.memo.replace(/"/g, '""')}"`,
-      ].join(','),
+        e.memo,
+      ]
+        .map((cell) => escapeCsvCell(cell))
+        .join(','),
     );
     return `\uFEFF${header.join(',')}\n${rows.join('\n')}`;
   }
