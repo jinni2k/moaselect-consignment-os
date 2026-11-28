@@ -325,6 +325,7 @@ export async function registerNaverSmartStoreProductLive(
   creds: NaverCommerceAuthInput,
   payload: Record<string, unknown>,
   representativeImageUrl?: string,
+  options?: { privateDraft?: boolean },
 ): Promise<{
   ok: boolean;
   originProductNo?: string;
@@ -336,7 +337,20 @@ export async function registerNaverSmartStoreProductLive(
 }> {
   const { accessToken } = await issueNaverCommerceToken(creds);
   const bodyPayload = structuredClone(payload);
+  const privateDraft = options?.privateDraft === true;
   let uploadedUrl: string | undefined;
+
+  if (privateDraft) {
+    // Naver POST /v2/products only accepts statusType='SALE' on creation; keep display SUSPENSION & shopping=false
+    // so it is never publicly exposed, then immediately PUT originProduct.statusType='SUSPENSION'.
+    const origin = (bodyPayload.originProduct ?? {}) as Record<string, unknown>;
+    const channel = (bodyPayload.smartstoreChannelProduct ?? {}) as Record<string, unknown>;
+    origin.statusType = 'SALE';
+    channel.channelProductDisplayStatusType = 'SUSPENSION';
+    channel.naverShoppingRegistration = false;
+    bodyPayload.originProduct = origin;
+    bodyPayload.smartstoreChannelProduct = channel;
+  }
 
   if (representativeImageUrl && representativeImageUrl.startsWith('http')) {
     const naverImg = await uploadNaverProductImage(
@@ -387,6 +401,35 @@ export async function registerNaverSmartStoreProductLive(
     ? String(json.smartstoreChannelProductNo)
     : undefined;
 
+  let suspendError: string | undefined;
+  if (privateDraft && originProductNo) {
+    const suspendPayload = structuredClone(bodyPayload);
+    const sOrigin = (suspendPayload.originProduct ?? {}) as Record<string, unknown>;
+    const sChannel = (suspendPayload.smartstoreChannelProduct ?? {}) as Record<string, unknown>;
+    sOrigin.statusType = 'SUSPENSION';
+    sChannel.channelProductDisplayStatusType = 'SUSPENSION';
+    sChannel.naverShoppingRegistration = false;
+    suspendPayload.originProduct = sOrigin;
+    suspendPayload.smartstoreChannelProduct = sChannel;
+
+    const putRes = await fetch(
+      `${NAVER_COMMERCE_BASE}/v2/products/origin-products/${encodeURIComponent(originProductNo)}`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(suspendPayload),
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+    if (!putRes.ok) {
+      const putErr = await putRes.text().catch(() => '');
+      suspendError = `판매중지 전환 실패(${putRes.status}): ${putErr.slice(0, 200)}`;
+    }
+  }
+
   let verifiedStatusType: string | undefined;
   let verifiedDisplayStatus: string | undefined;
   if (originProductNo) {
@@ -398,14 +441,15 @@ export async function registerNaverSmartStoreProductLive(
   }
 
   return {
-    ok: true,
+    ok: !suspendError,
     originProductNo,
     smartstoreChannelProductNo,
     uploadedImageUrl: uploadedUrl,
     verifiedStatusType,
     verifiedDisplayStatus,
-    message:
-      verifiedStatusType && verifiedStatusType !== 'SALE'
+    message: suspendError
+      ? `네이버 원상품(${originProductNo}) 생성 후 ${suspendError}`
+      : verifiedStatusType && verifiedStatusType !== 'SALE'
         ? `네이버 스마트스토어 비공개 등록 완료 (원상품 ${originProductNo}, 상태 ${verifiedStatusType} / 전시 ${verifiedDisplayStatus ?? 'SUSPENSION'})`
         : `네이버 스마트스토어 LIVE 상품 등록 완료 (원상품 ${originProductNo ?? '-'})`,
   };

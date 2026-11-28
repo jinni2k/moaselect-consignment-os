@@ -436,7 +436,9 @@ export async function fetchCoupangOrdersheets(
   const hoursBack = Math.min(24 * 7, Math.max(1, options?.hoursBack ?? 24));
   const now = new Date();
   const from = new Date(now.getTime() - hoursBack * 60 * 60 * 1000);
-  const query = `createdAtFrom=${formatKstDate(from)}&createdAtTo=${formatKstDate(now)}&maxPerPage=50&status=${status}`;
+  const fromKst = encodeURIComponent(`${formatKstDate(from)}+09:00`);
+  const toKst = encodeURIComponent(`${formatKstDate(now)}+09:00`);
+  const query = `createdAtFrom=${fromKst}&createdAtTo=${toKst}&maxPerPage=50&status=${status}`;
 
   const res = await coupangRequest(
     creds,

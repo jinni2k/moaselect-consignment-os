@@ -187,6 +187,8 @@ describe('Private Draft Marketplace Upload & Automated Marketplace Order Loop', 
 
     // Coupang PRIVATE_DRAFT MUST NEVER request approval (requested === false -> 임시저장)
     expect(cpPayload.requested).toBe(false);
+    expect(cpPayload.brand).toBe('');
+    expect(cpPayload.manufacture).toBe('키친위탁공급');
     expect(cpPayload.vendorUserId).toBe('jinni2k');
     expect(cpPayload.returnChargeName).toBe('마켓스탑 반품');
     expect(cpPayload.returnZipCode).toBe('57746');
@@ -215,8 +217,9 @@ describe('Private Draft Marketplace Upload & Automated Marketplace Order Loop', 
     const nvClaim = nvDeli.claimDeliveryInfo as Record<string, unknown>;
     const nvDetail = nvOrigin.detailAttribute as Record<string, unknown>;
 
-    // Naver PRIVATE_DRAFT MUST be WAIT + SUSPENSION + naverShoppingRegistration=false
-    expect(nvOrigin.statusType).toBe('WAIT');
+    // Naver v2 POST requires statusType='SALE' on creation while display is SUSPENSION & shopping=false
+    // (registerNaverSmartStoreProductLive immediately PUTs statusType='SUSPENSION' right after POST)
+    expect(nvOrigin.statusType).toBe('SALE');
     expect(nvChannel.channelProductDisplayStatusType).toBe('SUSPENSION');
     expect(nvChannel.naverShoppingRegistration).toBe(false);
     expect(nvClaim.shippingAddressId).toBe(100910731);

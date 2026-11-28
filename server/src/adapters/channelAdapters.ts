@@ -245,6 +245,9 @@ export function buildCoupangWingProductPayload(
 
   const notices = buildCoupangItemNotices(product, asPhone, options?.categoryMeta);
 
+  const configuredBrandName = process.env.COUPANG_BRAND_NAME?.trim() || '';
+  const configuredBrandId = process.env.COUPANG_BRAND_ID?.trim() || '';
+
   const payload: Record<string, unknown> = {
     displayCategoryCode,
     sellerProductName: safeTitle,
@@ -254,8 +257,9 @@ export function buildCoupangWingProductPayload(
     saleEndedAt: '2099-01-01T23:59:59',
     generalProductName: safeTitle,
     productGroup: product.categoryName || '생활용품',
-    brand: '모아셀렉트',
-    manufacturer: product.supplierName || '모아셀렉트 협력공급사',
+    brand: configuredBrandName,
+    ...(configuredBrandId ? { brandId: configuredBrandId } : {}),
+    manufacture: product.supplierName || '모아셀렉트 협력공급사',
     deliveryMethod: 'SEQUENCIAL',
     deliveryCompanyCode: 'CJGLS',
     deliveryChargeType,
@@ -375,8 +379,10 @@ export function buildNaverSmartStorePayload(
           deliveryFeePayType: 'PREPAID',
         };
 
+  // Naver POST /v2/products accepts 'SALE' on creation; PRIVATE_DRAFT keeps display SUSPENSION &
+  // shopping=false from creation and immediately PUTs originProduct.statusType='SUSPENSION'.
   const statusType = isPrivateDraft
-    ? 'WAIT'
+    ? 'SALE'
     : product.status === 'PUBLISHED'
       ? 'SALE'
       : 'SUSPENSION';
@@ -699,11 +705,12 @@ export class MarketplaceChannelAdapter {
         uploadMode,
       });
 
-      // Double safety invariant: PRIVATE_DRAFT MUST NEVER be SALE or ON
+      // Double safety invariant: PRIVATE_DRAFT MUST NEVER expose on SmartStore or Naver Shopping,
+      // and transitions originProduct.statusType to SUSPENSION immediately after POST creation.
       if (uploadMode === 'PRIVATE_DRAFT') {
         const origin = payload.originProduct as Record<string, unknown>;
         const channel = payload.smartstoreChannelProduct as Record<string, unknown>;
-        origin.statusType = 'WAIT';
+        origin.statusType = 'SALE';
         channel.channelProductDisplayStatusType = 'SUSPENSION';
         channel.naverShoppingRegistration = false;
       }
@@ -712,6 +719,7 @@ export class MarketplaceChannelAdapter {
         { clientId: creds.clientId, clientSecret: creds.clientSecret },
         payload,
         product.thumbnailUrl,
+        { privateDraft: uploadMode === 'PRIVATE_DRAFT' },
       );
       const extId =
         liveRes.smartstoreChannelProductNo ?? liveRes.originProductNo ?? null;
@@ -722,7 +730,8 @@ export class MarketplaceChannelAdapter {
         externalProductUrl: liveRes.originProductNo
           ? `https://sell.smartstore.naver.com/#/products/edit/${liveRes.originProductNo}`
           : null,
-        externalStatus: liveRes.verifiedStatusType ?? (uploadMode === 'PRIVATE_DRAFT' ? 'WAIT' : null),
+        externalStatus:
+          liveRes.verifiedStatusType ?? (uploadMode === 'PRIVATE_DRAFT' ? 'SUSPENSION' : null),
         displayStatus:
           liveRes.verifiedDisplayStatus ??
           (uploadMode === 'PRIVATE_DRAFT' ? 'SUSPENSION' : null),
