@@ -306,10 +306,46 @@ export interface ScoreBreakdown {
   shippingScore: number;
 }
 
+export type MerchandisingGrade = 'S' | 'A' | 'B' | 'C' | 'D';
+
+export interface MerchandisingProfile {
+  grade: MerchandisingGrade;
+  priceSweetSpot: 'OPTIMAL' | 'LOW_TICKET' | 'HIGH_TICKET';
+  returnRiskLevel: 'LOW' | 'MEDIUM' | 'HIGH';
+  syncedChannelCount: number;
+  strengths: string[];
+  risks: string[];
+  sourcingTip: string;
+}
+
+export interface WinningNichePreset {
+  id: string;
+  label: string;
+  categoryName: string;
+  keywords: string[];
+  targetMarginLabel: string;
+  returnRisk: 'LOW' | 'MEDIUM';
+  rationale: string;
+}
+
+export interface DomeggookAssetResult {
+  ok: boolean;
+  source: 'LIVE_PRIVATE_API' | 'SANDBOX' | 'PENDING_APPROVAL' | 'ERROR';
+  pendingPrivateApiApproval?: boolean;
+  emoneyTotalKrw: number;
+  emoneyCashKrw: number;
+  emoneyCardKrw: number;
+  pointKrw: number;
+  sessionId?: string;
+  checkedAt: string;
+  message: string;
+}
+
 export interface SelectionEvaluation {
   verdict: 'PUBLISHED' | 'REVIEW_QUEUE' | 'REJECTED';
   totalScore: number;
   scoreBreakdown: ScoreBreakdown;
+  merchandising?: MerchandisingProfile;
   gateResults: GateCheckResult[];
   compliance: ComplianceResult;
   recommendedSellingPriceKrw: number;
@@ -350,6 +386,7 @@ export interface StoreProduct {
   netProfitKrw: number;
   netMarginRate: number;
   selectionScore: number;
+  merchandising?: MerchandisingProfile;
   stockQty: number;
   canMergeShipping: boolean;
   taxInvoiceAvailable: boolean;

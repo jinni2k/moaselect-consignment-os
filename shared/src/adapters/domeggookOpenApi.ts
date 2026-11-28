@@ -1,4 +1,5 @@
 import type {
+  DomeggookAssetResult,
   DomeggookMarket,
   SupplierItemRaw,
   SupplierProductOption,
@@ -342,6 +343,146 @@ export async function checkDomeggookOpenApiHealth(params: {
     return {
       ok: false,
       message: `도매꾹 LIVE Open API 접속 실패: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export function parseDomeggookMyAssetResponse(
+  payload: Record<string, unknown>,
+  checkedAt = new Date().toISOString(),
+): DomeggookAssetResult {
+  if (payload.errors && typeof payload.errors === 'object') {
+    const err = asRecord(payload.errors);
+    const code = String(err.code ?? '');
+    const dcode = String(err.dcode ?? '');
+    const msg = String(err.dmessage ?? err.message ?? 'API 오류');
+    const isForbidden = code === '403' || dcode.toUpperCase() === 'FORBIDDEN';
+    return {
+      ok: false,
+      source: isForbidden ? 'PENDING_APPROVAL' : 'ERROR',
+      pendingPrivateApiApproval: isForbidden,
+      emoneyTotalKrw: 0,
+      emoneyCashKrw: 0,
+      emoneyCardKrw: 0,
+      pointKrw: 0,
+      checkedAt,
+      message: isForbidden
+        ? '도매꾹 Private API 권한 승인 대기 중 (403 FORBIDDEN). 승인 완료 즉시 getMyAsset 실잔액이 자동 동기화됩니다.'
+        : `도매꾹 getMyAsset 오류(${code || dcode}): ${msg}`,
+    };
+  }
+
+  const root = asRecord(payload.domeggook ?? payload);
+  const data = asRecord(root.data ?? root);
+  const currEmoney = asRecord(data.currEmoney ?? data.emoney);
+  const cash = parseDomeggookTieredNumber(currEmoney.cash, 0);
+  const card = parseDomeggookTieredNumber(currEmoney.card, 0);
+  const totalRaw = parseDomeggookTieredNumber(currEmoney.total, cash + card);
+  const total = Math.max(totalRaw, cash + card);
+  const point = parseDomeggookTieredNumber(data.currPoint ?? data.point, 0);
+
+  return {
+    ok: true,
+    source: 'LIVE_PRIVATE_API',
+    emoneyTotalKrw: total,
+    emoneyCashKrw: cash,
+    emoneyCardKrw: card,
+    pointKrw: point,
+    checkedAt,
+    message: `도매꾹 실잔액 조회 완료 (현금성 ${cash.toLocaleString()}원 / 카드성 ${card.toLocaleString()}원 / 합계 ${total.toLocaleString()}원, 포인트 ${point.toLocaleString()}P)`,
+  };
+}
+
+export async function fetchDomeggookMyAsset(params: {
+  apiKey: string;
+  userId: string;
+  userPw: string;
+  endpoint?: string;
+  sessionId?: string | null;
+}): Promise<DomeggookAssetResult> {
+  const checkedAt = new Date().toISOString();
+  const endpoint = params.endpoint || DEFAULT_DOMEGGOOK_ENDPOINT;
+  const apiKey = params.apiKey.trim();
+  const userId = params.userId.trim();
+  const userPw = params.userPw.trim();
+
+  if (!apiKey || !userId || !userPw) {
+    return {
+      ok: false,
+      source: 'ERROR',
+      emoneyTotalKrw: 0,
+      emoneyCashKrw: 0,
+      emoneyCardKrw: 0,
+      pointKrw: 0,
+      checkedAt,
+      message: '실잔액 조회를 위해 도매꾹 Open API 키, 회원 ID, 비밀번호를 모두 설정하세요.',
+    };
+  }
+
+  try {
+    let sId = params.sessionId?.trim() || '';
+    if (!sId) {
+      const loginBody = new URLSearchParams({
+        ver: '4.5',
+        mode: 'setLogin',
+        aid: apiKey,
+        id: userId,
+        pw: userPw,
+        om: 'json',
+      });
+      const loginRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: loginBody,
+        signal: AbortSignal.timeout(8000),
+      });
+      const loginJson = asRecord(await loginRes.json());
+      if (loginJson.errors) {
+        return parseDomeggookMyAssetResponse(loginJson, checkedAt);
+      }
+      const root = asRecord(loginJson.domeggook ?? loginJson);
+      sId = String(root.sId ?? '').trim();
+      if (!sId) {
+        return {
+          ok: false,
+          source: 'ERROR',
+          emoneyTotalKrw: 0,
+          emoneyCashKrw: 0,
+          emoneyCardKrw: 0,
+          pointKrw: 0,
+          checkedAt,
+          message: '도매꾹 setLogin 응답에서 세션 ID(sId)를 확보하지 못했습니다.',
+        };
+      }
+    }
+
+    const assetBody = new URLSearchParams({
+      ver: '1.0',
+      mode: 'getMyAsset',
+      aid: apiKey,
+      id: userId,
+      sId,
+      om: 'json',
+    });
+    const assetRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: assetBody,
+      signal: AbortSignal.timeout(8000),
+    });
+    const assetJson = asRecord(await assetRes.json());
+    const parsed = parseDomeggookMyAssetResponse(assetJson, checkedAt);
+    return { ...parsed, sessionId: sId };
+  } catch (err) {
+    return {
+      ok: false,
+      source: 'ERROR',
+      emoneyTotalKrw: 0,
+      emoneyCashKrw: 0,
+      emoneyCardKrw: 0,
+      pointKrw: 0,
+      checkedAt,
+      message: `도매꾹 getMyAsset 접속 실패: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 }

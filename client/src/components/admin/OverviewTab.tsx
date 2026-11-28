@@ -1,13 +1,17 @@
-import type {
-  AutopilotEventRecord,
-  PlatformIntegrationConfig,
-  SalesChannel,
-  SellerHealthScorecard,
-  SupplierDirectoryEntry,
-} from '@shared/types';
+import {
+  DOMEGGOOK_EMONEY_CHARGE_URL,
+  DOMEGGOOK_EMONEY_LIST_URL,
+  type AutopilotEventRecord,
+  type DomeggookAssetResult,
+  type PlatformIntegrationConfig,
+  type SalesChannel,
+  type SellerHealthScorecard,
+  type SupplierDirectoryEntry,
+} from '@shared/index';
 import {
   Activity,
   AlertTriangle,
+  ExternalLink,
   Play,
   RefreshCw,
   ShieldCheck,
@@ -64,17 +68,21 @@ export interface DashboardPayload {
 interface Props {
   data: DashboardPayload;
   busyAction: string | null;
+  lastAssetSync: DomeggookAssetResult | null;
   onRunTick: (forceConfirm: boolean) => void;
   onSyncChannels: () => void;
   onTopupEmoney: () => void;
+  onSyncEmoney: () => void;
 }
 
 export function OverviewTab({
   data,
   busyAction,
+  lastAssetSync,
   onRunTick,
   onSyncChannels,
   onTopupEmoney,
+  onSyncEmoney,
 }: Props) {
   const { kpi, scorecard } = data;
 
@@ -128,12 +136,33 @@ export function OverviewTab({
           <button
             type="button"
             disabled={busyAction !== null}
-            onClick={onTopupEmoney}
+            onClick={onSyncEmoney}
             className="btn-press inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
           >
-            <Wallet className="h-3.5 w-3.5 text-amber-700" />
-            예치금 +50만원 충전
+            <RefreshCw className={`h-3.5 w-3.5 text-[#0F4C3A] ${busyAction === 'emoney-sync' ? 'animate-spin' : ''}`} />
+            {busyAction === 'emoney-sync' ? '실잔액 조회 중...' : '실잔액 조회 (getMyAsset)'}
           </button>
+          <a
+            href={DOMEGGOOK_EMONEY_CHARGE_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="btn-press inline-flex h-10 items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 text-xs font-extrabold text-amber-900 hover:bg-amber-100"
+          >
+            <Wallet className="h-3.5 w-3.5 text-amber-700" />
+            도매꾹 이머니 충전
+            <ExternalLink className="h-3 w-3" />
+          </a>
+          {data.config.mode === 'SANDBOX' && (
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={onTopupEmoney}
+              className="btn-press inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <Wallet className="h-3.5 w-3.5 text-amber-700" />
+              샌드박스 예치금 +50만원
+            </button>
+          )}
         </div>
       </div>
 
@@ -185,7 +214,18 @@ export function OverviewTab({
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5">
-          <div className="text-xs font-bold text-slate-500">도매꾹 e-money 예치금 및 현금흐름</div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-slate-500">도매꾹 e-money 예치금 및 현금흐름</span>
+            {lastAssetSync?.pendingPrivateApiApproval ? (
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                Private API 승인 대기
+              </span>
+            ) : lastAssetSync?.ok && lastAssetSync.source === 'LIVE_PRIVATE_API' ? (
+              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                실잔액 동기화됨
+              </span>
+            ) : null}
+          </div>
           <div className="mt-2 flex items-baseline justify-between">
             <span className="text-3xl font-extrabold text-slate-900 tabular-nums">
               {formatKrw(kpi.emoneyBalanceKrw)}
@@ -195,7 +235,40 @@ export function OverviewTab({
             </span>
           </div>
           <div className="mt-2 text-[11px] text-slate-500 tabular-nums">
-            미정산 운전자본 잠김액 {formatKrw(scorecard.cashflowLockupKrw)}
+            {lastAssetSync?.ok && lastAssetSync.source === 'LIVE_PRIVATE_API' ? (
+              <span>
+                현금성 {formatKrw(lastAssetSync.emoneyCashKrw)} · 카드성 {formatKrw(lastAssetSync.emoneyCardKrw)} · 포인트 {lastAssetSync.pointKrw.toLocaleString()}P
+              </span>
+            ) : (
+              <span>미정산 운전자본 잠김액 {formatKrw(scorecard.cashflowLockupKrw)}</span>
+            )}
+          </div>
+          <div className="mt-2.5 flex flex-wrap items-center gap-3 border-t border-slate-100 pt-2 text-[11px] font-bold">
+            <a
+              href={DOMEGGOOK_EMONEY_CHARGE_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-[#0F4C3A] underline underline-offset-2"
+            >
+              충전 페이지 바로가기
+              <ExternalLink className="h-3 w-3" />
+            </a>
+            <a
+              href={DOMEGGOOK_EMONEY_LIST_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-slate-600 underline underline-offset-2 hover:text-slate-900"
+            >
+              충전·사용 내역
+            </a>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={onSyncEmoney}
+              className="text-slate-700 underline underline-offset-2 hover:text-slate-900 disabled:opacity-50"
+            >
+              getMyAsset 동기화
+            </button>
           </div>
         </div>
 

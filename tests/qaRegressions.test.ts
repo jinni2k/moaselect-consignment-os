@@ -2,12 +2,15 @@ import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_MARGIN_POLICY,
+  DOMEGGOOK_EMONEY_CHARGE_URL,
   NAVER_LEAF_CATEGORY_IDS,
+  WINNING_NICHE_PRESETS,
   escapeCsvCell,
   evaluateSupplierItem,
   isRemotePostalCode,
   screenCompliance,
   stripHtmlTags,
+  summarizeProductMerchandising,
   type StoreProduct,
   type SupplierItemRaw,
 } from '../shared/src/index.js';
@@ -216,9 +219,118 @@ describe('Pre-Launch QA Security, Compliance, Parity & Marketplace Payload Regre
 
       await request(runtime.app).get('/api/store/orders/lookup').expect(400);
       await request(runtime.app).get('/api/store/orders/lookup?phone=010').expect(400);
+
+      // Admin e-money sync & winning presets endpoints enforce admin auth and return structured payloads
+      await request(runtime.app).post('/api/admin/emoney/sync').expect(401);
+      const syncRes = await request(runtime.app)
+        .post('/api/admin/emoney/sync')
+        .set('x-admin-key', 'qa-secret')
+        .expect(200);
+      expect(syncRes.body.asset.ok).toBe(true);
+      expect(syncRes.body.asset.source).toBe('SANDBOX');
+
+      const auditsRes = await request(runtime.app)
+        .get('/api/admin/sourcing/audits')
+        .set('x-admin-key', 'qa-secret')
+        .expect(200);
+      expect(Array.isArray(auditsRes.body.winningPresets)).toBe(true);
+      expect(auditsRes.body.winningPresets).toHaveLength(8);
     } finally {
       runtime.autopilot.stopScheduler();
       runtime.db.close();
     }
+  });
+
+  it('scores Pro v2 MD grades accurately, penalizes fragile/size/cert/option risks, and enforces 5,000 KRW supply floor', () => {
+    expect(DOMEGGOOK_EMONEY_CHARGE_URL).toContain('my_emoneyPanel.php?tar=EmoneyCharge');
+    expect(WINNING_NICHE_PRESETS).toHaveLength(8);
+
+    const sweetSpot = evaluateSupplierItem(makeRaw(), DEFAULT_MARGIN_POLICY, {
+      coupangOutboundCode: '24490704',
+      coupangReturnCenterCode: '1002577858',
+    });
+    expect(sweetSpot.verdict).toBe('PUBLISHED');
+    expect(sweetSpot.merchandising?.priceSweetSpot).toBe('OPTIMAL');
+    expect(sweetSpot.merchandising?.returnRiskLevel).toBe('LOW');
+    expect(['S', 'A']).toContain(sweetSpot.merchandising?.grade);
+    expect(sweetSpot.merchandising?.risks).toHaveLength(0);
+
+    const highRisk = evaluateSupplierItem(
+      makeRaw({
+        title: '인테리어 유리컵 도자기 머그 원피스 디퓨저 세트',
+        options: [
+          { optionCode: '00', optionName: '기본', priceDeltaKrw: 0, stockQty: 40, active: true },
+          { optionCode: '01', optionName: '특대풀세트', priceDeltaKrw: 18000, stockQty: 40, active: true },
+        ],
+      }),
+      DEFAULT_MARGIN_POLICY,
+    );
+    expect(highRisk.merchandising?.returnRiskLevel).toBe('HIGH');
+    expect(highRisk.merchandising?.risks.length).toBeGreaterThanOrEqual(3);
+    expect(highRisk.totalScore).toBeLessThan(sweetSpot.totalScore - 20);
+
+    const ultraCheap = evaluateSupplierItem(
+      makeRaw({ supplyPriceKrw: 3900, marketReferencePriceKrw: 11900 }),
+      DEFAULT_MARGIN_POLICY,
+    );
+    expect(ultraCheap.verdict).toBe('REJECTED');
+    expect(ultraCheap.gateResults[0]?.code).toBe('LOW_UNIT_SUPPLY_PRICE');
+
+    const lowTicket = evaluateSupplierItem(
+      makeRaw({ supplyPriceKrw: 5200, marketReferencePriceKrw: 14900 }),
+      DEFAULT_MARGIN_POLICY,
+    );
+    expect(lowTicket.merchandising?.priceSweetSpot).toBe('LOW_TICKET');
+
+    // Backward-compatible legacy product summarizer computes MD profile even when merchandising is omitted
+    const legacySummary = summarizeProductMerchandising({
+      id: 'prd_legacy',
+      catalogCode: 'NO. 099',
+      supplierSource: 'DOMEGGOOK',
+      supplierItemNo: '48832400',
+      market: 'supply',
+      sourceUrl: 'https://domeggook.com/48832400',
+      originalTitle: '알루미늄 노트북 거치대',
+      title: '알루미늄 노트북 거치대',
+      categoryCode: '17_09_02_00_00',
+      categoryName: '디지털·PC주변',
+      status: 'PUBLISHED',
+      statusReason: 'PASS',
+      supplyPriceKrw: 8900,
+      supplierShippingFeeKrw: 2500,
+      marketReferencePriceKrw: 24900,
+      sellingPriceKrw: sweetSpot.recommendedSellingPriceKrw,
+      customerShippingFeeKrw: 3000,
+      returnShippingFeeKrw: 3000,
+      remoteAreaShippingFeeKrw: 3500,
+      netProfitKrw: sweetSpot.margin.netProfitKrw,
+      netMarginRate: sweetSpot.margin.netMarginRate,
+      selectionScore: sweetSpot.totalScore,
+      stockQty: 120,
+      canMergeShipping: true,
+      taxInvoiceAvailable: true,
+      kcCertNumber: null,
+      originCountry: '중국',
+      supplierId: 'sup_tech_01',
+      supplierName: '테크위탁유통',
+      supplierGrade: 'GOLD',
+      avgDispatchDays: 1.2,
+      supplierReturnRate: 0.02,
+      thumbnailUrl: 'https://cdn1.domeggook.com/upload/item/sample.jpg',
+      imageUrls: ['https://cdn1.domeggook.com/upload/item/sample.jpg'],
+      description: '각도 조절이 가능한 접이식 알루미늄 노트북 거치대입니다.',
+      legalNotice: '',
+      options: [{ optionCode: '00', optionName: '실버', supplyDeltaKrw: 0, sellingDeltaKrw: 0, stockQty: 120, active: true }],
+      keywords: ['노트북거치대'],
+      channelPlans: sweetSpot.channelPlans,
+      salesCount: 0,
+      returnCount: 0,
+      marginBreachCount: 0,
+      lastSyncedAt: '2026-11-28T00:00:00.000Z',
+      createdAt: '2026-11-28T00:00:00.000Z',
+      updatedAt: '2026-11-28T00:00:00.000Z',
+    });
+    expect(['S', 'A']).toContain(legacySummary.grade);
+    expect(legacySummary.returnRiskLevel).toBe('LOW');
   });
 });

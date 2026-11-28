@@ -2,6 +2,9 @@ import {
   ALL_SALES_CHANNELS,
   CHANNEL_FEE_PROFILES,
   COUPANG_DISPLAY_CATEGORY_CODES,
+  HIGH_CERT_RISK_KEYWORDS,
+  HIGH_FRAGILITY_KEYWORDS,
+  HIGH_SIZE_RETURN_KEYWORDS,
   NAVER_LEAF_CATEGORY_IDS,
   getChannelCommissionRate,
 } from '../constants.js';
@@ -10,9 +13,12 @@ import type {
   ChannelListingPlan,
   GateCheckResult,
   MarginPolicy,
+  MerchandisingGrade,
+  MerchandisingProfile,
   SalesChannel,
   ScoreBreakdown,
   SelectionEvaluation,
+  StoreProduct,
   SupplierItemRaw,
 } from '../types.js';
 import { screenCompliance } from './complianceEngine.js';
@@ -20,6 +26,201 @@ import { solveBestShippingAndPrice } from './marginEngine.js';
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
+}
+
+export function analyzeMerchandisingProfile(params: {
+  item: SupplierItemRaw;
+  sellingPriceKrw: number;
+  netMarginRate: number;
+  netProfitKrw: number;
+  marketPriceRatio: number;
+  channelPlans: ChannelListingPlan[];
+  totalScore: number;
+}): { profile: MerchandisingProfile; riskPenalty: number; sweetSpotBonus: number } {
+  const { item, sellingPriceKrw, netMarginRate, netProfitKrw, marketPriceRatio, channelPlans } = params;
+  const combined = `${item.title} ${item.detailDescription} ${item.keywords.join(' ')}`.toLowerCase();
+  const strengths: string[] = [];
+  const risks: string[] = [];
+  let riskPenalty = 0;
+  let sweetSpotBonus = 0;
+
+  // 1. Price sweet-spot analysis (15,900 ~ 69,900 KRW ideal for impulse conversion + return cushion)
+  let priceSweetSpot: MerchandisingProfile['priceSweetSpot'] = 'OPTIMAL';
+  if (sellingPriceKrw < 15900) {
+    priceSweetSpot = 'LOW_TICKET';
+    risks.push(`저객단가(${sellingPriceKrw.toLocaleString()}원)로 반품 1건 발생 시 마진 잠식이 크다`);
+    riskPenalty += 4;
+  } else if (sellingPriceKrw > 69900) {
+    priceSweetSpot = 'HIGH_TICKET';
+    risks.push(`고객단가(${sellingPriceKrw.toLocaleString()}원) 구간으로 상세페이지 신뢰와 후기 보강이 필요하다`);
+    riskPenalty += 2;
+  } else {
+    strengths.push('객단가 스위트스팟(1.6만~7만원)');
+    sweetSpotBonus += 3;
+  }
+
+  // 2. Fragility, Size-fit, and Uncertified High-Risk Detection
+  const fragileHit = HIGH_FRAGILITY_KEYWORDS.find((kw) => combined.includes(kw));
+  const sizeHit = HIGH_SIZE_RETURN_KEYWORDS.find((kw) => combined.includes(kw));
+  const certRiskHit = !item.kcCertNumber
+    ? HIGH_CERT_RISK_KEYWORDS.find((kw) => combined.includes(kw))
+    : undefined;
+
+  if (fragileHit) {
+    risks.push(`파손 고위험 품목("${fragileHit}")으로 배송 파손 클레임 주의가 필요하다`);
+    riskPenalty += 8;
+  }
+  if (sizeHit) {
+    risks.push(`사이즈·핏 반품 고위험("${sizeHit}")으로 교환·반품률 상승 우려가 있다`);
+    riskPenalty += 7;
+  }
+  if (certRiskHit) {
+    risks.push(`인증 확인 필요 품목("${certRiskHit}")으로 KC·생활화학·전파법 서류 재확인이 필수다`);
+    riskPenalty += 9;
+  }
+
+  // 3. Option complexity & price delta guard (11st / Coupang >50% option delta rule)
+  if (item.options.length > 15) {
+    risks.push(`옵션 과다(${item.options.length}개)로 품절 동기화 리스크가 높다`);
+    riskPenalty += 3;
+  } else if (item.options.length >= 1 && item.options.length <= 8) {
+    strengths.push(`옵션 구성 간결(${item.options.length}종)`);
+  }
+  const hasExcessiveOptDelta = item.options.some(
+    (o) => Math.abs(o.priceDeltaKrw * 1.45) > sellingPriceKrw * 0.5,
+  );
+  if (hasExcessiveOptDelta) {
+    risks.push('옵션 추가금이 판매가의 50%를 초과해 오픈마켓 등록 거절 위험이 있다');
+    riskPenalty += 5;
+  }
+
+  // 4. Positive merchandising signals
+  if (netMarginRate >= 0.3 && netProfitKrw >= 7000) {
+    strengths.push(`고마진 ${(netMarginRate * 100).toFixed(1)}% (${netProfitKrw.toLocaleString()}원)`);
+  }
+  if (item.avgDispatchDays <= 1.2) {
+    strengths.push(`당일·익일 초고속 출고(${item.avgDispatchDays}일)`);
+  }
+  if (item.stockQty >= 100) {
+    strengths.push(`안전재고 충분(${item.stockQty.toLocaleString()}개)`);
+  }
+  if (marketPriceRatio <= 0.96) {
+    strengths.push('시중가 대비 가격우위(아이템위너 안전권)');
+  }
+  const syncedChannelCount = channelPlans.filter((cp) => cp.status === 'SYNCED').length;
+  if (syncedChannelCount >= 6) {
+    strengths.push(`멀티채널 ${syncedChannelCount}/7 동시 적합`);
+  } else if (syncedChannelCount < 4) {
+    risks.push(`등록 가능 채널 제한(${syncedChannelCount}/7)`);
+    riskPenalty += 4;
+  }
+  if (!fragileHit && !sizeHit && !certRiskHit) {
+    strengths.push('비파손·비사이즈 저반품 안전군');
+  }
+
+  const returnRiskLevel: MerchandisingProfile['returnRiskLevel'] =
+    fragileHit || sizeHit || certRiskHit || item.supplierReturnRate > 0.08
+      ? 'HIGH'
+      : risks.length > 0 || item.supplierReturnRate > 0.04
+        ? 'MEDIUM'
+        : 'LOW';
+
+  const adjustedScore = clamp(params.totalScore + sweetSpotBonus - riskPenalty, 0, 100);
+  const grade: MerchandisingGrade =
+    adjustedScore >= 86
+      ? 'S'
+      : adjustedScore >= 76
+        ? 'A'
+        : adjustedScore >= 68
+          ? 'B'
+          : adjustedScore >= 58
+            ? 'C'
+            : 'D';
+
+  const sourcingTip =
+    grade === 'S'
+      ? '주력 위닝 후보 상품이다. 쿠팡 윙·스마트스토어 우선 등록과 상세 썸네일 최적화를 권장한다.'
+      : grade === 'A'
+        ? '마진과 반품 안전성이 우수한 주력 적합 상품이다. 7채널 동시 전개에 적합하다.'
+        : grade === 'B'
+          ? '기준 통과 상품이다. 옵션 재고 및 시중 최저가 추이를 주기적으로 모니터링한다.'
+          : risks[0] ?? '수익성 또는 반품 리스크 보완 후 등록을 검토한다.';
+
+  return {
+    profile: {
+      grade,
+      priceSweetSpot,
+      returnRiskLevel,
+      syncedChannelCount,
+      strengths: strengths.slice(0, 5),
+      risks: risks.slice(0, 4),
+      sourcingTip,
+    },
+    riskPenalty,
+    sweetSpotBonus,
+  };
+}
+
+export function summarizeProductMerchandising(product: StoreProduct): MerchandisingProfile {
+  if (product.merchandising) {
+    return product.merchandising;
+  }
+  const marketRatio =
+    product.marketReferencePriceKrw > 0
+      ? product.sellingPriceKrw / product.marketReferencePriceKrw
+      : 1;
+  const pseudoItem: SupplierItemRaw = {
+    supplierSource: product.supplierSource,
+    supplierItemNo: product.supplierItemNo,
+    market: product.market,
+    title: product.title,
+    categoryCode: product.categoryCode,
+    categoryName: product.categoryName,
+    supplyPriceKrw: product.supplyPriceKrw,
+    marketReferencePriceKrw: product.marketReferencePriceKrw,
+    minOrderQty: 1,
+    stockQty: product.stockQty,
+    canUseImage: true,
+    taxInvoiceAvailable: product.taxInvoiceAvailable,
+    kcCertRequired: Boolean(product.kcCertNumber),
+    kcCertNumber: product.kcCertNumber,
+    originCountry: product.originCountry,
+    shippingType: product.supplierShippingFeeKrw === 0 ? 'FREE' : 'PAID',
+    supplierShippingFeeKrw: product.supplierShippingFeeKrw,
+    canMergeShipping: product.canMergeShipping,
+    remoteAreaShippingFeeKrw: product.remoteAreaShippingFeeKrw,
+    returnShippingFeeKrw: product.returnShippingFeeKrw,
+    supplierId: product.supplierId,
+    supplierName: product.supplierName,
+    supplierGrade: (['PLATINUM', 'GOLD', 'SILVER', 'BASIC'].includes(product.supplierGrade)
+      ? product.supplierGrade
+      : 'GOLD') as SupplierItemRaw['supplierGrade'],
+    avgDispatchDays: product.avgDispatchDays,
+    supplierReturnRate: product.supplierReturnRate,
+    demandScore: 84,
+    thumbnailUrl: product.thumbnailUrl,
+    imageUrls: product.imageUrls,
+    detailDescription: product.description,
+    options: product.options.map((o) => ({
+      optionCode: o.optionCode,
+      optionName: o.optionName,
+      priceDeltaKrw: o.supplyDeltaKrw,
+      stockQty: o.stockQty,
+      active: o.active,
+    })),
+    keywords: product.keywords,
+    sourceUrl: product.sourceUrl,
+    fetchedAt: product.lastSyncedAt,
+  };
+  return analyzeMerchandisingProfile({
+    item: pseudoItem,
+    sellingPriceKrw: product.sellingPriceKrw,
+    netMarginRate: product.netMarginRate,
+    netProfitKrw: product.netProfitKrw,
+    marketPriceRatio: marketRatio,
+    channelPlans: product.channelPlans,
+    totalScore: product.selectionScore,
+  }).profile;
 }
 
 export function buildChannelListingPlans(
@@ -134,10 +335,10 @@ export function evaluateSupplierItem(
 ): SelectionEvaluation {
   const gateResults: GateCheckResult[] = [];
 
-  // Gate 1: Consignment Eligibility (includes minimum supply price >= 4,000 KRW to filter 500 KRW bolts/trinkets where shipping > cost)
+  // Gate 1: Consignment Eligibility (minimum supply price >= 5,000 KRW filters ultra-cheap trinkets where shipping > cost)
   const moqOk = item.minOrderQty === 1;
   const stockOk = item.stockQty >= policy.minStockThreshold;
-  const minSupplyOk = item.supplyPriceKrw >= 4000;
+  const minSupplyOk = item.supplyPriceKrw >= 5000;
   const gate1Ok = moqOk && stockOk && minSupplyOk && item.canUseImage && item.taxInvoiceAvailable;
   gateResults.push({
     gate: 'CONSIGNMENT_ELIGIBILITY',
@@ -250,7 +451,7 @@ export function evaluateSupplierItem(
     shippingScore,
   };
 
-  const totalScore =
+  const rawTotalScore =
     marginRateScore +
     absoluteProfitScore +
     priceCompetitivenessScore +
@@ -258,12 +459,24 @@ export function evaluateSupplierItem(
     demandScore +
     shippingScore;
 
+  const { profile: merchandising, riskPenalty, sweetSpotBonus } = analyzeMerchandisingProfile({
+    item,
+    sellingPriceKrw: solvedOwn.sellingPriceKrw,
+    netMarginRate: solvedOwn.margin.netMarginRate,
+    netProfitKrw: solvedOwn.margin.netProfitKrw,
+    marketPriceRatio: solvedOwn.margin.marketPriceRatio,
+    channelPlans,
+    totalScore: rawTotalScore,
+  });
+
+  const totalScore = clamp(rawTotalScore + sweetSpotBonus - riskPenalty, 0, 100);
+
   const scorePassed = totalScore >= 68;
   gateResults.push({
     gate: 'PROFITABILITY_SCORE',
     passed: scorePassed,
     code: scorePassed ? 'HIGH_SCORE' : 'LOW_SCORE',
-    message: `종합 수익성 점수 ${totalScore}/100점 (합격 기준 68점 이상)`,
+    message: `종합 MD 수익성·리스크 점수 ${totalScore}/100점 [${merchandising.grade}등급] (합격 기준 68점 이상${riskPenalty > 0 ? `, 리스크 감점 -${riskPenalty}` : ''})`,
   });
 
   const hardGatesPassed = gate1Ok && compliance.passed && gate3Ok && gate4Ok;
@@ -279,6 +492,7 @@ export function evaluateSupplierItem(
     verdict,
     totalScore,
     scoreBreakdown,
+    merchandising,
     gateResults,
     compliance,
     recommendedSellingPriceKrw: solvedOwn.sellingPriceKrw,

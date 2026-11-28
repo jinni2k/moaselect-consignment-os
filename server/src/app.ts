@@ -10,6 +10,7 @@ import {
   CHANNEL_FEE_PROFILES,
   CONSIGNMENT_EXCEPTION_PLAYBOOK,
   SELLER_MANUAL_RULES,
+  WINNING_NICHE_PRESETS,
   calculateMarginBreakdown,
   compareMultiChannelMargins,
   createClaimSchema,
@@ -404,6 +405,7 @@ export function createApp(options?: {
     res.json({
       audits: db.listSourcingAudits(80),
       suppliers: autopilot.getSupplierDirectory(),
+      winningPresets: WINNING_NICHE_PRESETS,
     });
   });
 
@@ -755,6 +757,15 @@ export function createApp(options?: {
         `현재 잔액 ${cfg.emoneyBalanceKrw.toLocaleString()}원. 대기 중이던 주문 ${fulfillment.dispatchedRetried}건을 즉시 자동 발주했습니다.`,
       );
       res.json({ config: cfg, fulfillment });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/emoney/sync', requireAdmin, async (_req, res, next) => {
+    try {
+      const result = await autopilot.syncLiveEmoneyBalance();
+      res.json(result);
     } catch (err) {
       next(err);
     }

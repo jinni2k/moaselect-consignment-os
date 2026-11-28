@@ -17,6 +17,7 @@ import {
   type ClaimRecord,
   type ClaimType,
   type CsTicketRecord,
+  type DomeggookAssetResult,
   type MarginPolicy,
   type OrderItem,
   type OrderRecord,
@@ -228,6 +229,7 @@ export class AutopilotService {
         netProfitKrw: evaluation.margin.netProfitKrw,
         netMarginRate: evaluation.margin.netMarginRate,
         selectionScore: evaluation.totalScore,
+        merchandising: evaluation.merchandising,
         stockQty: raw.stockQty,
         canMergeShipping: raw.canMergeShipping,
         taxInvoiceAvailable: raw.taxInvoiceAvailable,
@@ -1423,15 +1425,60 @@ export class AutopilotService {
     return `\uFEFF${header.join(',')}\n${rows.join('\n')}`;
   }
 
+  public async syncLiveEmoneyBalance(options: { silentIfPending?: boolean } = {}): Promise<{
+    config: PlatformIntegrationConfig;
+    asset: DomeggookAssetResult;
+    fulfillment?: Awaited<ReturnType<AutopilotService['runTrackingAndFulfillmentSync']>>;
+  }> {
+    const cfg = this.db.getIntegrationConfig();
+    const creds = this.getDomeggookCredentials();
+    const asset = await this.domeggook.fetchMyAsset(creds, cfg.emoneyBalanceKrw);
+
+    if (asset.ok && asset.source === 'LIVE_PRIVATE_API') {
+      const prev = cfg.emoneyBalanceKrw;
+      const liveBalance = asset.emoneyCashKrw > 0 ? asset.emoneyCashKrw : asset.emoneyTotalKrw;
+      cfg.emoneyBalanceKrw = liveBalance;
+      this.db.saveIntegrationConfig(cfg);
+
+      let fulfillment: Awaited<ReturnType<AutopilotService['runTrackingAndFulfillmentSync']>> | undefined;
+      if (liveBalance > prev) {
+        fulfillment = await this.runTrackingAndFulfillmentSync(false);
+      }
+
+      this.emitEvent(
+        'P3_AUTO_DISPATCH',
+        'SUCCESS',
+        `도매꾹 e-money 실잔액 동기화 완료 (${liveBalance.toLocaleString()}원)`,
+        `${asset.message}${fulfillment && fulfillment.dispatchedRetried > 0 ? ` 대기 주문 ${fulfillment.dispatchedRetried}건 자동발주 재개.` : ''}`,
+      );
+      return { config: cfg, asset, fulfillment };
+    }
+
+    if (!options.silentIfPending) {
+      this.emitEvent(
+        'P3_AUTO_DISPATCH',
+        asset.pendingPrivateApiApproval ? 'INFO' : 'WARN',
+        asset.pendingPrivateApiApproval
+          ? '도매꾹 getMyAsset 실잔액 조회 대기 (Private API 승인 대기)'
+          : '도매꾹 getMyAsset 실잔액 조회 실패',
+        asset.message,
+      );
+    }
+
+    return { config: cfg, asset };
+  }
+
   public async runFullAutopilotCycle(): Promise<{
     sync: Awaited<ReturnType<AutopilotService['runRealTimeInventoryAndMarginSync']>>;
     fulfillment: Awaited<ReturnType<AutopilotService['runTrackingAndFulfillmentSync']>>;
     pruning: ReturnType<AutopilotService['runCatalogPruning']>;
+    emoneyAsset?: DomeggookAssetResult;
   }> {
+    const emoneySync = await this.syncLiveEmoneyBalance({ silentIfPending: true }).catch(() => null);
     const sync = await this.runRealTimeInventoryAndMarginSync();
     const fulfillment = await this.runTrackingAndFulfillmentSync(false);
     const pruning = this.runCatalogPruning();
-    return { sync, fulfillment, pruning };
+    return { sync, fulfillment, pruning, emoneyAsset: emoneySync?.asset };
   }
 
   public startScheduler(): void {

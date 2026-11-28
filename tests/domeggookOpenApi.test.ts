@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   mapDomeggookItemViewToSupplierItem,
+  parseDomeggookMyAssetResponse,
   parseDomeggookSelectOpt,
   parseDomeggookTieredNumber,
 } from '../shared/src/index.js';
@@ -91,5 +92,40 @@ describe('Domeggook Open API v4.6 live payload parser', () => {
     expect(item?.categoryName).toBe('디지털·PC주변');
     expect(item?.avgDispatchDays).toBe(0.7);
     expect(item?.keywords).toEqual(['노트북거치대', '접이식노트북받침대']);
+  });
+
+  it('parses getMyAsset v1.0 live balance and handles 403 FORBIDDEN pending Private API approval cleanly', () => {
+    const okAsset = parseDomeggookMyAssetResponse(
+      {
+        domeggook: {
+          data: {
+            currEmoney: { total: '350000', cash: '300000', card: '50000' },
+            currPoint: '4200',
+          },
+        },
+      },
+      '2026-11-28T11:00:00.000Z',
+    );
+    expect(okAsset.ok).toBe(true);
+    expect(okAsset.source).toBe('LIVE_PRIVATE_API');
+    expect(okAsset.emoneyTotalKrw).toBe(350000);
+    expect(okAsset.emoneyCashKrw).toBe(300000);
+    expect(okAsset.emoneyCardKrw).toBe(50000);
+    expect(okAsset.pointKrw).toBe(4200);
+
+    const pendingAsset = parseDomeggookMyAssetResponse(
+      {
+        errors: {
+          code: '403',
+          dcode: 'FORBIDDEN',
+          dmessage: '권한이 없습니다.',
+        },
+      },
+      '2026-11-28T11:00:00.000Z',
+    );
+    expect(pendingAsset.ok).toBe(false);
+    expect(pendingAsset.source).toBe('PENDING_APPROVAL');
+    expect(pendingAsset.pendingPrivateApiApproval).toBe(true);
+    expect(pendingAsset.message).toContain('getMyAsset');
   });
 });

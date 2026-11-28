@@ -3,7 +3,135 @@ import type {
   MarginPolicy,
   SalesChannel,
   SupplierDirectoryEntry,
+  WinningNichePreset,
 } from './types.js';
+
+export const DOMEGGOOK_EMONEY_CHARGE_URL =
+  'https://www.domeggook.com/main/myPage/emoney/my_emoneyPanel.php?tar=EmoneyCharge';
+
+export const DOMEGGOOK_EMONEY_LIST_URL =
+  'https://www.domeggook.com/main/myPage/emoney/my_emoneyPanel.php?tar=EmoneyList';
+
+export const WINNING_NICHE_PRESETS: readonly WinningNichePreset[] = [
+  {
+    id: 'desk-tech',
+    label: '데스크테리어·거치대',
+    categoryName: '디지털·PC주변',
+    keywords: ['노트북거치대', '모니터받침대', '태블릿거치대'],
+    targetMarginLabel: '30%+',
+    returnRisk: 'LOW',
+    rationale: '사이즈·유통기한 클레임이 없고 비파손 금속·ABS 소재 위주라 반품률이 매우 낮다.',
+  },
+  {
+    id: 'kitchen-steel',
+    label: '주방·스텐·실리콘',
+    categoryName: '주방·생활용품',
+    keywords: ['스텐텀블러', '실리콘조리도구', '주방선반'],
+    targetMarginLabel: '28%+',
+    returnRisk: 'LOW',
+    rationale: '유리·도자기 대비 파손 위험이 낮고 반복 수요가 안정적인 고회전 리빙 카테고리다.',
+  },
+  {
+    id: 'storage-gap',
+    label: '틈새·수납정리',
+    categoryName: '수납·정리',
+    keywords: ['틈새수납장', '서랍정리함', '리빙박스'],
+    targetMarginLabel: '30%+',
+    returnRisk: 'LOW',
+    rationale: '객단가 2만~5만원 스위트스팟 비중이 높고 비전기·비인증 안전 품목이다.',
+  },
+  {
+    id: 'camping-gear',
+    label: '캠핑·차박소품',
+    categoryName: '캠핑·아웃도어',
+    keywords: ['캠핑테이블', '캠핑폴딩박스', '캠핑랜턴걸이'],
+    targetMarginLabel: '32%+',
+    returnRisk: 'LOW',
+    rationale: '취미·레저 지불 의향이 높아 마진 방어력이 뛰어나고 단가 형성이 유리하다.',
+  },
+  {
+    id: 'car-organizer',
+    label: '차량·정리용품',
+    categoryName: '차량용품',
+    keywords: ['차량용거치대', '트렁크정리함', '차량수납포켓'],
+    targetMarginLabel: '30%+',
+    returnRisk: 'LOW',
+    rationale: '사계절 꾸준한 검색량과 높은 구매 전환율을 보이며 반품 사유가 적다.',
+  },
+  {
+    id: 'bath-nodrill',
+    label: '욕실·무타공수납',
+    categoryName: '수납·정리',
+    keywords: ['무타공욕실선반', '욕실정리대', '규조토발매트'],
+    targetMarginLabel: '28%+',
+    returnRisk: 'LOW',
+    rationale: '1인 가구·전월세 수요가 탄탄하고 직관적인 문제 해결형 상품이라 전환율이 높다.',
+  },
+  {
+    id: 'pet-care',
+    label: '반려동물·위생',
+    categoryName: '반려동물',
+    keywords: ['강아지노즈워크', '고양이스크래쳐', '반려동물매트'],
+    targetMarginLabel: '28%+',
+    returnRisk: 'LOW',
+    rationale: '충성도 높은 재구매 소비재와 소품 중심이며 사이즈 실패가 적은 품목만 선별한다.',
+  },
+  {
+    id: 'home-fitness',
+    label: '홈트·스트레칭',
+    categoryName: '건강·피트니스',
+    keywords: ['요가매트', '폼롤러', '푸쉬업바'],
+    targetMarginLabel: '30%+',
+    returnRisk: 'LOW',
+    rationale: '비파손 EVA·고무·스틸 소재 중심이며 객단가와 마진율이 모두 안정적이다.',
+  },
+];
+
+export const HIGH_FRAGILITY_KEYWORDS: readonly string[] = [
+  '유리컵',
+  '유리병',
+  '유리잔',
+  '와인잔',
+  '도자기',
+  '세라믹',
+  '전신거울',
+  '탁상거울',
+  '크리스탈',
+  '유리액자',
+  '도기화분',
+];
+
+export const HIGH_SIZE_RETURN_KEYWORDS: readonly string[] = [
+  '원피스',
+  '청바지',
+  '슬랙스',
+  '자켓',
+  '코트',
+  '패딩',
+  '운동화',
+  '구두',
+  '부츠',
+  '샌들',
+  '속옷',
+  '브라',
+  '맨투맨',
+  '후드티',
+];
+
+export const HIGH_CERT_RISK_KEYWORDS: readonly string[] = [
+  '디퓨저',
+  '방향제',
+  '향초',
+  '캔들',
+  '탈취제',
+  '세제',
+  '젖병',
+  '이유식',
+  '보조배터리',
+  '리튬배터리',
+  '멀티탭',
+  '전기장판',
+];
 
 export const SUPPLIER_DIRECTORY: readonly SupplierDirectoryEntry[] = [
   {

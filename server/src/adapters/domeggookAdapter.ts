@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import {
   checkDomeggookOpenApiHealth,
+  fetchDomeggookMyAsset,
   fetchLiveDomeggookApiItem,
   fetchLiveDomemeItem,
   searchLiveDomeggookApiItems,
   searchLiveDomemePublicItems,
   type AdapterMode,
+  type DomeggookAssetResult,
   type DomeggookMarket,
   type OrderRecord,
   type SupplierItemRaw,
@@ -145,6 +147,56 @@ export class DomeggookAdapter {
       market: creds.market,
     });
     return { ok: res.ok, mode: 'LIVE', message: res.message };
+  }
+
+  public async fetchMyAsset(
+    creds: DomeggookCredentials,
+    sandboxBalanceKrw = 0,
+  ): Promise<DomeggookAssetResult> {
+    const checkedAt = new Date().toISOString();
+    if (creds.mode === 'SANDBOX') {
+      return {
+        ok: true,
+        source: 'SANDBOX',
+        emoneyTotalKrw: sandboxBalanceKrw,
+        emoneyCashKrw: sandboxBalanceKrw,
+        emoneyCardKrw: 0,
+        pointKrw: 0,
+        checkedAt,
+        message: `샌드박스 모의 예치금 잔액 ${sandboxBalanceKrw.toLocaleString()}원`,
+      };
+    }
+
+    const first = await fetchDomeggookMyAsset({
+      apiKey: creds.apiKey,
+      userId: creds.userId,
+      userPw: creds.userPw,
+      endpoint: creds.endpoint,
+      sessionId: this.cachedSessionId,
+    });
+
+    if (first.ok && first.sessionId) {
+      this.cachedSessionId = first.sessionId;
+      return first;
+    }
+
+    // If a previously cached session expired, clear it and retry once cleanly
+    if (!first.ok && !first.pendingPrivateApiApproval && this.cachedSessionId) {
+      this.cachedSessionId = null;
+      const retry = await fetchDomeggookMyAsset({
+        apiKey: creds.apiKey,
+        userId: creds.userId,
+        userPw: creds.userPw,
+        endpoint: creds.endpoint,
+        sessionId: null,
+      });
+      if (retry.ok && retry.sessionId) {
+        this.cachedSessionId = retry.sessionId;
+      }
+      return retry;
+    }
+
+    return first;
   }
 
   public async searchItems(

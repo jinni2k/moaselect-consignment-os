@@ -1,18 +1,22 @@
 import { useEffect, useState } from 'react';
-import type {
-  ConsignmentExceptionScenario,
-  PlatformIntegrationConfig,
-  SellerManualRule,
-  SupplierSource,
+import {
+  DOMEGGOOK_EMONEY_CHARGE_URL,
+  DOMEGGOOK_EMONEY_LIST_URL,
+  type ConsignmentExceptionScenario,
+  type PlatformIntegrationConfig,
+  type SellerManualRule,
+  type SupplierSource,
 } from '@shared/index';
 import {
   AlertTriangle,
   BookOpenCheck,
   CheckCircle2,
   Cpu,
+  ExternalLink,
   KeyRound,
   RefreshCw,
   ShieldAlert,
+  Wallet,
   Wrench,
 } from 'lucide-react';
 import { apiRequest } from '../../lib/apiClient';
@@ -584,7 +588,30 @@ export function ManualsAndAdaptationTab({
 
         {/* Section 2: Domeggook / Domeme */}
         <div className="rounded-xl border border-slate-200 p-4 space-y-3">
-          <div className="text-xs font-extrabold text-slate-800">2. 도매꾹 · 도매매 공급처 API</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-extrabold text-slate-800">2. 도매꾹 · 도매매 공급처 API</div>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={DOMEGGOOK_EMONEY_CHARGE_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 text-[11px] font-extrabold text-amber-900 hover:bg-amber-100"
+              >
+                <Wallet className="h-3 w-3 text-amber-700" />
+                도매꾹 이머니 충전 바로가기
+                <ExternalLink className="h-3 w-3" />
+              </a>
+              <a
+                href={DOMEGGOOK_EMONEY_LIST_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
+              >
+                이머니 잔액·내역
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+          </div>
           <div className="grid gap-3 sm:grid-cols-3">
             <div>
               <label className="mb-1 block text-[11px] font-bold text-slate-600">
@@ -620,6 +647,9 @@ export function ManualsAndAdaptationTab({
               />
             </div>
           </div>
+          <p className="text-[11px] text-slate-500">
+            상품 조회와 등록은 이머니 잔액 0원에서도 정상 동작합니다. 실제 자동 발주(setOrder)용 현금성 이머니는 도매꾹 충전 페이지에서 충전하며, Private API 승인 완료 시 getMyAsset으로 실잔액이 자동 동기화됩니다.
+          </p>
         </div>
 
         {/* Section 3: Coupang Wing */}

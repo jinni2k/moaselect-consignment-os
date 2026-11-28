@@ -5,12 +5,15 @@ import type {
   ClaimRecord,
   ConsignmentExceptionScenario,
   CsTicketRecord,
+  DomeggookAssetResult,
   LedgerEntryRecord,
   MarginPolicy,
+  MerchandisingProfile,
   OrderRecord,
   SellerManualRule,
   StoreProduct,
   SupplierSource,
+  WinningNichePreset,
 } from '@shared/index';
 import {
   ArrowLeft,
@@ -62,6 +65,8 @@ export function AdminConsolePage() {
   const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
   const [policy, setPolicy] = useState<MarginPolicy | null>(null);
   const [products, setProducts] = useState<StoreProduct[]>([]);
+  const [lastAssetSync, setLastAssetSync] = useState<DomeggookAssetResult | null>(null);
+  const [winningPresets, setWinningPresets] = useState<WinningNichePreset[]>([]);
   const [audits, setAudits] = useState<
     Array<{
       id: string;
@@ -75,6 +80,7 @@ export function AdminConsolePage() {
       totalScore: number;
       verdict: 'PUBLISHED' | 'REVIEW_QUEUE' | 'REJECTED';
       summaryReason: string;
+      evaluation?: { merchandising?: MerchandisingProfile };
       evaluatedAt: string;
     }>
   >([]);
@@ -113,7 +119,10 @@ export function AdminConsolePage() {
       );
       const [prds, aud, ords, clms, cs, ldg, man] = await Promise.all([
         apiRequest<{ products: StoreProduct[] }>('/api/admin/products', { admin: true }),
-        apiRequest<{ audits: typeof audits }>('/api/admin/sourcing/audits', { admin: true }),
+        apiRequest<{ audits: typeof audits; winningPresets?: WinningNichePreset[] }>(
+          '/api/admin/sourcing/audits',
+          { admin: true },
+        ),
         apiRequest<{ orders: OrderRecord[] }>('/api/admin/orders', { admin: true }),
         apiRequest<{ claims: ClaimRecord[] }>('/api/admin/claims', { admin: true }),
         apiRequest<{ tickets: CsTicketRecord[] }>('/api/admin/cs', { admin: true }),
@@ -129,6 +138,9 @@ export function AdminConsolePage() {
       setPolicy(dash.policy);
       setProducts(prds.products);
       setAudits(aud.audits);
+      if (aud.winningPresets) {
+        setWinningPresets(aud.winningPresets);
+      }
       setOrders(ords.orders);
       setClaims(clms.claims);
       setTickets(cs.tickets);
@@ -248,6 +260,24 @@ export function AdminConsolePage() {
       await loadAll();
     } catch (err) {
       notify(err instanceof Error ? err.message : '예치금 충전 실패');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSyncEmoney = async () => {
+    setBusyAction('emoney-sync');
+    try {
+      const res = await apiRequest<{ asset: DomeggookAssetResult }>('/api/admin/emoney/sync', {
+        method: 'POST',
+        admin: true,
+        body: {},
+      });
+      setLastAssetSync(res.asset);
+      notify(res.asset.message);
+      await loadAll();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '도매꾹 실잔액 조회 실패');
     } finally {
       setBusyAction(null);
     }
@@ -390,9 +420,11 @@ export function AdminConsolePage() {
               <OverviewTab
                 data={dashboard}
                 busyAction={busyAction}
+                lastAssetSync={lastAssetSync}
                 onRunTick={handleRunTick}
                 onSyncChannels={handleSyncChannels}
                 onTopupEmoney={handleTopupEmoney}
+                onSyncEmoney={handleSyncEmoney}
               />
             )}
 
@@ -401,6 +433,7 @@ export function AdminConsolePage() {
                 products={products}
                 audits={audits}
                 suppliers={dashboard.suppliers}
+                winningPresets={winningPresets}
                 onRefresh={() => void loadAll()}
                 onNotify={notify}
               />

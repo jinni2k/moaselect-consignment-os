@@ -3,6 +3,7 @@ import {
   COUPANG_DISPLAY_CATEGORY_CODES,
   DEFAULT_MARGIN_POLICY,
   NAVER_LEAF_CATEGORY_IDS,
+  WINNING_NICHE_PRESETS,
   isRemotePostalCode,
 } from '../../shared/src/constants.js';
 import { escapeCsvCell, stripHtmlTags } from '../../shared/src/utils/csv.js';
@@ -26,6 +27,7 @@ import {
 } from '../../shared/src/adapters/domemeLivePublicScraper.js';
 import {
   checkDomeggookOpenApiHealth,
+  fetchDomeggookMyAsset,
   fetchLiveDomeggookApiItem,
   searchLiveDomeggookApiItems,
 } from '../../shared/src/adapters/domeggookOpenApi.js';
@@ -508,6 +510,7 @@ async function runLiveDomemeSourcing(
       netProfitKrw: ev.margin.netProfitKrw,
       netMarginRate: ev.margin.netMarginRate,
       selectionScore: ev.totalScore,
+      merchandising: ev.merchandising,
       stockQty: raw.stockQty,
       canMergeShipping: raw.canMergeShipping,
       taxInvoiceAvailable: raw.taxInvoiceAvailable,
@@ -1264,7 +1267,11 @@ export default {
       if (pathname === '/api/admin/sourcing/audits' && req.method === 'GET') {
         const audits = (await env.DB.prepare('SELECT data_json FROM sourcing_audits ORDER BY evaluated_at DESC LIMIT 80').all<{ data_json: string }>()).results.map((r) => JSON.parse(r.data_json));
         const bundle = await getStaticBundle(req, env);
-        return jsonResp(req, env, { audits, suppliers: bundle.suppliers });
+        return jsonResp(req, env, {
+          audits,
+          suppliers: bundle.suppliers,
+          winningPresets: WINNING_NICHE_PRESETS,
+        });
       }
 
       if (pathname === '/api/admin/sourcing/run' && req.method === 'POST') {
@@ -1552,6 +1559,61 @@ export default {
         await setKv(env.DB, 'integration_config', cfg);
         await emitEvent(env.DB, 'P3_AUTO_DISPATCH', 'SUCCESS', `도매꾹 e-money 충전 (+${amountKrw.toLocaleString()}원)`, `현재 잔액 ${cfg.emoneyBalanceKrw.toLocaleString()}원`);
         return jsonResp(req, env, { config: cfg });
+      }
+
+      if (pathname === '/api/admin/emoney/sync' && req.method === 'POST') {
+        const cfg = await getConfig(env.DB, env);
+        try {
+          const relayRes = await fetch(`${fixedIpBase}/api/admin/emoney/sync`, {
+            method: 'POST',
+            headers: {
+              'x-admin-key': adminKey,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: '{}',
+            signal: AbortSignal.timeout(12000),
+          });
+          if (relayRes.ok) {
+            const relayed = asObj(await relayRes.json());
+            const asset = asObj(relayed.asset);
+            if (asset.ok === true && asset.source === 'LIVE_PRIVATE_API') {
+              const cash = asNum(asset.emoneyCashKrw, 0);
+              const total = asNum(asset.emoneyTotalKrw, 0);
+              cfg.emoneyBalanceKrw = cash > 0 ? cash : total;
+              await setKv(env.DB, 'integration_config', cfg);
+              await emitEvent(
+                env.DB,
+                'P3_AUTO_DISPATCH',
+                'SUCCESS',
+                `도매꾹 e-money 실잔액 동기화 완료 (${cfg.emoneyBalanceKrw.toLocaleString()}원)`,
+                asStr(asset.message, 'getMyAsset 실잔액 동기화 완료'),
+              );
+            }
+            return jsonResp(req, env, { ...relayed, config: cfg });
+          }
+        } catch {
+          // Graceful fallback to direct Domeggook getMyAsset probe
+        }
+
+        const asset = await fetchDomeggookMyAsset({
+          apiKey: env.DOMEGGOOK_API_KEY?.trim() || '',
+          userId: cfg.userId || env.DOMEGGOOK_USER_ID?.trim() || '',
+          userPw: env.DOMEGGOOK_USER_PW?.trim() || '',
+          endpoint: cfg.endpoint,
+        });
+        if (asset.ok && asset.source === 'LIVE_PRIVATE_API') {
+          cfg.emoneyBalanceKrw = asset.emoneyCashKrw > 0 ? asset.emoneyCashKrw : asset.emoneyTotalKrw;
+          await setKv(env.DB, 'integration_config', cfg);
+          await emitEvent(
+            env.DB,
+            'P3_AUTO_DISPATCH',
+            'SUCCESS',
+            `도매꾹 e-money 실잔액 동기화 완료 (${cfg.emoneyBalanceKrw.toLocaleString()}원)`,
+            asset.message,
+          );
+        }
+        return jsonResp(req, env, { config: cfg, asset });
       }
 
       if (pathname === '/api/admin/integrations' && req.method === 'GET') {

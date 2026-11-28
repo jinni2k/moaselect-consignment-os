@@ -1,11 +1,20 @@
 import { useState } from 'react';
-import type { StoreProduct, SupplierDirectoryEntry } from '@shared/types';
+import {
+  WINNING_NICHE_PRESETS,
+  summarizeProductMerchandising,
+  type MerchandisingGrade,
+  type MerchandisingProfile,
+  type StoreProduct,
+  type SupplierDirectoryEntry,
+  type WinningNichePreset,
+} from '@shared/index';
 import {
   AlertOctagon,
   Code2,
   PackageX,
   RefreshCcw,
   Search,
+  Target,
   TrendingUp,
   Zap,
 } from 'lucide-react';
@@ -29,6 +38,7 @@ interface SourcingAudit {
   totalScore: number;
   verdict: 'PUBLISHED' | 'REVIEW_QUEUE' | 'REJECTED';
   summaryReason: string;
+  evaluation?: { merchandising?: MerchandisingProfile };
   evaluatedAt: string;
 }
 
@@ -36,19 +46,30 @@ interface Props {
   products: StoreProduct[];
   audits: SourcingAudit[];
   suppliers: SupplierDirectoryEntry[];
+  winningPresets?: WinningNichePreset[];
   onRefresh: () => void;
   onNotify: (msg: string) => void;
 }
+
+const GRADE_BADGE_TONES: Record<MerchandisingGrade, string> = {
+  S: 'border-emerald-700 bg-[#0F4C3A] text-white',
+  A: 'border-emerald-300 bg-emerald-50 text-emerald-900',
+  B: 'border-sky-200 bg-sky-50 text-sky-900',
+  C: 'border-amber-200 bg-amber-50 text-amber-900',
+  D: 'border-rose-200 bg-rose-50 text-rose-800',
+};
 
 export function SourcingAndProductsTab({
   products,
   audits,
   suppliers,
+  winningPresets,
   onRefresh,
   onNotify,
 }: Props) {
   const [keyword, setKeyword] = useState('');
   const [itemUrlOrNo, setItemUrlOrNo] = useState('');
+  const [gradeFilter, setGradeFilter] = useState<'ALL' | 'S' | 'A' | 'B' | 'CD'>('ALL');
   const [running, setRunning] = useState(false);
   const [payloadModal, setPayloadModal] = useState<{
     title: string;
@@ -56,8 +77,10 @@ export function SourcingAndProductsTab({
     naver: unknown;
   } | null>(null);
 
-  const handleRunSourcing = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const activePresets =
+    winningPresets && winningPresets.length > 0 ? winningPresets : WINNING_NICHE_PRESETS;
+
+  const executeSourcing = async (params: { keyword?: string; supplierItemUrlOrNo?: string }) => {
     setRunning(true);
     try {
       const res = await apiRequest<{
@@ -68,8 +91,8 @@ export function SourcingAndProductsTab({
         method: 'POST',
         admin: true,
         body: {
-          keyword: keyword.trim() || undefined,
-          supplierItemUrlOrNo: itemUrlOrNo.trim() || undefined,
+          keyword: params.keyword?.trim() || undefined,
+          supplierItemUrlOrNo: params.supplierItemUrlOrNo?.trim() || undefined,
           limit: 30,
         },
       });
@@ -83,6 +106,29 @@ export function SourcingAndProductsTab({
       setRunning(false);
     }
   };
+
+  const handleRunSourcing = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeSourcing({ keyword, supplierItemUrlOrNo: itemUrlOrNo });
+  };
+
+  const productsWithMd = products.map((p) => ({
+    product: p,
+    md: summarizeProductMerchandising(p),
+  }));
+
+  const gradeCounts = {
+    S: productsWithMd.filter((x) => x.md.grade === 'S').length,
+    A: productsWithMd.filter((x) => x.md.grade === 'A').length,
+    B: productsWithMd.filter((x) => x.md.grade === 'B').length,
+    CD: productsWithMd.filter((x) => x.md.grade === 'C' || x.md.grade === 'D').length,
+  };
+
+  const filteredProducts = productsWithMd.filter(({ md }) => {
+    if (gradeFilter === 'ALL') return true;
+    if (gradeFilter === 'CD') return md.grade === 'C' || md.grade === 'D';
+    return md.grade === gradeFilter;
+  });
 
   const triggerShock = async (
     supplierItemNo: string,
@@ -160,6 +206,66 @@ export function SourcingAndProductsTab({
           ))}
         </div>
 
+        {/* Pro MD 8 Winning Niche Presets */}
+        <div className="mt-4 border-t border-slate-200 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Target className="h-4 w-4 text-[#0F4C3A]" />
+              <span className="text-xs font-extrabold text-slate-900">
+                프로 MD 8대 고마진·저반품 황금 니치 프리셋 (객단가 1.6만~7만원 · 비파손·비사이즈 중심)
+              </span>
+            </div>
+            <span className="text-[11px] text-slate-500">
+              키워드를 클릭하면 입력란에 자동 채워지며 바로 소싱을 실행할 수 있습니다.
+            </span>
+          </div>
+          <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
+            {activePresets.map((preset) => (
+              <div
+                key={preset.id}
+                className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="font-extrabold text-slate-900">{preset.label}</span>
+                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                    목표마진 {preset.targetMarginLabel}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] leading-snug text-slate-600">{preset.rationale}</p>
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {preset.keywords.map((kw) => (
+                    <button
+                      key={kw}
+                      type="button"
+                      disabled={running}
+                      onClick={() => {
+                        setKeyword(kw);
+                        setItemUrlOrNo('');
+                      }}
+                      className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-bold text-slate-700 hover:border-[#0F4C3A] hover:text-[#0F4C3A] disabled:opacity-50"
+                    >
+                      #{kw}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => {
+                      const primaryKw = preset.keywords[0] ?? preset.label;
+                      setKeyword(primaryKw);
+                      setItemUrlOrNo('');
+                      void executeSourcing({ keyword: primaryKw });
+                    }}
+                    className="ml-auto rounded-md bg-[#0F4C3A] px-2 py-0.5 text-[10px] font-bold text-white hover:bg-[#0B3B2D] disabled:opacity-50"
+                  >
+                    즉시소싱
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
         {/* Auto-Sourcing Runner */}
         <form
           onSubmit={handleRunSourcing}
@@ -199,19 +305,43 @@ export function SourcingAndProductsTab({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-extrabold text-slate-900">
-              등록 상품 · 실시간 재고 · 7대 채널 동기화 및 마진 방어선 관리 ({products.length}건)
+              등록 상품 · MD 등급 · 실시간 재고 · 7대 채널 동기화 ({filteredProducts.length}/{products.length}건)
             </h3>
             <p className="text-xs text-slate-500">
-              각 상품의 실시간 충격 테스트 버튼으로 원가 급등(서킷브레이커), 품절(7채널 0초 차단), 유령재고(0원 무료환불)를 즉시 검증할 수 있습니다.
+              객단가 스위트스팟·파손·사이즈·인증·옵션차 50% 초과 여부를 자동 판정해 S~D MD 등급을 부여합니다.
             </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'ALL', label: `전체 ${products.length}` },
+                { id: 'S', label: `S등급 ${gradeCounts.S}` },
+                { id: 'A', label: `A등급 ${gradeCounts.A}` },
+                { id: 'B', label: `B등급 ${gradeCounts.B}` },
+                { id: 'CD', label: `C·D등급 ${gradeCounts.CD}` },
+              ] as const
+            ).map((btn) => (
+              <button
+                key={btn.id}
+                type="button"
+                onClick={() => setGradeFilter(btn.id)}
+                className={`h-8 rounded-full border px-3 text-[11px] font-bold ${
+                  gradeFilter === btn.id
+                    ? 'border-slate-900 bg-slate-900 text-white'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                {btn.label}
+              </button>
+            ))}
           </div>
         </div>
 
         <div className="mt-4 overflow-x-auto">
-          <table className="w-full min-w-[980px] text-left text-xs">
+          <table className="w-full min-w-[1040px] text-left text-xs">
             <thead>
               <tr className="border-b border-slate-200 text-[11px] text-slate-500">
-                <th className="py-2.5 pr-4 font-bold">코드 / 상품명</th>
+                <th className="py-2.5 pr-4 font-bold">코드 / MD등급 / 상품명</th>
                 <th className="px-3 py-2.5 font-bold">상태</th>
                 <th className="px-3 py-2.5 text-right font-bold">공급가</th>
                 <th className="px-3 py-2.5 text-right font-bold">판매가</th>
@@ -222,7 +352,7 @@ export function SourcingAndProductsTab({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 tabular-nums">
-              {products.map((p) => {
+              {filteredProducts.map(({ product: p, md }) => {
                 const st = PRODUCT_STATUS_LABELS[p.status] ?? {
                   label: p.status,
                   tone: 'bg-slate-100 text-slate-700',
@@ -231,9 +361,15 @@ export function SourcingAndProductsTab({
                 return (
                   <tr key={p.id} className="hover:bg-slate-50/60">
                     <td className="py-3 pr-4">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] font-bold text-white">
                           {p.catalogCode}
+                        </span>
+                        <span
+                          title={md.sourcingTip}
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-extrabold ${GRADE_BADGE_TONES[md.grade]}`}
+                        >
+                          MD {md.grade} ({p.selectionScore}점)
                         </span>
                         <span className="text-[10px] font-semibold text-slate-500">
                           {SUPPLIER_SOURCE_LABELS[p.supplierSource] ?? p.supplierSource} #{p.supplierItemNo}
@@ -242,8 +378,23 @@ export function SourcingAndProductsTab({
                       <div className="mt-1 max-w-xs truncate font-bold text-slate-900">
                         {p.title}
                       </div>
-                      <div className="mt-0.5 max-w-xs truncate text-[11px] text-slate-500">
-                        {p.statusReason}
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {md.strengths.slice(0, 2).map((s) => (
+                          <span
+                            key={s}
+                            className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
+                          >
+                            {s}
+                          </span>
+                        ))}
+                        {md.risks.slice(0, 1).map((r) => (
+                          <span
+                            key={r}
+                            className="rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700"
+                          >
+                            주의: {r}
+                          </span>
+                        ))}
                       </div>
                     </td>
                     <td className="whitespace-nowrap px-3 py-3">
@@ -368,12 +519,30 @@ export function SourcingAndProductsTab({
                     </div>
                   </td>
                   <td className="whitespace-nowrap px-3 py-2.5 text-right font-extrabold text-slate-800">
-                    {aud.totalScore}점
+                    <div className="inline-flex items-center gap-1">
+                      {aud.evaluation?.merchandising?.grade && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-extrabold ${
+                            GRADE_BADGE_TONES[aud.evaluation.merchandising.grade]
+                          }`}
+                        >
+                          {aud.evaluation.merchandising.grade}
+                        </span>
+                      )}
+                      <span>{aud.totalScore}점</span>
+                    </div>
                   </td>
                   <td className="whitespace-nowrap px-3 py-2.5 text-right font-bold text-[#0F4C3A]">
                     {formatPercent(aud.netMarginRate)}
                   </td>
-                  <td className="py-2.5 pl-4 text-[11px] text-slate-600">{aud.summaryReason}</td>
+                  <td className="py-2.5 pl-4 text-[11px] text-slate-600">
+                    <div>{aud.summaryReason}</div>
+                    {aud.evaluation?.merchandising?.risks && aud.evaluation.merchandising.risks.length > 0 && (
+                      <div className="mt-0.5 text-[10px] font-semibold text-rose-700">
+                        리스크: {aud.evaluation.merchandising.risks[0]}
+                      </div>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -386,7 +555,7 @@ export function SourcingAndProductsTab({
           <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
               <div className="text-sm font-extrabold text-slate-900">
-                쿠팡 윙 & 네이버 스마트스토어 실규격 API 등록 JSON — {payloadModal.title}
+                쿠팡 윙 & 네이버 스마트스토어 실규격 API 등록 JSON ({payloadModal.title})
               </div>
               <button
                 type="button"
