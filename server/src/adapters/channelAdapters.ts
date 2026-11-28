@@ -191,6 +191,7 @@ export function buildCoupangWingProductPayload(
   creds: CoupangWingCredentials,
   options?: {
     uploadMode?: ChannelUploadMode;
+    outboundPlace?: CoupangShippingPlaceSummary;
     returnCenter?: CoupangShippingPlaceSummary;
     displayCategoryCodeOverride?: number;
     categoryMeta?: CoupangCategoryMeta | null;
@@ -248,6 +249,11 @@ export function buildCoupangWingProductPayload(
   const configuredBrandName = process.env.COUPANG_BRAND_NAME?.trim() || '';
   const configuredBrandId = process.env.COUPANG_BRAND_ID?.trim() || '';
 
+  const outPlace = options?.outboundPlace;
+  const remoteDeliverable = Boolean(outPlace?.remoteDeliverable && outPlace?.deliverCode);
+  const deliveryCompanyCode =
+    outPlace?.deliverCode?.trim() || ret?.deliverCode?.trim() || 'CJGLS';
+
   const payload: Record<string, unknown> = {
     displayCategoryCode,
     sellerProductName: safeTitle,
@@ -261,12 +267,12 @@ export function buildCoupangWingProductPayload(
     ...(configuredBrandId ? { brandId: configuredBrandId } : {}),
     manufacture: product.supplierName || '모아셀렉트 협력공급사',
     deliveryMethod: 'SEQUENCIAL',
-    deliveryCompanyCode: 'CJGLS',
+    deliveryCompanyCode,
     deliveryChargeType,
     deliveryCharge: isFree ? 0 : plan.customerShippingFeeKrw,
     freeShipOverAmount: isFree ? 0 : 50000,
     deliveryChargeOnReturn: product.returnShippingFeeKrw,
-    remoteAreaDeliverable: 'Y',
+    remoteAreaDeliverable: remoteDeliverable ? 'Y' : 'N',
     unionDeliveryType: product.canMergeShipping ? 'UNION_DELIVERY' : 'NOT_UNION_DELIVERY',
     outboundShippingPlaceCode:
       Number.isFinite(outboundNum) && outboundNum > 0
@@ -572,6 +578,7 @@ export class MarketplaceChannelAdapter {
 
       const payload = buildCoupangWingProductPayload(product, plan, effectiveCreds, {
         uploadMode,
+        outboundPlace,
         returnCenter,
         displayCategoryCodeOverride: targetCatCode,
         categoryMeta,

@@ -17,6 +17,7 @@ export interface CoupangShippingPlaceSummary {
   zipCode?: string;
   companyContactNumber?: string;
   deliverCode?: string;
+  remoteDeliverable?: boolean;
 }
 
 export interface CoupangCategoryMetaAttribute {
@@ -214,6 +215,11 @@ export async function checkCoupangWingHealth(
         ? (item.placeAddresses as Record<string, unknown>[])
         : [];
       const first = addrs[0] ?? {};
+      const remotes = Array.isArray(item.remoteInfos)
+        ? (item.remoteInfos as Record<string, unknown>[])
+        : [];
+      const firstRemote = remotes.find((r) => r.usable !== false) ?? remotes[0];
+      const remoteDeliveryCode = String(firstRemote?.deliveryCode ?? '').trim() || undefined;
       return {
         code: String(item.outboundShippingPlaceCode ?? ''),
         name: String(item.shippingPlaceName ?? '출고지'),
@@ -222,6 +228,8 @@ export async function checkCoupangWingHealth(
         addressDetail: String(first.returnAddressDetail ?? ''),
         zipCode: String(first.returnZipCode ?? ''),
         companyContactNumber: String(first.companyContactNumber ?? ''),
+        deliverCode: remoteDeliveryCode,
+        remoteDeliverable: Boolean(remoteDeliveryCode),
       };
     });
 

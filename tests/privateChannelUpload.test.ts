@@ -189,6 +189,7 @@ describe('Private Draft Marketplace Upload & Automated Marketplace Order Loop', 
     expect(cpPayload.requested).toBe(false);
     expect(cpPayload.brand).toBe('');
     expect(cpPayload.manufacture).toBe('키친위탁공급');
+    expect(cpPayload.remoteAreaDeliverable).toBe('N');
     expect(cpPayload.vendorUserId).toBe('jinni2k');
     expect(cpPayload.returnChargeName).toBe('마켓스탑 반품');
     expect(cpPayload.returnZipCode).toBe('57746');
