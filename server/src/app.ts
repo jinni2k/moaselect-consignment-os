@@ -750,8 +750,11 @@ export function createApp(options?: {
 
   app.get('/api/admin/integrations', requireAdmin, async (_req, res) => {
     const config = db.getIntegrationConfig();
-    const health = await domeggook.healthCheck(autopilot.getDomeggookCredentials());
-    res.json({ config, health, suppliers: autopilot.getSupplierDirectory() });
+    const [health, naverHealth] = await Promise.all([
+      domeggook.healthCheck(autopilot.getDomeggookCredentials()),
+      channels.checkNaverHealth(autopilot.getNaverCredentials()),
+    ]);
+    res.json({ config, health, naverHealth, suppliers: autopilot.getSupplierDirectory() });
   });
 
   app.put('/api/admin/integrations', requireAdmin, async (req, res, next) => {

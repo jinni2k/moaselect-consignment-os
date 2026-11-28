@@ -4,6 +4,11 @@ import type {
   ChannelListingPlan,
   StoreProduct,
 } from '../../../shared/src/index.js';
+import {
+  checkNaverCommerceHealth,
+  registerNaverSmartStoreProductLive,
+  type NaverCommerceHealthResult,
+} from './naverCommerceApi.js';
 
 export interface CoupangWingCredentials {
   mode: AdapterMode;
@@ -231,10 +236,26 @@ export class MarketplaceChannelAdapter {
     };
   }
 
+  public async checkNaverHealth(
+    creds: NaverSmartStoreCredentials,
+  ): Promise<NaverCommerceHealthResult> {
+    if (!creds.enabled || !creds.clientId.trim() || !creds.clientSecret.trim()) {
+      return {
+        ok: false,
+        message: '네이버 스마트스토어 커머스 API 키 미등록(SANDBOX)',
+      };
+    }
+    return checkNaverCommerceHealth({
+      clientId: creds.clientId,
+      clientSecret: creds.clientSecret,
+    });
+  }
+
   public async syncNaverSmartStoreProduct(
     product: StoreProduct,
     plan: ChannelListingPlan,
     creds: NaverSmartStoreCredentials,
+    options?: { publishLive?: boolean },
   ): Promise<{
     synced: boolean;
     externalProductId: string | null;
@@ -253,14 +274,36 @@ export class MarketplaceChannelAdapter {
       };
     }
 
+    if (
+      options?.publishLive &&
+      creds.mode === 'LIVE' &&
+      creds.enabled &&
+      creds.clientId.trim() &&
+      creds.clientSecret.trim()
+    ) {
+      const liveRes = await registerNaverSmartStoreProductLive(
+        { clientId: creds.clientId, clientSecret: creds.clientSecret },
+        payload,
+        product.thumbnailUrl,
+      );
+      return {
+        synced: liveRes.ok,
+        externalProductId:
+          liveRes.smartstoreChannelProductNo ?? liveRes.originProductNo ?? null,
+        mode: 'LIVE',
+        payload,
+        message: liveRes.message,
+      };
+    }
+
     return {
       synced: true,
       externalProductId: plan.externalProductId ?? `NVS-${product.supplierItemNo}`,
       mode: creds.mode,
       payload,
       message:
-        creds.mode === 'LIVE' && creds.enabled && creds.clientId
-          ? '네이버 커머스 API 등록 준비 완료'
+        creds.mode === 'LIVE' && creds.enabled && creds.clientId && creds.clientSecret
+          ? '네이버 스마트스토어 커머스 API LIVE 인증 준비 완료 (실등록 대기)'
           : '스마트스토어 등록 페이로드 검증 및 동기화 완료(SANDBOX)',
     };
   }
