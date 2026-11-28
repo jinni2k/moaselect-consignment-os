@@ -89,6 +89,7 @@ export function ProductDetailModal({ product, onClose, onAddToCart, onToast }: P
               <img
                 src={product.thumbnailUrl}
                 alt={product.title}
+                referrerPolicy="no-referrer"
                 className="aspect-square w-full object-cover"
               />
             </div>

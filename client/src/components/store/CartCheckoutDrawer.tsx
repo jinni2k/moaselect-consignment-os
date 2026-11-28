@@ -189,7 +189,7 @@ export function CartCheckoutDrawer({
                 </div>
               ) : (
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-800">
-                  무료배송 조건(50,000원 이상)을 충족했습니다.
+                  무료배송 조건({formatKrw(shippingPolicy.freeShippingThresholdKrw)} 이상)을 충족했습니다.
                 </div>
               )}
 
@@ -204,6 +204,7 @@ export function CartCheckoutDrawer({
                       <img
                         src={item.product.thumbnailUrl}
                         alt={item.product.title}
+                        referrerPolicy="no-referrer"
                         className="h-16 w-16 shrink-0 rounded-lg object-cover"
                       />
                       <div className="min-w-0 flex-1">

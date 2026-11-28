@@ -27,8 +27,13 @@ if not exist "dist\client\index.html" (
   )
 )
 
-echo [3/3] 자율 위탁판매 플랫폼 서버 기동 (http://localhost:4000)
-start "" "http://localhost:4000"
-start "" "http://localhost:4000/admin"
+echo [3/3] 자율 위탁판매 플랫폼 서버 기동 (http://localhost:4000, 기본 브라우저 ego lite)
+set "EGO_EXE=C:\Program Files\Citro Labs\ego lite\Application\ego.exe"
+if exist "%EGO_EXE%" (
+  start "" "%EGO_EXE%" "http://localhost:4000" "http://localhost:4000/admin"
+) else (
+  start "" "http://localhost:4000"
+  start "" "http://localhost:4000/admin"
+)
 node dist\server\server\src\index.js
 endlocal

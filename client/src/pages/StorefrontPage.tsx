@@ -352,6 +352,7 @@ export function StorefrontPage() {
                       src={product.thumbnailUrl}
                       alt={product.title}
                       loading="lazy"
+                      referrerPolicy="no-referrer"
                       className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
                     />
                     <div className="absolute inset-x-3 top-3 flex items-center justify-between gap-2">

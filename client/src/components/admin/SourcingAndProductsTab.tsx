@@ -246,22 +246,22 @@ export function SourcingAndProductsTab({
                         {p.statusReason}
                       </div>
                     </td>
-                    <td className="px-3 py-3">
-                      <span className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-bold ${st.tone}`}>
+                    <td className="whitespace-nowrap px-3 py-3">
+                      <span className={`inline-block whitespace-nowrap rounded-md border px-2 py-0.5 text-[11px] font-bold ${st.tone}`}>
                         {st.label}
                       </span>
                     </td>
-                    <td className="px-3 py-3 text-right text-slate-700">{formatKrw(p.supplyPriceKrw)}</td>
-                    <td className="px-3 py-3 text-right font-bold text-slate-900">
+                    <td className="whitespace-nowrap px-3 py-3 text-right text-slate-700">{formatKrw(p.supplyPriceKrw)}</td>
+                    <td className="whitespace-nowrap px-3 py-3 text-right font-bold text-slate-900">
                       {formatKrw(p.sellingPriceKrw)}
                     </td>
-                    <td className="px-3 py-3 text-right">
+                    <td className="whitespace-nowrap px-3 py-3 text-right">
                       <div className="font-extrabold text-[#0F4C3A]">{formatKrw(p.netProfitKrw)}</div>
                       <div className="text-[11px] text-slate-500">{formatPercent(p.netMarginRate)}</div>
                     </td>
-                    <td className="px-3 py-3 text-right font-bold text-slate-800">{p.stockQty}개</td>
-                    <td className="px-4 py-3">
-                      <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-800">
+                    <td className="whitespace-nowrap px-3 py-3 text-right font-bold text-slate-800">{p.stockQty.toLocaleString()}개</td>
+                    <td className="whitespace-nowrap px-4 py-3">
+                      <span className="inline-block whitespace-nowrap rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-800">
                         {syncedChCount}/7 채널
                       </span>
                     </td>
@@ -334,19 +334,19 @@ export function SourcingAndProductsTab({
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-slate-200 text-[11px] text-slate-500">
-                <th className="py-2 font-bold">판정</th>
-                <th className="py-2 font-bold">상품번호 / 상품명</th>
-                <th className="py-2 text-right font-bold">점수</th>
-                <th className="py-2 text-right font-bold">예상순마진</th>
-                <th className="py-2 font-bold">게이트 판정 사유</th>
+                <th className="whitespace-nowrap py-2 pr-3 font-bold">판정</th>
+                <th className="px-3 py-2 font-bold">상품번호 / 상품명</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-bold">점수</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-bold">예상순마진</th>
+                <th className="py-2 pl-4 font-bold">게이트 판정 사유</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 tabular-nums">
               {audits.slice(0, 35).map((aud) => (
                 <tr key={aud.id}>
-                  <td className="py-2.5 pr-2">
+                  <td className="whitespace-nowrap py-2.5 pr-3">
                     <span
-                      className={`rounded border px-2 py-0.5 text-[10px] font-extrabold ${
+                      className={`inline-block whitespace-nowrap rounded border px-2 py-0.5 text-[10px] font-extrabold ${
                         aud.verdict === 'PUBLISHED'
                           ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                           : aud.verdict === 'REVIEW_QUEUE'
@@ -361,19 +361,19 @@ export function SourcingAndProductsTab({
                           : '자동탈락'}
                     </span>
                   </td>
-                  <td className="py-2.5 pr-3">
+                  <td className="px-3 py-2.5">
                     <div className="font-bold text-slate-900">{aud.title}</div>
                     <div className="text-[11px] text-slate-500">
                       #{aud.supplierItemNo} · {aud.categoryName} · 공급가 {formatKrw(aud.supplyPriceKrw)}
                     </div>
                   </td>
-                  <td className="py-2.5 text-right font-extrabold text-slate-800">
+                  <td className="whitespace-nowrap px-3 py-2.5 text-right font-extrabold text-slate-800">
                     {aud.totalScore}점
                   </td>
-                  <td className="py-2.5 text-right font-bold text-[#0F4C3A]">
+                  <td className="whitespace-nowrap px-3 py-2.5 text-right font-bold text-[#0F4C3A]">
                     {formatPercent(aud.netMarginRate)}
                   </td>
-                  <td className="py-2.5 pl-3 text-[11px] text-slate-600">{aud.summaryReason}</td>
+                  <td className="py-2.5 pl-4 text-[11px] text-slate-600">{aud.summaryReason}</td>
                 </tr>
               ))}
             </tbody>

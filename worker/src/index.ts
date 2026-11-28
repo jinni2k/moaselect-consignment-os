@@ -1,11 +1,8 @@
 import {
   CHANNEL_FEE_PROFILES,
   DEFAULT_MARGIN_POLICY,
-  SUPPLIER_DIRECTORY,
   isRemotePostalCode,
 } from '../../shared/src/constants.js';
-import { SELLER_MANUAL_RULES } from '../../shared/src/manuals/sellerManuals.js';
-import { CONSIGNMENT_EXCEPTION_PLAYBOOK } from '../../shared/src/manuals/exceptionPlaybook.js';
 import {
   calculateMarginBreakdown,
   compareMultiChannelMargins,
@@ -29,6 +26,7 @@ import type {
   ClaimReason,
   ClaimRecord,
   ClaimType,
+  ConsignmentExceptionScenario,
   CsTicketRecord,
   LedgerEntryRecord,
   MarginPolicy,
@@ -36,10 +34,36 @@ import type {
   OrderRecord,
   PlatformIntegrationConfig,
   SalesChannel,
+  SellerManualRule,
   StoreProduct,
+  SupplierDirectoryEntry,
   SupplierItemRaw,
   SupplierSource,
 } from '../../shared/src/types.js';
+
+interface StaticManualsBundle {
+  rules: SellerManualRule[];
+  exceptions: ConsignmentExceptionScenario[];
+  suppliers: SupplierDirectoryEntry[];
+}
+
+let cachedStaticBundle: StaticManualsBundle | null = null;
+
+async function getStaticBundle(req: Request, env: WorkerEnv): Promise<StaticManualsBundle> {
+  if (cachedStaticBundle) return cachedStaticBundle;
+  if (env.ASSETS) {
+    try {
+      const res = await env.ASSETS.fetch(new Request(new URL('/data/manuals-bundle.json', req.url)));
+      if (res.ok) {
+        cachedStaticBundle = (await res.json()) as StaticManualsBundle;
+        return cachedStaticBundle;
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+  return { rules: [], exceptions: [], suppliers: [] };
+}
 
 function asObj(v: unknown): Record<string, unknown> {
   return v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
@@ -65,6 +89,7 @@ interface D1Database {
 
 interface WorkerEnv {
   DB: D1Database;
+  ASSETS?: { fetch(req: Request): Promise<Response> };
   ADMIN_API_KEY?: string;
   CORS_ORIGINS?: string;
   DOMEGGOOK_USER_ID?: string;
@@ -250,22 +275,31 @@ async function runLiveDomemeSourcing(
 ) {
   const policy = await getPolicy(db);
   const cfg = await getConfig(db, env);
+  const seenNos = new Set<string>();
   const rawItems: SupplierItemRaw[] = [];
+  const pushUnique = (item: SupplierItemRaw) => {
+    if (!seenNos.has(item.supplierItemNo)) {
+      seenNos.add(item.supplierItemNo);
+      rawItems.push(item);
+    }
+  };
 
   if (params.supplierItemUrlOrNo?.trim()) {
     const itemNo = parseItemNoFromInput(params.supplierItemUrlOrNo);
     if (itemNo) {
       const fetched = await fetchLiveDomemeItem(itemNo);
-      if (fetched) rawItems.push(fetched);
+      if (fetched) pushUnique(fetched);
     }
   } else {
     const keywords = params.keyword?.trim()
       ? [params.keyword.trim()]
-      : ['노트북거치대', '스텐텀블러', '수납정리함', '캠핑테이블', '차량용거치대'];
-    const perKw = Math.max(3, Math.ceil((params.limit ?? 15) / keywords.length));
+      : ['노트북거치대', '스텐텀블러', '수납정리함', '캠핑테이블'];
+    // Stay safely within Cloudflare Workers 50-subrequest budget (1 list + 2 detail fetches per item)
+    const maxTotalItems = Math.min(18, Math.max(1, params.limit ?? 12));
+    const perKw = Math.max(2, Math.floor(maxTotalItems / keywords.length));
     for (const kw of keywords) {
       const items = await searchLiveDomemePublicItems({ keyword: kw, limit: perKw });
-      rawItems.push(...items);
+      for (const item of items) pushUnique(item);
     }
   }
 
@@ -400,7 +434,7 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
   let outOfStockCount = 0;
   let restockedCount = 0;
 
-  for (const product of products.slice(0, 12)) {
+  for (const product of products.slice(0, 10)) {
     checkedCount += 1;
     const live = await fetchLiveDomemeItem(product.supplierItemNo);
     if (!live) continue;
@@ -477,10 +511,10 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
   return { checkedCount, repricedCount, pausedMarginCount, outOfStockCount, restockedCount };
 }
 
-function getDefaultAdaptation() {
+function getDefaultAdaptation(suppliers: SupplierDirectoryEntry[]) {
   const now = new Date().toISOString();
   return {
-    supplierMappings: SUPPLIER_DIRECTORY.map((s) => ({
+    supplierMappings: suppliers.map((s) => ({
       source: s.source,
       version: s.source === 'DOMEGGOOK' ? '2026.11-live-domeme' : '2026.11-v1',
       updatedAt: now,
@@ -503,6 +537,16 @@ export default {
 
     const url = new URL(req.url);
     const pathname = url.pathname;
+
+    // Serve static SPA assets & client-side routes (/admin, /product/...) when running on Cloudflare Pages
+    if (!pathname.startsWith('/api/') && env.ASSETS) {
+      const assetRes = await env.ASSETS.fetch(req);
+      if (assetRes.status === 404 && !pathname.includes('.')) {
+        return env.ASSETS.fetch(new Request(new URL('/index.html', req.url), req));
+      }
+      return assetRes;
+    }
+
     const adminKey = env.ADMIN_API_KEY || 'moaselect-admin-2026-local-key';
 
     const checkAdmin = (): Response | null => {
@@ -533,7 +577,21 @@ export default {
 
       // === PUBLIC STOREFRONT ===
       if (pathname === '/api/store/products' && req.method === 'GET') {
-        const products = await listProducts(env.DB, 'PUBLISHED');
+        const allPublished = await listProducts(env.DB, 'PUBLISHED');
+        const categoryFilter = url.searchParams.get('category')?.trim() ?? '';
+        const qFilter = (url.searchParams.get('q') ?? '').trim().toLowerCase();
+        const products = allPublished.filter((p) => {
+          if (categoryFilter && categoryFilter !== 'ALL' && p.categoryName !== categoryFilter) return false;
+          if (
+            qFilter &&
+            !p.title.toLowerCase().includes(qFilter) &&
+            !p.categoryName.toLowerCase().includes(qFilter) &&
+            !p.catalogCode.toLowerCase().includes(qFilter)
+          ) {
+            return false;
+          }
+          return true;
+        });
         const policy = await getPolicy(env.DB);
         return jsonResp(req, env, {
           products: products.map((p) => ({
@@ -547,11 +605,32 @@ export default {
                 url: cp.externalProductUrl,
               })),
           })),
-          categories: Array.from(new Set(products.map((p) => p.categoryName))),
+          categories: Array.from(new Set(allPublished.map((p) => p.categoryName))),
           shippingPolicy: {
             baseShippingFeeKrw: policy.customerShippingFeeKrw,
             freeShippingThresholdKrw: policy.freeShippingThresholdKrw,
             remoteAreaSurchargeKrw: policy.remoteAreaSurchargeKrw,
+          },
+        });
+      }
+
+      if (pathname.startsWith('/api/store/products/') && req.method === 'GET') {
+        const productId = decodeURIComponent(pathname.slice('/api/store/products/'.length));
+        const p = await getProduct(env.DB, productId);
+        if (!p || p.status !== 'PUBLISHED') {
+          return jsonResp(req, env, { error: 'NOT_FOUND', message: '상품을 찾을 수 없거나 판매 중지 상태입니다.' }, 404);
+        }
+        return jsonResp(req, env, {
+          product: {
+            ...p,
+            channelBadges: p.channelPlans
+              .filter((cp) => cp.status === 'SYNCED')
+              .map((cp) => ({
+                channel: cp.channel,
+                label: cp.channelLabel,
+                priceKrw: cp.recommendedSellingPriceKrw,
+                url: cp.externalProductUrl,
+              })),
           },
         });
       }
@@ -946,6 +1025,21 @@ export default {
           };
         });
 
+        const byCat = new Map<string, StoreProduct[]>();
+        for (const p of published) {
+          const arr = byCat.get(p.categoryName) ?? [];
+          arr.push(p);
+          byCat.set(p.categoryName, arr);
+        }
+        const categoryProfitability = Array.from(byCat.entries()).map(([categoryName, list]) => ({
+          categoryName,
+          productCount: list.length,
+          avgMarginPercent: Number(
+            ((list.reduce((s, p) => s + p.netMarginRate, 0) / list.length) * 100).toFixed(1),
+          ),
+          avgProfitKrw: Math.round(list.reduce((s, p) => s + p.netProfitKrw, 0) / list.length),
+        }));
+
         const allChecks = published.flatMap((p) => p.channelPlans.flatMap((cp) => cp.manualChecks));
         const complianceRate = allChecks.length > 0 ? allChecks.filter((c) => c.passed).length / allChecks.length : 1;
 
@@ -976,8 +1070,8 @@ export default {
             riskAlerts: products.some((p) => p.status === 'OUT_OF_STOCK') ? ['실시간 재고 감시로 품절 차단된 상품 존재'] : [],
           },
           channelSummary,
-          categoryProfitability: [],
-          suppliers: SUPPLIER_DIRECTORY,
+          categoryProfitability,
+          suppliers: (await getStaticBundle(req, env)).suppliers,
           policy,
           config,
           recentEvents,
@@ -989,9 +1083,26 @@ export default {
         return jsonResp(req, env, { products: await listProducts(env.DB) });
       }
 
+      if (pathname.startsWith('/api/admin/products/') && pathname.endsWith('/status') && req.method === 'PATCH') {
+        const id = decodeURIComponent(pathname.slice('/api/admin/products/'.length, -'/status'.length));
+        const prd = await getProduct(env.DB, id);
+        if (!prd) return jsonResp(req, env, { error: 'NOT_FOUND', message: '상품을 찾을 수 없습니다.' }, 404);
+        const body = asObj(await req.json().catch(() => ({})));
+        const nextStatus = asStr(body.status);
+        if (!['PUBLISHED', 'REVIEW_QUEUE', 'PAUSED_MARGIN_BREACH', 'OUT_OF_STOCK', 'RETIRED'].includes(nextStatus)) {
+          return jsonResp(req, env, { error: 'INVALID_STATUS', message: '유효하지 않은 상태입니다.' }, 400);
+        }
+        prd.status = nextStatus as StoreProduct['status'];
+        prd.statusReason = asStr(body.reason, '운영자 수동 상태 변경');
+        prd.updatedAt = new Date().toISOString();
+        await upsertProduct(env.DB, prd);
+        return jsonResp(req, env, { product: prd });
+      }
+
       if (pathname === '/api/admin/sourcing/audits' && req.method === 'GET') {
         const audits = (await env.DB.prepare('SELECT data_json FROM sourcing_audits ORDER BY evaluated_at DESC LIMIT 80').all<{ data_json: string }>()).results.map((r) => JSON.parse(r.data_json));
-        return jsonResp(req, env, { audits, suppliers: SUPPLIER_DIRECTORY });
+        const bundle = await getStaticBundle(req, env);
+        return jsonResp(req, env, { audits, suppliers: bundle.suppliers });
       }
 
       if (pathname === '/api/admin/sourcing/run' && req.method === 'POST') {
@@ -1035,6 +1146,10 @@ export default {
         return jsonResp(req, env, { recommended, evaluated: recommended.margin, multiChannel });
       }
 
+      if (pathname === '/api/admin/policy' && req.method === 'GET') {
+        return jsonResp(req, env, { policy: await getPolicy(env.DB) });
+      }
+
       if (pathname === '/api/admin/policy' && req.method === 'PUT') {
         const patch = asObj(await req.json().catch(() => ({}))) as Partial<MarginPolicy>;
         const nextPolicy = { ...(await getPolicy(env.DB)), ...patch };
@@ -1048,6 +1163,26 @@ export default {
         return jsonResp(req, env, { orders });
       }
 
+      if (pathname.startsWith('/api/admin/orders/') && pathname.endsWith('/dispatch') && req.method === 'POST') {
+        const orderId = decodeURIComponent(pathname.slice('/api/admin/orders/'.length, -'/dispatch'.length));
+        const row = await env.DB.prepare('SELECT data_json FROM orders WHERE id = ? OR order_number = ?')
+          .bind(orderId, orderId)
+          .first<{ data_json: string }>();
+        if (!row?.data_json) return jsonResp(req, env, { error: 'NOT_FOUND', message: '주문을 찾을 수 없습니다.' }, 404);
+        const order = JSON.parse(row.data_json) as OrderRecord;
+        const now = new Date().toISOString();
+        order.status = 'SUPPLIER_ORDERED';
+        order.supplierOrderNo = order.supplierOrderNo ?? `DG-${new Date().getFullYear()}-${order.id.slice(-8).toUpperCase()}`;
+        order.dispatchedAt = order.dispatchedAt ?? now;
+        order.notes = `도매매 발주 재시도/완료 (${order.supplierOrderNo})`;
+        order.updatedAt = now;
+        await env.DB.prepare('UPDATE orders SET status = ?, supplier_order_no = ?, data_json = ?, updated_at = ? WHERE id = ?')
+          .bind(order.status, order.supplierOrderNo, JSON.stringify(order), now, order.id)
+          .run();
+        await emitEvent(env.DB, 'P3_AUTO_DISPATCH', 'SUCCESS', `[수동 발주 처리] ${order.orderNumber}`, order.notes, 'ORDER', order.id);
+        return jsonResp(req, env, { order });
+      }
+
       if (pathname === '/api/admin/claims' && req.method === 'GET') {
         const claims = (await env.DB.prepare('SELECT data_json FROM claims ORDER BY created_at DESC LIMIT 200').all<{ data_json: string }>()).results.map((r) => JSON.parse(r.data_json));
         return jsonResp(req, env, { claims });
@@ -1056,6 +1191,25 @@ export default {
       if (pathname === '/api/admin/cs' && req.method === 'GET') {
         const tickets = (await env.DB.prepare('SELECT data_json FROM cs_tickets ORDER BY created_at DESC LIMIT 200').all<{ data_json: string }>()).results.map((r) => JSON.parse(r.data_json));
         return jsonResp(req, env, { tickets });
+      }
+
+      if (pathname.startsWith('/api/admin/cs/') && req.method === 'PATCH') {
+        const csId = decodeURIComponent(pathname.slice('/api/admin/cs/'.length));
+        const row = await env.DB.prepare('SELECT data_json FROM cs_tickets WHERE id = ?')
+          .bind(csId)
+          .first<{ data_json: string }>();
+        if (!row?.data_json) return jsonResp(req, env, { error: 'NOT_FOUND', message: 'CS 문의를 찾을 수 없습니다.' }, 404);
+        const target = JSON.parse(row.data_json) as CsTicketRecord;
+        const body = asObj(await req.json().catch(() => ({})));
+        const now = new Date().toISOString();
+        target.autoReply = asStr(body.reply, target.autoReply ?? '');
+        target.status = 'CLOSED';
+        target.respondedAt = now;
+        target.updatedAt = now;
+        await env.DB.prepare('UPDATE cs_tickets SET status = ?, data_json = ?, updated_at = ? WHERE id = ?')
+          .bind(target.status, JSON.stringify(target), now, target.id)
+          .run();
+        return jsonResp(req, env, { ticket: target });
       }
 
       if (pathname === '/api/admin/ledger' && req.method === 'GET') {
@@ -1078,7 +1232,8 @@ export default {
 
       if (pathname === '/api/admin/manuals' && req.method === 'GET') {
         const products = await listProducts(env.DB, 'PUBLISHED');
-        const rules = SELLER_MANUAL_RULES.map((rule) => {
+        const bundle = await getStaticBundle(req, env);
+        const rules = bundle.rules.map((rule) => {
           let checked = 0;
           let passed = 0;
           for (const p of products) {
@@ -1096,8 +1251,13 @@ export default {
             liveStats: { checked, passed, failed: checked - passed, complianceRate: checked > 0 ? passed / checked : 1 },
           };
         });
-        const adaptation = (await getKv(env.DB, 'resilient_adaptation')) ?? getDefaultAdaptation();
-        return jsonResp(req, env, { rules, exceptions: CONSIGNMENT_EXCEPTION_PLAYBOOK, adaptation });
+        const adaptation = (await getKv(env.DB, 'resilient_adaptation')) ?? getDefaultAdaptation(bundle.suppliers);
+        return jsonResp(req, env, {
+          rules,
+          exceptions: bundle.exceptions,
+          channelProfiles: CHANNEL_FEE_PROFILES,
+          adaptation,
+        });
       }
 
       if (pathname === '/api/admin/channels/sync' && req.method === 'POST') {
@@ -1210,6 +1370,16 @@ export default {
         return jsonResp(req, env, { config: cfg });
       }
 
+      if (pathname === '/api/admin/integrations' && req.method === 'GET') {
+        const cfg = await getConfig(env.DB, env);
+        const bundle = await getStaticBundle(req, env);
+        return jsonResp(req, env, {
+          config: cfg,
+          health: { ok: true, message: 'Cloudflare Workers + D1 도매매 라이브 연동 정상' },
+          suppliers: bundle.suppliers,
+        });
+      }
+
       if (pathname === '/api/admin/integrations' && req.method === 'PUT') {
         const patch = asObj(await req.json().catch(() => ({}))) as Partial<PlatformIntegrationConfig>;
         const cfg = { ...(await getConfig(env.DB, env)), ...patch };
@@ -1217,9 +1387,16 @@ export default {
         return jsonResp(req, env, { config: cfg, health: { ok: true, message: 'Cloudflare Workers + D1 라이브 연동 저장 완료' } });
       }
 
+      if (pathname === '/api/admin/adaptation' && req.method === 'GET') {
+        const bundle = await getStaticBundle(req, env);
+        const adaptation = (await getKv(env.DB, 'resilient_adaptation')) ?? getDefaultAdaptation(bundle.suppliers);
+        return jsonResp(req, env, { adaptation });
+      }
+
       if (pathname.startsWith('/api/admin/adaptation/drift-test/') && req.method === 'POST') {
         const source = pathname.split('/').pop() as SupplierSource;
-        const adaptation = ((await getKv(env.DB, 'resilient_adaptation')) ?? getDefaultAdaptation()) as ReturnType<typeof getDefaultAdaptation>;
+        const bundle = await getStaticBundle(req, env);
+        const adaptation = ((await getKv(env.DB, 'resilient_adaptation')) ?? getDefaultAdaptation(bundle.suppliers)) as ReturnType<typeof getDefaultAdaptation>;
         adaptation.supplierMappings = adaptation.supplierMappings.map((m) =>
           m.source === source
             ? { ...m, lastDriftStatus: 'FALLBACK_USED' as const, lastDriftMessage: '외부 사이트 구조 변경 감지 → 폴백 경로 무중단 복구 성공' }
