@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import {
+  checkDomeggookOpenApiHealth,
+  fetchLiveDomeggookApiItem,
   fetchLiveDomemeItem,
+  searchLiveDomeggookApiItems,
   searchLiveDomemePublicItems,
   type AdapterMode,
   type DomeggookMarket,
@@ -136,32 +139,12 @@ export class DomeggookAdapter {
       };
     }
 
-    try {
-      const url = new URL(creds.endpoint);
-      url.searchParams.set('ver', '4.1');
-      url.searchParams.set('mode', 'getCategoryList');
-      url.searchParams.set('aid', creds.apiKey);
-      url.searchParams.set('om', 'json');
-      const res = await fetch(url.toString(), { signal: AbortSignal.timeout(6000) });
-      if (!res.ok) {
-        return { ok: false, mode: 'LIVE', message: `도매꾹 API HTTP 오류(${res.status})` };
-      }
-      const data = (await res.json()) as Record<string, unknown>;
-      if ('errors' in data) {
-        return {
-          ok: false,
-          mode: 'LIVE',
-          message: `도매꾹 API 인증 오류: ${JSON.stringify(data.errors)}`,
-        };
-      }
-      return { ok: true, mode: 'LIVE', message: '도매꾹 LIVE Open API 연결 정상' };
-    } catch (err) {
-      return {
-        ok: false,
-        mode: 'LIVE',
-        message: `도매꾹 LIVE API 접속 실패: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
+    const res = await checkDomeggookOpenApiHealth({
+      apiKey: creds.apiKey,
+      endpoint: creds.endpoint,
+      market: creds.market,
+    });
+    return { ok: res.ok, mode: 'LIVE', message: res.message };
   }
 
   public async searchItems(
@@ -459,7 +442,7 @@ export class DomeggookAdapter {
       return this.cachedSessionId;
     }
     const body = new URLSearchParams({
-      ver: '4.1',
+      ver: '4.5',
       mode: 'setLogin',
       aid: creds.apiKey,
       id: creds.userId,
@@ -473,6 +456,12 @@ export class DomeggookAdapter {
       signal: AbortSignal.timeout(8000),
     });
     const data = (await res.json()) as Record<string, unknown>;
+    if ('errors' in data && data.errors && typeof data.errors === 'object') {
+      const err = data.errors as Record<string, unknown>;
+      const dcode = String(err.dcode ?? err.code ?? '');
+      const dmsg = String(err.dmessage ?? err.message ?? '권한 없음');
+      throw new Error(`도매꾹 Private API 세션 발급 실패 (${dcode}: ${dmsg})`);
+    }
     const root = (data.domeggook ?? data) as Record<string, unknown>;
     const sId = typeof root.sId === 'string' ? root.sId : null;
     if (!sId) {
@@ -487,128 +476,30 @@ export class DomeggookAdapter {
     query: { keyword?: string; categoryCode?: string; itemNo?: string },
     limit: number,
   ): Promise<SupplierItemRaw[]> {
-    const url = new URL(creds.endpoint);
-    url.searchParams.set('ver', '4.1');
-    url.searchParams.set('mode', 'getItemList');
-    url.searchParams.set('aid', creds.apiKey);
-    url.searchParams.set('market', creds.market);
-    url.searchParams.set('om', 'json');
-    url.searchParams.set('sz', String(Math.min(50, limit)));
-    url.searchParams.set('pg', '1');
-    url.searchParams.set('so', 'rd');
-
-    if (query.itemNo) {
-      const parsed = parseDomeggookItemNo(query.itemNo) ?? query.itemNo;
-      url.searchParams.set('itemNo', parsed);
-    } else if (query.keyword) {
-      url.searchParams.set('kw', query.keyword);
-    } else if (query.categoryCode) {
-      url.searchParams.set('ca', query.categoryCode);
-    } else {
-      url.searchParams.set('kw', '생활용품');
-    }
-
-    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(10000) });
-    const data = (await res.json()) as Record<string, unknown>;
-    const dg = (data.domeggook ?? {}) as Record<string, unknown>;
-    const itemsNode = (dg.items ?? {}) as Record<string, unknown>;
-    const rawList = Array.isArray(itemsNode.item)
-      ? (itemsNode.item as Record<string, unknown>[])
-      : itemsNode.item
-        ? [itemsNode.item as Record<string, unknown>]
-        : [];
-
-    const results: SupplierItemRaw[] = [];
-    for (const raw of rawList.slice(0, limit)) {
-      const no = String(raw.no ?? '');
-      if (!no) continue;
-      const detail = await this.fetchItemViewLive(creds, no);
-      if (detail) {
-        results.push(detail);
-      }
-    }
-    return results;
+    const parsedItemNo = query.itemNo
+      ? parseDomeggookItemNo(query.itemNo) ?? query.itemNo
+      : undefined;
+    return searchLiveDomeggookApiItems({
+      apiKey: creds.apiKey,
+      endpoint: creds.endpoint,
+      market: creds.market,
+      keyword: query.keyword,
+      categoryCode: query.categoryCode,
+      itemNo: parsedItemNo,
+      limit,
+    });
   }
 
   private async fetchItemViewLive(
     creds: DomeggookCredentials,
     supplierItemNo: string,
   ): Promise<SupplierItemRaw | null> {
-    const url = new URL(creds.endpoint);
-    url.searchParams.set('ver', '4.6');
-    url.searchParams.set('mode', 'getItemView');
-    url.searchParams.set('aid', creds.apiKey);
-    url.searchParams.set('no', supplierItemNo);
-    url.searchParams.set('om', 'json');
-
-    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
-    const data = (await res.json()) as Record<string, unknown>;
-    const root = (data.domeggook ?? {}) as Record<string, unknown>;
-    const basis = (root.basis ?? {}) as Record<string, unknown>;
-    if (!basis.title) {
-      return null;
-    }
-
-    const price = (root.price ?? {}) as Record<string, unknown>;
-    const deli = (root.deli ?? {}) as Record<string, unknown>;
-    const qty = (root.qty ?? {}) as Record<string, unknown>;
-    const detail = (root.detail ?? {}) as Record<string, unknown>;
-    const ret = (root.return ?? {}) as Record<string, unknown>;
-    const seller = (root.seller ?? {}) as Record<string, unknown>;
-
-    const supplyPriceKrw = Number(price.supply ?? price.dome ?? 10000) || 10000;
-    const marketReferencePriceKrw =
-      Number(price.labeledPrice ?? Math.round(supplyPriceKrw * 2.4)) || Math.round(supplyPriceKrw * 2.4);
-
-    return {
-      supplierItemNo,
+    return fetchLiveDomeggookApiItem({
+      apiKey: creds.apiKey,
+      endpoint: creds.endpoint,
       market: creds.market,
-      title: String(basis.title),
-      categoryCode: String(basis.categoryCode ?? '01_04_00_00_00'),
-      categoryName: String(basis.categoryName ?? '주방·생활용품'),
-      supplyPriceKrw,
-      marketReferencePriceKrw,
-      minOrderQty: Number(qty.min ?? 1) || 1,
-      stockQty: Number(qty.inventory ?? 50) || 0,
-      canUseImage: String(detail.useImg ?? 'Y').toUpperCase() !== 'N',
-      taxInvoiceAvailable: String(price.tax ?? 'Y').toUpperCase() !== 'N',
-      kcCertRequired: Boolean(detail.kcCertRequired),
-      kcCertNumber: typeof detail.kcCertNo === 'string' && detail.kcCertNo ? detail.kcCertNo : null,
-      originCountry: String(detail.origin ?? '대한민국'),
-      shippingType: Number(deli.fee ?? 2500) === 0 ? 'FREE' : 'PAID',
-      supplierShippingFeeKrw: Number(deli.fee ?? 2500) || 0,
-      canMergeShipping: String(deli.merge ?? 'Y').toUpperCase() !== 'N',
-      remoteAreaShippingFeeKrw: Number(deli.jejuFee ?? 3500) || 3500,
-      returnShippingFeeKrw: Number(ret.fee ?? 3000) || 3000,
-      supplierId: String(seller.id ?? 'dome_seller'),
-      supplierName: String(seller.nick ?? '도매꾹 공급사'),
-      supplierGrade: 'GOLD',
-      avgDispatchDays: 1.5,
-      supplierReturnRate: 0.025,
-      demandScore: 80,
-      thumbnailUrl: String(root.thumb ?? `/api/assets/product/${supplierItemNo}.svg`),
-      imageUrls: [String(root.thumb ?? `/api/assets/product/${supplierItemNo}.svg`)],
-      imageWidthPx: 1000,
-      imageHeightPx: 1000,
-      hasWhiteBackground: true,
-      hasImageWatermark: false,
-      detailDescription: String(detail.summary ?? basis.title),
-      options: [
-        {
-          optionCode: 'STD',
-          optionName: '기본 옵션',
-          priceDeltaKrw: 0,
-          stockQty: Number(qty.inventory ?? 50) || 0,
-          active: true,
-        },
-      ],
-      keywords: String(basis.keywords ?? '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      sourceUrl: `https://www.domeggook.com/${supplierItemNo}`,
-      fetchedAt: new Date().toISOString(),
-    };
+      supplierItemNo,
+    });
   }
 
   private synthesizeItemFromNumber(itemNo: string): SupplierItemRaw {

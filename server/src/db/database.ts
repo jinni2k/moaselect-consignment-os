@@ -196,6 +196,50 @@ export class ConsignmentDatabase {
         now,
       );
     }
+
+    // Sync newly supplied .env secrets into existing DB without clobbering manual overrides
+    const existingCfg = this.getKv<PlatformIntegrationConfig>('integration_config');
+    const existingSecrets = this.getKv<StoredSecrets>('integration_secrets');
+    if (existingCfg && existingSecrets) {
+      let changed = false;
+      if (process.env.DOMEGGOOK_API_KEY && !existingSecrets.domeggookApiKey) {
+        existingSecrets.domeggookApiKey = process.env.DOMEGGOOK_API_KEY.trim();
+        existingCfg.apiKeyConfigured = true;
+        if (process.env.DOMEGGOOK_MODE === 'LIVE') existingCfg.mode = 'LIVE';
+        changed = true;
+      }
+      if (process.env.DOMEGGOOK_USER_ID && !existingCfg.userId) {
+        existingCfg.userId = process.env.DOMEGGOOK_USER_ID.trim();
+        changed = true;
+      }
+      if (process.env.DOMEGGOOK_USER_PW && !existingSecrets.domeggookUserPw) {
+        existingSecrets.domeggookUserPw = process.env.DOMEGGOOK_USER_PW.trim();
+        existingCfg.hasPassword = true;
+        changed = true;
+      }
+      if (process.env.COUPANG_ACCESS_KEY && !existingSecrets.coupangAccessKey) {
+        existingSecrets.coupangAccessKey = process.env.COUPANG_ACCESS_KEY.trim();
+        existingCfg.coupangAccessKeyConfigured = true;
+        changed = true;
+      }
+      if (process.env.COUPANG_SECRET_KEY && !existingSecrets.coupangSecretKey) {
+        existingSecrets.coupangSecretKey = process.env.COUPANG_SECRET_KEY.trim();
+        changed = true;
+      }
+      if (process.env.NAVER_CLIENT_ID && !existingSecrets.naverClientId) {
+        existingSecrets.naverClientId = process.env.NAVER_CLIENT_ID.trim();
+        existingCfg.naverClientIdConfigured = true;
+        changed = true;
+      }
+      if (process.env.NAVER_CLIENT_SECRET && !existingSecrets.naverClientSecret) {
+        existingSecrets.naverClientSecret = process.env.NAVER_CLIENT_SECRET.trim();
+        changed = true;
+      }
+      if (changed) {
+        this.setKv('integration_secrets', existingSecrets, now);
+        this.setKv('integration_config', existingCfg, now);
+      }
+    }
   }
 
   public getKv<T>(key: string): T | null {

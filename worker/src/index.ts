@@ -21,6 +21,11 @@ import {
   fetchLiveDomemeItem,
   searchLiveDomemePublicItems,
 } from '../../shared/src/adapters/domemeLivePublicScraper.js';
+import {
+  checkDomeggookOpenApiHealth,
+  fetchLiveDomeggookApiItem,
+  searchLiveDomeggookApiItems,
+} from '../../shared/src/adapters/domeggookOpenApi.js';
 import type {
   AutopilotEventRecord,
   ClaimReason,
@@ -93,6 +98,13 @@ interface WorkerEnv {
   ADMIN_API_KEY?: string;
   CORS_ORIGINS?: string;
   DOMEGGOOK_USER_ID?: string;
+  DOMEGGOOK_API_KEY?: string;
+  DOMEGGOOK_USER_PW?: string;
+  COUPANG_VENDOR_ID?: string;
+  COUPANG_ACCESS_KEY?: string;
+  COUPANG_SECRET_KEY?: string;
+  NAVER_CLIENT_ID?: string;
+  NAVER_CLIENT_SECRET?: string;
 }
 
 function uid(prefix: string): string {
@@ -159,23 +171,37 @@ async function getPolicy(db: D1Database): Promise<MarginPolicy> {
 
 async function getConfig(db: D1Database, env: WorkerEnv): Promise<PlatformIntegrationConfig> {
   const stored = await getKv<PlatformIntegrationConfig>(db, 'integration_config');
-  if (stored) return stored;
+  const envApiKey = Boolean(env.DOMEGGOOK_API_KEY?.trim());
+  const envHasPw = Boolean(env.DOMEGGOOK_USER_PW?.trim());
+  const envCoupang = Boolean(env.COUPANG_ACCESS_KEY?.trim() && env.COUPANG_SECRET_KEY?.trim());
+  const envNaver = Boolean(env.NAVER_CLIENT_ID?.trim() && env.NAVER_CLIENT_SECRET?.trim());
+  if (stored) {
+    return {
+      ...stored,
+      apiKeyConfigured: envApiKey,
+      hasPassword: envHasPw,
+      coupangAccessKeyConfigured: envCoupang,
+      naverClientIdConfigured: envNaver,
+      userId: stored.userId || env.DOMEGGOOK_USER_ID || 'jinni2k',
+      coupangVendorId: stored.coupangVendorId || env.COUPANG_VENDOR_ID || '',
+    };
+  }
   const now = new Date().toISOString();
   const initial: PlatformIntegrationConfig = {
     mode: 'LIVE',
     endpoint: 'https://www.domeggook.com/ssl/api/',
     market: 'supply',
-    apiKeyConfigured: false,
+    apiKeyConfigured: envApiKey,
     userId: env.DOMEGGOOK_USER_ID || 'jinni2k',
-    hasPassword: false,
-    emoneyBalanceKrw: 1200000,
+    hasPassword: envHasPw,
+    emoneyBalanceKrw: 0,
     coupangWingEnabled: true,
-    coupangVendorId: 'A00881234',
-    coupangAccessKeyConfigured: false,
-    coupangOutboundCode: 'OUT-KR-SEOUL-01',
-    coupangReturnCenterCode: 'RET-KR-SEOUL-01',
+    coupangVendorId: env.COUPANG_VENDOR_ID || '',
+    coupangAccessKeyConfigured: envCoupang,
+    coupangOutboundCode: '',
+    coupangReturnCenterCode: '',
     naverSmartStoreEnabled: true,
-    naverClientIdConfigured: false,
+    naverClientIdConfigured: envNaver,
     autopilotEnabled: true,
     autopilotIntervalSec: 1800,
     lastHealthCheckAt: now,
@@ -284,21 +310,32 @@ async function runLiveDomemeSourcing(
     }
   };
 
+  const apiKey = env.DOMEGGOOK_API_KEY?.trim() || '';
+  const useOpenApi = Boolean(apiKey);
+
   if (params.supplierItemUrlOrNo?.trim()) {
     const itemNo = parseItemNoFromInput(params.supplierItemUrlOrNo);
     if (itemNo) {
-      const fetched = await fetchLiveDomemeItem(itemNo);
+      const fetched = useOpenApi
+        ? (await fetchLiveDomeggookApiItem({ apiKey, endpoint: cfg.endpoint, market: cfg.market, supplierItemNo: itemNo })) ??
+          (await fetchLiveDomemeItem(itemNo))
+        : await fetchLiveDomemeItem(itemNo);
       if (fetched) pushUnique(fetched);
     }
   } else {
     const keywords = params.keyword?.trim()
       ? [params.keyword.trim()]
       : ['노트북거치대', '스텐텀블러', '수납정리함', '캠핑테이블'];
-    // Stay safely within Cloudflare Workers 50-subrequest budget (1 list + 2 detail fetches per item)
-    const maxTotalItems = Math.min(18, Math.max(1, params.limit ?? 12));
+    // Stay safely within Cloudflare Workers 50-subrequest budget (Open API: 1 list + 1 detail/item; HTML: 1 list + 2 detail/item)
+    const maxTotalItems = Math.min(useOpenApi ? 24 : 18, Math.max(1, params.limit ?? 12));
     const perKw = Math.max(2, Math.floor(maxTotalItems / keywords.length));
     for (const kw of keywords) {
-      const items = await searchLiveDomemePublicItems({ keyword: kw, limit: perKw });
+      let items = useOpenApi
+        ? await searchLiveDomeggookApiItems({ apiKey, endpoint: cfg.endpoint, market: cfg.market, keyword: kw, limit: perKw })
+        : [];
+      if (items.length === 0) {
+        items = await searchLiveDomemePublicItems({ keyword: kw, limit: perKw });
+      }
       for (const item of items) pushUnique(item);
     }
   }
@@ -417,7 +454,7 @@ async function runLiveDomemeSourcing(
     'P1_SOURCING',
     'SUCCESS',
     `도매매 실물 라이브 소싱·6단계 심사 완료 (${rawItems.length}건)`,
-    `자동진열 ${publishedCount}건 / 검토대기 ${reviewQueueCount}건 / 탈락 ${rejectedCount}건 (실제 도매매·도매꾹 라이브 페이지 검증).`,
+    `자동진열 ${publishedCount}건 / 검토대기 ${reviewQueueCount}건 / 탈락 ${rejectedCount}건 (${useOpenApi ? '도매꾹 공식 Open API v4.6 실연동' : '도매매 공개페이지 라이브 검증'}).`,
   );
 
   return { scannedCount: rawItems.length, publishedCount, reviewQueueCount, rejectedCount, audits };
@@ -426,7 +463,11 @@ async function runLiveDomemeSourcing(
 async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
   const policy = await getPolicy(db);
   const cfg = await getConfig(db, env);
-  const products = (await listProducts(db)).filter((p) => p.status !== 'RETIRED');
+  const apiKey = env.DOMEGGOOK_API_KEY?.trim() || '';
+  const useOpenApi = Boolean(apiKey);
+  const products = (await listProducts(db))
+    .filter((p) => p.status !== 'RETIRED')
+    .sort((a, b) => String(a.lastSyncedAt || '').localeCompare(String(b.lastSyncedAt || '')));
 
   let checkedCount = 0;
   let repricedCount = 0;
@@ -434,9 +475,17 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
   let outOfStockCount = 0;
   let restockedCount = 0;
 
-  for (const product of products.slice(0, 10)) {
+  const batchLimit = useOpenApi ? 25 : 12;
+  for (const product of products.slice(0, batchLimit)) {
     checkedCount += 1;
-    const live = await fetchLiveDomemeItem(product.supplierItemNo);
+    const live = useOpenApi
+      ? (await fetchLiveDomeggookApiItem({
+          apiKey,
+          endpoint: cfg.endpoint,
+          market: cfg.market,
+          supplierItemNo: product.supplierItemNo,
+        })) ?? (await fetchLiveDomemeItem(product.supplierItemNo))
+      : await fetchLiveDomemeItem(product.supplierItemNo);
     if (!live) continue;
 
     const now = new Date().toISOString();
@@ -446,7 +495,17 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
     updated.stockQty = live.stockQty;
     updated.lastSyncedAt = now;
     updated.updatedAt = now;
-    updated.options = updated.options.map((o) => ({ ...o, stockQty: live.stockQty, active: live.stockQty > 0 }));
+    updated.options =
+      live.options.length > 0
+        ? live.options.map((o) => ({
+            optionCode: o.optionCode,
+            optionName: o.optionName,
+            supplyDeltaKrw: o.priceDeltaKrw,
+            sellingDeltaKrw: Math.round((o.priceDeltaKrw * 1.45) / 100) * 100,
+            stockQty: o.stockQty,
+            active: o.active && o.stockQty > 0,
+          }))
+        : updated.options.map((o) => ({ ...o, stockQty: live.stockQty, active: live.stockQty > 0 }));
 
     if (live.stockQty <= 0) {
       if (updated.status !== 'OUT_OF_STOCK') {
@@ -512,7 +571,7 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
     db,
     'P2_MARGIN_GUARD',
     outOfStockCount > 0 || pausedMarginCount > 0 ? 'WARN' : 'INFO',
-    `[실시간 재고·마진 정기 점검 완료] ${checkedCount}건 라이브 확인`,
+    `[실시간 재고·마진 정기 점검 완료] ${checkedCount}건 ${useOpenApi ? 'Open API' : '라이브'} 확인`,
     `재가격 ${repricedCount}건 / 품절차단 ${outOfStockCount}건 / 마진차단 ${pausedMarginCount}건 / 재입고 ${restockedCount}건 (정상 유지 ${Math.max(0, checkedCount - outOfStockCount - pausedMarginCount)}건).`,
   );
 
@@ -1381,18 +1440,62 @@ export default {
       if (pathname === '/api/admin/integrations' && req.method === 'GET') {
         const cfg = await getConfig(env.DB, env);
         const bundle = await getStaticBundle(req, env);
+        const health = env.DOMEGGOOK_API_KEY?.trim()
+          ? await checkDomeggookOpenApiHealth({
+              apiKey: env.DOMEGGOOK_API_KEY,
+              endpoint: cfg.endpoint,
+              market: cfg.market,
+            })
+          : { ok: true, message: 'Cloudflare Workers + D1 도매매 공개페이지 라이브 연동 (Open API 키 미등록)' };
         return jsonResp(req, env, {
           config: cfg,
-          health: { ok: true, message: 'Cloudflare Workers + D1 도매매 라이브 연동 정상' },
+          health,
           suppliers: bundle.suppliers,
         });
       }
 
       if (pathname === '/api/admin/integrations' && req.method === 'PUT') {
-        const patch = asObj(await req.json().catch(() => ({}))) as Partial<PlatformIntegrationConfig>;
-        const cfg = { ...(await getConfig(env.DB, env)), ...patch };
-        await setKv(env.DB, 'integration_config', cfg);
-        return jsonResp(req, env, { config: cfg, health: { ok: true, message: 'Cloudflare Workers + D1 라이브 연동 저장 완료' } });
+        const rawPatch = asObj(await req.json().catch(() => ({})));
+        const current = await getConfig(env.DB, env);
+        // Never persist raw API keys or passwords into D1 kv_settings; secrets live strictly in Cloudflare Pages secret_text bindings.
+        const safeCfg: PlatformIntegrationConfig = {
+          ...current,
+          mode: rawPatch.mode === 'SANDBOX' || rawPatch.mode === 'LIVE' ? rawPatch.mode : current.mode,
+          endpoint: asStr(rawPatch.endpoint) || current.endpoint,
+          market: rawPatch.market === 'dome' || rawPatch.market === 'supply' ? rawPatch.market : current.market,
+          userId: rawPatch.userId !== undefined ? asStr(rawPatch.userId) : current.userId,
+          coupangWingEnabled:
+            typeof rawPatch.coupangWingEnabled === 'boolean' ? rawPatch.coupangWingEnabled : current.coupangWingEnabled,
+          coupangVendorId:
+            rawPatch.coupangVendorId !== undefined ? asStr(rawPatch.coupangVendorId) : current.coupangVendorId,
+          coupangOutboundCode:
+            rawPatch.coupangOutboundCode !== undefined ? asStr(rawPatch.coupangOutboundCode) : current.coupangOutboundCode,
+          coupangReturnCenterCode:
+            rawPatch.coupangReturnCenterCode !== undefined
+              ? asStr(rawPatch.coupangReturnCenterCode)
+              : current.coupangReturnCenterCode,
+          naverSmartStoreEnabled:
+            typeof rawPatch.naverSmartStoreEnabled === 'boolean'
+              ? rawPatch.naverSmartStoreEnabled
+              : current.naverSmartStoreEnabled,
+          autopilotEnabled:
+            typeof rawPatch.autopilotEnabled === 'boolean' ? rawPatch.autopilotEnabled : current.autopilotEnabled,
+          autopilotIntervalSec:
+            rawPatch.autopilotIntervalSec !== undefined
+              ? Math.max(60, Math.round(asNum(rawPatch.autopilotIntervalSec, current.autopilotIntervalSec)))
+              : current.autopilotIntervalSec,
+        };
+        const health = env.DOMEGGOOK_API_KEY?.trim()
+          ? await checkDomeggookOpenApiHealth({
+              apiKey: env.DOMEGGOOK_API_KEY,
+              endpoint: safeCfg.endpoint,
+              market: safeCfg.market,
+            })
+          : { ok: true, message: 'Cloudflare Workers + D1 설정 저장 완료 (시크릿 키는 Cloudflare 암호화 환경변수에서 관리)' };
+        safeCfg.lastHealthCheckAt = new Date().toISOString();
+        safeCfg.lastHealthStatus = health.ok ? 'OK' : 'DEGRADED';
+        await setKv(env.DB, 'integration_config', safeCfg);
+        return jsonResp(req, env, { config: safeCfg, health });
       }
 
       if (pathname === '/api/admin/adaptation' && req.method === 'GET') {
