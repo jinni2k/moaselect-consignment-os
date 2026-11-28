@@ -17,13 +17,22 @@ import {
   createCsTicketSchema,
   createOrderSchema,
   emoneyTopupSchema,
+  hashAdminPassword,
   integrationConfigUpdateSchema,
+  issueAdminSessionToken,
   marginPolicyPatchSchema,
   marginSimulateSchema,
+  sanitizeConfigForViewer,
   simulatorShockSchema,
   solveBestShippingAndPrice,
   sourcingRunSchema,
   stripHtmlTags,
+  validateAdminPassword,
+  validateAdminUsername,
+  verifyAdminPassword,
+  verifyAdminSessionToken,
+  type AdminAccountRecord,
+  type AdminAuthStatus,
   type SupplierSource,
 } from '../../shared/src/index.js';
 import { MarketplaceChannelAdapter } from './adapters/channelAdapters.js';
@@ -117,20 +126,95 @@ export function createApp(options?: {
         legacyHeaders: false,
       }),
     );
+    app.use(
+      '/api/admin/auth/login',
+      rateLimit({
+        windowMs: 5 * 60 * 1000,
+        max: 25,
+        standardHeaders: true,
+        legacyHeaders: false,
+      }),
+    );
   }
 
-  // Optional lightweight admin key middleware: protects destructive/config/operator routes
-  // Note: Local SPA sends x-admin-key header (or query token for SSE).
-  const requireAdmin = (req: Request, res: Response, next: NextFunction): void => {
-    const provided =
+  const extractBearerToken = (req: Request): string => {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      return authHeader.slice(7).trim();
+    }
+    if (typeof req.headers['x-admin-token'] === 'string' && req.headers['x-admin-token'].trim()) {
+      return req.headers['x-admin-token'].trim();
+    }
+    if (typeof req.query.adminToken === 'string' && req.query.adminToken.trim()) {
+      return req.query.adminToken.trim();
+    }
+    return '';
+  };
+
+  const resolveAdminAuth = async (req: Request): Promise<AdminAuthStatus> => {
+    const account = db.getAdminAccount();
+    const providedKey =
       (typeof req.headers['x-admin-key'] === 'string' ? req.headers['x-admin-key'] : '') ||
       (typeof req.query.adminKey === 'string' ? req.query.adminKey : '');
 
-    if (!provided || !timingSafeCompare(provided, adminApiKey)) {
-      res.status(401).json({
-        error: 'UNAUTHORIZED_ADMIN',
-        message: '운영자 인증 키가 필요합니다.',
-      });
+    if (providedKey && timingSafeCompare(providedKey, adminApiKey)) {
+      return {
+        accountExists: Boolean(account),
+        username: account?.username ?? 'api-key',
+        authenticated: true,
+        authMethod: 'API_KEY',
+        sessionExpiresAt: null,
+      };
+    }
+
+    const token = extractBearerToken(req);
+    if (token && account) {
+      const verified = await verifyAdminSessionToken({ token, account, secret: adminApiKey });
+      if (verified.valid) {
+        return {
+          accountExists: true,
+          username: verified.username,
+          authenticated: true,
+          authMethod: 'SESSION',
+          sessionExpiresAt: verified.expiresAt,
+        };
+      }
+    }
+
+    return {
+      accountExists: Boolean(account),
+      username: account?.username ?? null,
+      authenticated: false,
+      authMethod: 'NONE',
+      sessionExpiresAt: null,
+    };
+  };
+
+  // Protects all write/mutation endpoints and customer PII/API-config endpoints
+  const requireAdmin = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const auth = await resolveAdminAuth(req);
+      if (!auth.authenticated) {
+        res.status(401).json({
+          error: 'UNAUTHORIZED_ADMIN',
+          accountExists: auth.accountExists,
+          message: auth.accountExists
+            ? '어드민 계정 로그인이 필요합니다.'
+            : '최초 어드민 계정을 생성한 뒤 수정·실행할 수 있습니다.',
+        });
+        return;
+      }
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  const requireApiKeyOnly = (req: Request, res: Response, next: NextFunction): void => {
+    const providedKey =
+      typeof req.headers['x-admin-key'] === 'string' ? req.headers['x-admin-key'] : '';
+    if (!providedKey || !timingSafeCompare(providedKey, adminApiKey)) {
+      res.status(401).json({ error: 'UNAUTHORIZED_ADMIN', message: '서버 간 동기화 키가 필요합니다.' });
       return;
     }
     next();
@@ -343,34 +427,234 @@ export function createApp(options?: {
 
   // =========================================================================
   // OPERATOR AUTONOMOUS CONTROL CENTER API (/api/admin/*)
+  // Read-only non-PII monitoring routes open immediately; mutations & PII/secrets require Admin Account or API key.
   // =========================================================================
   app.get('/api/admin/bootstrap-info', (_req, res) => {
-    // Provides non-secret connection status for local single-operator console login UX
+    const account = db.getAdminAccount();
     res.json({
-      requiresKey: true,
+      requiresKey: false,
+      accountExists: Boolean(account),
+      username: account?.username ?? null,
       defaultLocalHint:
         process.env.NODE_ENV === 'production'
-          ? '운영 환경변수 ADMIN_API_KEY를 입력하세요.'
+          ? '열람은 즉시 가능하며 수정·고객주문·API설정은 어드민 계정 로그인이 필요합니다.'
           : '로컬 기본 키가 설정되어 있습니다.',
       localDemoKey: process.env.NODE_ENV === 'production' ? null : adminApiKey,
     });
   });
 
-  app.get('/api/admin/dashboard', requireAdmin, (_req, res) => {
-    const analytics = autopilot.getDashboardAnalytics();
-    const policy = db.getMarginPolicy();
-    const config = db.getIntegrationConfig();
-    const recentEvents = db.listAutopilotEvents(30);
-    res.json({
-      ...analytics,
-      policy,
-      config,
-      recentEvents,
-      channelProfiles: CHANNEL_FEE_PROFILES,
-    });
+  app.get('/api/admin/auth/status', async (req, res, next) => {
+    try {
+      const auth = await resolveAdminAuth(req);
+      res.json({ auth });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  app.get('/api/admin/products', requireAdmin, (req, res) => {
+  app.post('/api/admin/auth/setup', async (req, res, next) => {
+    try {
+      if (db.getAdminAccount()) {
+        res.status(409).json({
+          error: 'ACCOUNT_ALREADY_EXISTS',
+          message: '이미 어드민 계정이 생성되어 있습니다. 로그인 화면을 이용하세요.',
+        });
+        return;
+      }
+      const userCheck = validateAdminUsername(String(req.body?.username ?? ''));
+      if (!userCheck.ok) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: userCheck.message });
+        return;
+      }
+      const passCheck = validateAdminPassword(String(req.body?.password ?? ''));
+      if (!passCheck.ok) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: passCheck.message });
+        return;
+      }
+      const now = new Date().toISOString();
+      const passwordHash = await hashAdminPassword(String(req.body?.password ?? ''));
+      const account: AdminAccountRecord = {
+        username: userCheck.normalized,
+        passwordHash,
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.saveAdminAccount(account);
+      const { token, expiresAt } = await issueAdminSessionToken({
+        username: account.username,
+        passwordHash: account.passwordHash,
+        secret: adminApiKey,
+      });
+      autopilot.emitEvent(
+        'SYSTEM',
+        'SUCCESS',
+        `최초 어드민 계정 생성 완료 (${account.username})`,
+        'PBKDF2-SHA256 해시로 운영자 계정을 등록하고 7일 서명 세션을 발급했습니다.',
+      );
+      res.status(201).json({
+        token,
+        expiresAt,
+        auth: {
+          accountExists: true,
+          username: account.username,
+          authenticated: true,
+          authMethod: 'SESSION',
+          sessionExpiresAt: expiresAt,
+        } satisfies AdminAuthStatus,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/auth/login', async (req, res, next) => {
+    try {
+      const account = db.getAdminAccount();
+      if (!account) {
+        res.status(404).json({
+          error: 'ACCOUNT_NOT_SETUP',
+          message: '등록된 어드민 계정이 없습니다. 먼저 최초 어드민 계정을 생성하세요.',
+        });
+        return;
+      }
+      const username = String(req.body?.username ?? '').trim();
+      const password = String(req.body?.password ?? '');
+      const validUser = username === account.username;
+      const validPass = await verifyAdminPassword(password, account.passwordHash);
+      if (!validUser || !validPass) {
+        res.status(401).json({
+          error: 'INVALID_CREDENTIALS',
+          message: '어드민 아이디 또는 비밀번호가 일치하지 않습니다.',
+        });
+        return;
+      }
+      const { token, expiresAt } = await issueAdminSessionToken({
+        username: account.username,
+        passwordHash: account.passwordHash,
+        secret: adminApiKey,
+      });
+      res.json({
+        token,
+        expiresAt,
+        auth: {
+          accountExists: true,
+          username: account.username,
+          authenticated: true,
+          authMethod: 'SESSION',
+          sessionExpiresAt: expiresAt,
+        } satisfies AdminAuthStatus,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/auth/logout', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.put('/api/admin/auth/password', requireAdmin, async (req, res, next) => {
+    try {
+      const auth = await resolveAdminAuth(req);
+      const account = db.getAdminAccount();
+      if (!account) {
+        res.status(404).json({ error: 'ACCOUNT_NOT_SETUP', message: '먼저 최초 어드민 계정을 생성하세요.' });
+        return;
+      }
+      if (auth.authMethod === 'SESSION') {
+        const currentPw = String(req.body?.currentPassword ?? '');
+        const match = await verifyAdminPassword(currentPw, account.passwordHash);
+        if (!match) {
+          res.status(403).json({
+            error: 'INVALID_CURRENT_PASSWORD',
+            message: '현재 비밀번호가 일치하지 않습니다.',
+          });
+          return;
+        }
+      }
+      const newPassword = String(req.body?.newPassword ?? '');
+      const passCheck = validateAdminPassword(newPassword);
+      if (!passCheck.ok) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: passCheck.message });
+        return;
+      }
+      const nextAccount: AdminAccountRecord = {
+        ...account,
+        passwordHash: await hashAdminPassword(newPassword),
+        updatedAt: new Date().toISOString(),
+      };
+      db.saveAdminAccount(nextAccount);
+      const { token, expiresAt } = await issueAdminSessionToken({
+        username: nextAccount.username,
+        passwordHash: nextAccount.passwordHash,
+        secret: adminApiKey,
+      });
+      autopilot.emitEvent(
+        'SYSTEM',
+        'INFO',
+        `어드민 비밀번호 변경 완료 (${nextAccount.username})`,
+        '이전 세션을 모두 무효화하고 새 서명 세션을 발급했습니다.',
+      );
+      res.json({
+        token,
+        expiresAt,
+        auth: {
+          accountExists: true,
+          username: nextAccount.username,
+          authenticated: true,
+          authMethod: 'SESSION',
+          sessionExpiresAt: expiresAt,
+        } satisfies AdminAuthStatus,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/auth/account-hash', requireApiKeyOnly, (_req, res) => {
+    res.json({ account: db.getAdminAccount() });
+  });
+
+  app.put('/api/admin/auth/mirror', requireApiKeyOnly, (req, res) => {
+    const username = String(req.body?.username ?? '').trim();
+    const passwordHash = String(req.body?.passwordHash ?? '').trim();
+    if (!validateAdminUsername(username).ok || !passwordHash.startsWith('pbkdf2_sha256$')) {
+      res.status(400).json({ error: 'INVALID_MIRROR_PAYLOAD', message: '유효하지 않은 계정 해시입니다.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const mirrored: AdminAccountRecord = {
+      username,
+      passwordHash,
+      createdAt: String(req.body?.createdAt ?? now),
+      updatedAt: String(req.body?.updatedAt ?? now),
+    };
+    db.saveAdminAccount(mirrored);
+    res.json({ ok: true, username: mirrored.username });
+  });
+
+  app.get('/api/admin/dashboard', async (req, res, next) => {
+    try {
+      const auth = await resolveAdminAuth(req);
+      const analytics = autopilot.getDashboardAnalytics();
+      const policy = db.getMarginPolicy();
+      const rawConfig = db.getIntegrationConfig();
+      const config = auth.authenticated ? rawConfig : sanitizeConfigForViewer(rawConfig);
+      const recentEvents = db.listAutopilotEvents(30);
+      res.json({
+        ...analytics,
+        policy,
+        config,
+        recentEvents,
+        channelProfiles: CHANNEL_FEE_PROFILES,
+        auth,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/products', (req, res) => {
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
     const category = typeof req.query.category === 'string' ? req.query.category : undefined;
     const search = typeof req.query.q === 'string' ? req.query.q : undefined;
@@ -401,7 +685,7 @@ export function createApp(options?: {
     res.json({ product });
   });
 
-  app.get('/api/admin/sourcing/audits', requireAdmin, (_req, res) => {
+  app.get('/api/admin/sourcing/audits', (_req, res) => {
     res.json({
       audits: db.listSourcingAudits(80),
       suppliers: autopilot.getSupplierDirectory(),
@@ -423,7 +707,7 @@ export function createApp(options?: {
     }
   });
 
-  app.post('/api/admin/margin/simulate', requireAdmin, (req, res) => {
+  app.post('/api/admin/margin/simulate', (req, res) => {
     const parsed = marginSimulateSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
@@ -474,7 +758,7 @@ export function createApp(options?: {
     });
   });
 
-  app.get('/api/admin/policy', requireAdmin, (_req, res) => {
+  app.get('/api/admin/policy', (_req, res) => {
     res.json({ policy: db.getMarginPolicy() });
   });
 
@@ -557,7 +841,7 @@ export function createApp(options?: {
   // =========================================================================
   // EXECUTABLE SELLER MANUALS & CHANNEL COMPLIANCE CENTER
   // =========================================================================
-  app.get('/api/admin/manuals', requireAdmin, (_req, res) => {
+  app.get('/api/admin/manuals', (_req, res) => {
     const products = db.listProducts({ status: 'PUBLISHED' });
     const ruleStats = SELLER_MANUAL_RULES.map((rule) => {
       let checked = 0;
@@ -646,7 +930,7 @@ export function createApp(options?: {
   // =========================================================================
   // RESILIENT SCHEMA DRIFT & CHANNEL RULE HOT-PATCH API
   // =========================================================================
-  app.get('/api/admin/adaptation', requireAdmin, (_req, res) => {
+  app.get('/api/admin/adaptation', (_req, res) => {
     res.json({ adaptation: registry.getState() });
   });
 

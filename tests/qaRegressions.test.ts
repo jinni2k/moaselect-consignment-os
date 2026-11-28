@@ -333,4 +333,100 @@ describe('Pre-Launch QA Security, Compliance, Parity & Marketplace Payload Regre
     expect(['S', 'A']).toContain(legacySummary.grade);
     expect(legacySummary.returnRiskLevel).toBe('LOW');
   });
+
+  it('allows unauthenticated read-only monitoring while protecting PII/writes with Admin Account PBKDF2 + HMAC sessions', async () => {
+    const runtime = createApp({ dbPath: ':memory:', adminApiKey: 'qa-auth-secret', enableRateLimit: false });
+    try {
+      await runtime.autopilot.bootstrapIfEmpty();
+
+      // 1. Read-only monitoring routes work immediately without login, with account IDs masked
+      const dashViewer = await request(runtime.app).get('/api/admin/dashboard').expect(200);
+      expect(dashViewer.body.auth.authenticated).toBe(false);
+      expect(dashViewer.body.auth.accountExists).toBe(false);
+      expect(dashViewer.body.config.userId).toBe('');
+      expect(dashViewer.body.config.coupangVendorId).toBe('');
+
+      await request(runtime.app).get('/api/admin/products').expect(200);
+      await request(runtime.app).get('/api/admin/sourcing/audits').expect(200);
+      await request(runtime.app).get('/api/admin/policy').expect(200);
+      await request(runtime.app).get('/api/admin/manuals').expect(200);
+      await request(runtime.app)
+        .post('/api/admin/margin/simulate')
+        .send({ supplyPriceKrw: 10000, supplierShippingFeeKrw: 2500, marketReferencePriceKrw: 28000 })
+        .expect(200);
+
+      // 2. Customer PII, API secrets, and ALL mutations strictly require authentication
+      await request(runtime.app).get('/api/admin/orders').expect(401);
+      await request(runtime.app).get('/api/admin/claims').expect(401);
+      await request(runtime.app).get('/api/admin/cs').expect(401);
+      await request(runtime.app).get('/api/admin/ledger').expect(401);
+      await request(runtime.app).get('/api/admin/integrations').expect(401);
+      await request(runtime.app).post('/api/admin/sourcing/run').send({}).expect(401);
+      await request(runtime.app).put('/api/admin/policy').send({ targetNetMarginRate: 0.28 }).expect(401);
+      await request(runtime.app).post('/api/admin/emoney/sync').send({}).expect(401);
+
+      // 3. First-time Admin Account setup (once only), login, session use, and password rotation
+      await request(runtime.app)
+        .post('/api/admin/auth/setup')
+        .send({ username: 'owner01', password: 'short' })
+        .expect(400);
+
+      const setupRes = await request(runtime.app)
+        .post('/api/admin/auth/setup')
+        .send({ username: 'owner01', password: 'StrongPass2026!' })
+        .expect(201);
+      expect(setupRes.body.token).toMatch(/^msadm\./);
+      expect(setupRes.body.auth.authenticated).toBe(true);
+      expect(setupRes.body.auth.username).toBe('owner01');
+
+      // Second setup attempt must be permanently blocked (409)
+      await request(runtime.app)
+        .post('/api/admin/auth/setup')
+        .send({ username: 'attacker', password: 'HijackPass2026!' })
+        .expect(409);
+
+      // Wrong password rejected (401); valid login returns session token
+      await request(runtime.app)
+        .post('/api/admin/auth/login')
+        .send({ username: 'owner01', password: 'WrongPassword!' })
+        .expect(401);
+
+      const loginRes = await request(runtime.app)
+        .post('/api/admin/auth/login')
+        .send({ username: 'owner01', password: 'StrongPass2026!' })
+        .expect(200);
+      const token1 = loginRes.body.token as string;
+
+      // Protected PII + write endpoints work cleanly with Bearer session token
+      await request(runtime.app).get('/api/admin/orders').set('Authorization', `Bearer ${token1}`).expect(200);
+      await request(runtime.app).get('/api/admin/integrations').set('Authorization', `Bearer ${token1}`).expect(200);
+      await request(runtime.app).post('/api/admin/emoney/sync').set('Authorization', `Bearer ${token1}`).expect(200);
+
+      // Password rotation revokes old token immediately and issues new working token
+      await request(runtime.app)
+        .put('/api/admin/auth/password')
+        .set('Authorization', `Bearer ${token1}`)
+        .send({ currentPassword: 'WrongCurrent!', newPassword: 'RotatedPass2026!' })
+        .expect(403);
+
+      const rotateRes = await request(runtime.app)
+        .put('/api/admin/auth/password')
+        .set('Authorization', `Bearer ${token1}`)
+        .send({ currentPassword: 'StrongPass2026!', newPassword: 'RotatedPass2026!' })
+        .expect(200);
+      const token2 = rotateRes.body.token as string;
+
+      await request(runtime.app).get('/api/admin/orders').set('Authorization', `Bearer ${token1}`).expect(401);
+      const authedDash = await request(runtime.app)
+        .get('/api/admin/dashboard')
+        .set('Authorization', `Bearer ${token2}`)
+        .expect(200);
+      expect(authedDash.body.auth.authenticated).toBe(true);
+      expect(authedDash.body.auth.username).toBe('owner01');
+      expect(authedDash.body.config.coupangVendorId).toBeTruthy();
+    } finally {
+      runtime.autopilot.stopScheduler();
+      runtime.db.close();
+    }
+  });
 });

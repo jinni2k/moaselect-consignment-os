@@ -341,6 +341,21 @@ export interface DomeggookAssetResult {
   message: string;
 }
 
+export interface AdminAccountRecord {
+  username: string;
+  passwordHash: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminAuthStatus {
+  accountExists: boolean;
+  username: string | null;
+  authenticated: boolean;
+  authMethod: 'SESSION' | 'API_KEY' | 'NONE';
+  sessionExpiresAt: string | null;
+}
+
 export interface SelectionEvaluation {
   verdict: 'PUBLISHED' | 'REVIEW_QUEUE' | 'REJECTED';
   totalScore: number;

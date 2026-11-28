@@ -31,8 +31,19 @@ import {
   fetchLiveDomeggookApiItem,
   searchLiveDomeggookApiItems,
 } from '../../shared/src/adapters/domeggookOpenApi.js';
+import {
+  hashAdminPassword,
+  issueAdminSessionToken,
+  sanitizeConfigForViewer,
+  validateAdminPassword,
+  validateAdminUsername,
+  verifyAdminPassword,
+  verifyAdminSessionToken,
+} from '../../shared/src/auth/adminAuth.js';
 import type { ConsignmentExceptionScenario } from '../../shared/src/manuals/exceptionPlaybook.js';
 import type {
+  AdminAccountRecord,
+  AdminAuthStatus,
   AutopilotEventRecord,
   ClaimReason,
   ClaimRecord,
@@ -206,7 +217,7 @@ function corsHeaders(req: Request, env: WorkerEnv): Record<string, string> {
   const allowed = new Set([...DEFAULT_ALLOWED_ORIGINS, ...extraAllowed]);
   const headers: Record<string, string> = {
     'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type,Accept,x-admin-key',
+    'Access-Control-Allow-Headers': 'Content-Type,Accept,Authorization,x-admin-key,x-admin-token',
     Vary: 'Origin',
     ...SECURITY_HEADERS,
   };
@@ -715,6 +726,96 @@ export default {
     const adminKey = env.ADMIN_API_KEY?.trim() || '';
     const fixedIpBase = (env.FIXED_IP_API_BASE?.trim() || 'https://35-212-218-148.sslip.io').replace(/\/$/, '');
 
+    const getAdminAccount = async (): Promise<AdminAccountRecord | null> => {
+      const local = await getKv<AdminAccountRecord>(env.DB, 'admin_account');
+      if (local) return local;
+      if (adminKey) {
+        try {
+          const relayRes = await fetch(`${fixedIpBase}/api/admin/auth/account-hash`, {
+            headers: { 'x-admin-key': adminKey, Accept: 'application/json' },
+            signal: AbortSignal.timeout(4000),
+          });
+          if (relayRes.ok) {
+            const data = asObj(await relayRes.json());
+            const acc = asObj(data.account);
+            if (typeof acc.username === 'string' && typeof acc.passwordHash === 'string' && acc.passwordHash.startsWith('pbkdf2_sha256$')) {
+              const synced: AdminAccountRecord = {
+                username: acc.username,
+                passwordHash: acc.passwordHash,
+                createdAt: asStr(acc.createdAt, new Date().toISOString()),
+                updatedAt: asStr(acc.updatedAt, new Date().toISOString()),
+              };
+              await setKv(env.DB, 'admin_account', synced);
+              return synced;
+            }
+          }
+        } catch {
+          // Ignore unreachable relay during read probe
+        }
+      }
+      return null;
+    };
+
+    const mirrorAccountToFixedIp = async (account: AdminAccountRecord): Promise<void> => {
+      if (!adminKey) return;
+      try {
+        await fetch(`${fixedIpBase}/api/admin/auth/mirror`, {
+          method: 'PUT',
+          headers: {
+            'x-admin-key': adminKey,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(account),
+          signal: AbortSignal.timeout(6000),
+        });
+      } catch {
+        // Non-blocking mirror fallback
+      }
+    };
+
+    const extractBearerToken = (): string => {
+      const authHeader = req.headers.get('Authorization') || '';
+      if (authHeader.toLowerCase().startsWith('bearer ')) {
+        return authHeader.slice(7).trim();
+      }
+      return req.headers.get('x-admin-token')?.trim() || url.searchParams.get('adminToken')?.trim() || '';
+    };
+
+    const resolveAdminAuth = async (): Promise<AdminAuthStatus> => {
+      const account = await getAdminAccount();
+      const providedKey = req.headers.get('x-admin-key') || url.searchParams.get('adminKey') || '';
+      if (adminKey && providedKey && (await timingSafeEqualStr(providedKey, adminKey))) {
+        return {
+          accountExists: Boolean(account),
+          username: account?.username ?? 'api-key',
+          authenticated: true,
+          authMethod: 'API_KEY',
+          sessionExpiresAt: null,
+        };
+      }
+      const token = extractBearerToken();
+      if (token && account && adminKey) {
+        const verified = await verifyAdminSessionToken({ token, account, secret: adminKey });
+        if (verified.valid) {
+          return {
+            accountExists: true,
+            username: verified.username,
+            authenticated: true,
+            authMethod: 'SESSION',
+            sessionExpiresAt: verified.expiresAt,
+          };
+        }
+      }
+      return {
+        accountExists: Boolean(account),
+        username: account?.username ?? null,
+        authenticated: false,
+        authMethod: 'NONE',
+        sessionExpiresAt: null,
+      };
+    };
+
     const checkAdmin = async (): Promise<Response | null> => {
       if (!adminKey) {
         return jsonResp(
@@ -724,11 +825,46 @@ export default {
           500,
         );
       }
-      const provided = req.headers.get('x-admin-key') || url.searchParams.get('adminKey') || '';
-      if (!provided || !(await timingSafeEqualStr(provided, adminKey))) {
-        return jsonResp(req, env, { error: 'UNAUTHORIZED_ADMIN', message: '운영자 인증 키가 필요합니다.' }, 401);
+      const auth = await resolveAdminAuth();
+      if (!auth.authenticated) {
+        return jsonResp(
+          req,
+          env,
+          {
+            error: 'UNAUTHORIZED_ADMIN',
+            accountExists: auth.accountExists,
+            message: auth.accountExists
+              ? '어드민 계정 로그인이 필요합니다.'
+              : '최초 어드민 계정을 생성한 뒤 수정·실행할 수 있습니다.',
+          },
+          401,
+        );
       }
       return null;
+    };
+
+    const isPublicAdminRoute = (method: string, path: string): boolean => {
+      if (method === 'GET') {
+        return (
+          path === '/api/admin/auth/status' ||
+          path === '/api/admin/bootstrap-info' ||
+          path === '/api/admin/dashboard' ||
+          path === '/api/admin/products' ||
+          path === '/api/admin/sourcing/audits' ||
+          path === '/api/admin/policy' ||
+          path === '/api/admin/manuals' ||
+          path === '/api/admin/adaptation'
+        );
+      }
+      if (method === 'POST') {
+        return (
+          path === '/api/admin/auth/setup' ||
+          path === '/api/admin/auth/login' ||
+          path === '/api/admin/auth/logout' ||
+          path === '/api/admin/margin/simulate'
+        );
+      }
+      return false;
     };
 
     try {
@@ -748,10 +884,138 @@ export default {
       }
 
       if (pathname === '/api/admin/bootstrap-info') {
+        const account = await getAdminAccount();
         return jsonResp(req, env, {
-          requiresKey: true,
+          requiresKey: false,
+          accountExists: Boolean(account),
+          username: account?.username ?? null,
           localDemoKey: null,
         });
+      }
+
+      if (pathname === '/api/admin/auth/status' && req.method === 'GET') {
+        const auth = await resolveAdminAuth();
+        return jsonResp(req, env, { auth });
+      }
+
+      if (pathname === '/api/admin/auth/setup' && req.method === 'POST') {
+        if (!adminKey) {
+          return jsonResp(req, env, { error: 'MISCONFIGURED_AUTH', message: '서버 서명 키가 설정되지 않았습니다.' }, 500);
+        }
+        const existing = await getAdminAccount();
+        if (existing) {
+          return jsonResp(req, env, { error: 'ACCOUNT_ALREADY_EXISTS', message: '이미 어드민 계정이 생성되어 있습니다. 로그인 화면을 이용하세요.' }, 409);
+        }
+        const raw = asObj(await req.json().catch(() => ({})));
+        const userCheck = validateAdminUsername(asStr(raw.username));
+        if (!userCheck.ok) {
+          return jsonResp(req, env, { error: 'VALIDATION_ERROR', message: userCheck.message }, 400);
+        }
+        const password = typeof raw.password === 'string' ? raw.password : '';
+        const passCheck = validateAdminPassword(password);
+        if (!passCheck.ok) {
+          return jsonResp(req, env, { error: 'VALIDATION_ERROR', message: passCheck.message }, 400);
+        }
+        const now = new Date().toISOString();
+        const account: AdminAccountRecord = {
+          username: userCheck.normalized,
+          passwordHash: await hashAdminPassword(password),
+          createdAt: now,
+          updatedAt: now,
+        };
+        await setKv(env.DB, 'admin_account', account);
+        await mirrorAccountToFixedIp(account);
+        const { token, expiresAt } = await issueAdminSessionToken({
+          username: account.username,
+          passwordHash: account.passwordHash,
+          secret: adminKey,
+        });
+        await emitEvent(env.DB, 'SYSTEM', 'SUCCESS', `최초 어드민 계정 생성 완료 (${account.username})`, 'PBKDF2-SHA256 해시로 운영자 계정을 등록하고 양대 서버에 동기화했습니다.');
+        return jsonResp(
+          req,
+          env,
+          {
+            token,
+            expiresAt,
+            auth: {
+              accountExists: true,
+              username: account.username,
+              authenticated: true,
+              authMethod: 'SESSION',
+              sessionExpiresAt: expiresAt,
+            } satisfies AdminAuthStatus,
+          },
+          201,
+        );
+      }
+
+      if (pathname === '/api/admin/auth/login' && req.method === 'POST') {
+        if (!adminKey) {
+          return jsonResp(req, env, { error: 'MISCONFIGURED_AUTH', message: '서버 서명 키가 설정되지 않았습니다.' }, 500);
+        }
+        const account = await getAdminAccount();
+        if (!account) {
+          return jsonResp(req, env, { error: 'ACCOUNT_NOT_SETUP', message: '등록된 어드민 계정이 없습니다. 먼저 최초 어드민 계정을 생성하세요.' }, 404);
+        }
+        const raw = asObj(await req.json().catch(() => ({})));
+        const username = asStr(raw.username);
+        const password = typeof raw.password === 'string' ? raw.password : '';
+        let activeAccount = account;
+        let validUser = username === activeAccount.username;
+        let validPass = validUser && (await verifyAdminPassword(password, activeAccount.passwordHash));
+        // If password was recently rotated on GCP VM, refresh cached hash once before rejecting
+        if (!validPass && adminKey) {
+          try {
+            const relayRes = await fetch(`${fixedIpBase}/api/admin/auth/account-hash`, {
+              headers: { 'x-admin-key': adminKey, Accept: 'application/json' },
+              signal: AbortSignal.timeout(4000),
+            });
+            if (relayRes.ok) {
+              const remoteAcc = asObj(asObj(await relayRes.json()).account);
+              if (
+                typeof remoteAcc.username === 'string' &&
+                typeof remoteAcc.passwordHash === 'string' &&
+                remoteAcc.passwordHash !== activeAccount.passwordHash &&
+                remoteAcc.passwordHash.startsWith('pbkdf2_sha256$')
+              ) {
+                activeAccount = {
+                  username: remoteAcc.username,
+                  passwordHash: remoteAcc.passwordHash,
+                  createdAt: asStr(remoteAcc.createdAt, activeAccount.createdAt),
+                  updatedAt: asStr(remoteAcc.updatedAt, new Date().toISOString()),
+                };
+                await setKv(env.DB, 'admin_account', activeAccount);
+                validUser = username === activeAccount.username;
+                validPass = validUser && (await verifyAdminPassword(password, activeAccount.passwordHash));
+              }
+            }
+          } catch {
+            // Keep existing local verification result
+          }
+        }
+        if (!validUser || !validPass) {
+          return jsonResp(req, env, { error: 'INVALID_CREDENTIALS', message: '어드민 아이디 또는 비밀번호가 일치하지 않습니다.' }, 401);
+        }
+        const { token, expiresAt } = await issueAdminSessionToken({
+          username: activeAccount.username,
+          passwordHash: activeAccount.passwordHash,
+          secret: adminKey,
+        });
+        return jsonResp(req, env, {
+          token,
+          expiresAt,
+          auth: {
+            accountExists: true,
+            username: activeAccount.username,
+            authenticated: true,
+            authMethod: 'SESSION',
+            sessionExpiresAt: expiresAt,
+          } satisfies AdminAuthStatus,
+        });
+      }
+
+      if (pathname === '/api/admin/auth/logout' && req.method === 'POST') {
+        return jsonResp(req, env, { ok: true });
       }
 
       // === PUBLIC STOREFRONT ===
@@ -1152,12 +1416,58 @@ export default {
       }
 
       // === ADMIN ROUTES ===
-      if (pathname.startsWith('/api/admin/')) {
+      if (pathname.startsWith('/api/admin/') && !isPublicAdminRoute(req.method, pathname)) {
         const denied = await checkAdmin();
         if (denied) return denied;
       }
 
+      if (pathname === '/api/admin/auth/password' && req.method === 'PUT') {
+        const auth = await resolveAdminAuth();
+        const account = await getAdminAccount();
+        if (!account) {
+          return jsonResp(req, env, { error: 'ACCOUNT_NOT_SETUP', message: '먼저 최초 어드민 계정을 생성하세요.' }, 404);
+        }
+        const raw = asObj(await req.json().catch(() => ({})));
+        if (auth.authMethod === 'SESSION') {
+          const currentPw = typeof raw.currentPassword === 'string' ? raw.currentPassword : '';
+          const match = await verifyAdminPassword(currentPw, account.passwordHash);
+          if (!match) {
+            return jsonResp(req, env, { error: 'INVALID_CURRENT_PASSWORD', message: '현재 비밀번호가 일치하지 않습니다.' }, 403);
+          }
+        }
+        const newPassword = typeof raw.newPassword === 'string' ? raw.newPassword : '';
+        const passCheck = validateAdminPassword(newPassword);
+        if (!passCheck.ok) {
+          return jsonResp(req, env, { error: 'VALIDATION_ERROR', message: passCheck.message }, 400);
+        }
+        const nextAccount: AdminAccountRecord = {
+          ...account,
+          passwordHash: await hashAdminPassword(newPassword),
+          updatedAt: new Date().toISOString(),
+        };
+        await setKv(env.DB, 'admin_account', nextAccount);
+        await mirrorAccountToFixedIp(nextAccount);
+        const { token, expiresAt } = await issueAdminSessionToken({
+          username: nextAccount.username,
+          passwordHash: nextAccount.passwordHash,
+          secret: adminKey,
+        });
+        await emitEvent(env.DB, 'SYSTEM', 'INFO', `어드민 비밀번호 변경 완료 (${nextAccount.username})`, '이전 세션을 무효화하고 새 서명 세션을 양대 서버에 반영했습니다.');
+        return jsonResp(req, env, {
+          token,
+          expiresAt,
+          auth: {
+            accountExists: true,
+            username: nextAccount.username,
+            authenticated: true,
+            authMethod: 'SESSION',
+            sessionExpiresAt: expiresAt,
+          } satisfies AdminAuthStatus,
+        });
+      }
+
       if (pathname === '/api/admin/dashboard' && req.method === 'GET') {
+        const auth = await resolveAdminAuth();
         const products = await listProducts(env.DB);
         const published = products.filter((p) => p.status === 'PUBLISHED');
         const orders = (await env.DB.prepare('SELECT data_json FROM orders ORDER BY created_at DESC LIMIT 200').all<{ data_json: string }>()).results.map((r) => JSON.parse(r.data_json) as OrderRecord);
@@ -1166,7 +1476,8 @@ export default {
         const ledger = (await env.DB.prepare('SELECT data_json FROM ledger_entries ORDER BY created_at DESC LIMIT 300').all<{ data_json: string }>()).results.map((r) => JSON.parse(r.data_json) as LedgerEntryRecord);
         const recentEvents = (await env.DB.prepare('SELECT data_json FROM autopilot_events ORDER BY created_at DESC LIMIT 40').all<{ data_json: string }>()).results.map((r) => JSON.parse(r.data_json) as AutopilotEventRecord);
         const policy = await getPolicy(env.DB);
-        const config = await getConfig(env.DB, env);
+        const rawConfig = await getConfig(env.DB, env);
+        const config = auth.authenticated ? rawConfig : sanitizeConfigForViewer(rawConfig);
 
         const avgMargin = published.length > 0 ? published.reduce((s, p) => s + p.netMarginRate, 0) / published.length : 0;
         const avgProfit = published.length > 0 ? Math.round(published.reduce((s, p) => s + p.netProfitKrw, 0) / published.length) : 0;
@@ -1241,6 +1552,7 @@ export default {
           config,
           recentEvents,
           channelProfiles: CHANNEL_FEE_PROFILES,
+          auth,
         });
       }
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type {
+  AdminAuthStatus,
   AutopilotEventRecord,
   ClaimRecord,
   ConsignmentExceptionScenario,
@@ -25,15 +26,22 @@ import {
   LayoutDashboard,
   Layers,
   Lock,
+  LogIn,
+  LogOut,
   RefreshCw,
+  ShieldCheck,
+  UserPlus,
 } from 'lucide-react';
 import {
+  ApiError,
   apiRequest,
   buildApiUrl,
+  clearStoredAdminAuth,
   ensureAdminKey,
   getStoredAdminKey,
-  setStoredAdminKey,
+  getStoredAdminToken,
 } from '../lib/apiClient';
+import { AdminAuthModal, type AuthModalMode } from '../components/admin/AdminAuthModal';
 import { MarginLabTab } from '../components/admin/MarginLabTab';
 import { ManualsAndAdaptationTab } from '../components/admin/ManualsAndAdaptationTab';
 import { OperationsAndLedgerTab } from '../components/admin/OperationsAndLedgerTab';
@@ -51,13 +59,20 @@ interface LiveRule extends SellerManualRule {
   };
 }
 
+const DEFAULT_AUTH_STATUS: AdminAuthStatus = {
+  accountExists: false,
+  username: null,
+  authenticated: false,
+  authMethod: 'NONE',
+  sessionExpiresAt: null,
+};
+
 export function AdminConsolePage() {
   const [activeTab, setActiveTab] = useState<AdminTab>('OVERVIEW');
-  const [authReady, setAuthReady] = useState(false);
-  const [authVerified, setAuthVerified] = useState(false);
-  const [needsManualKey, setNeedsManualKey] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [keyInput, setKeyInput] = useState('');
+  const [authStatus, setAuthStatus] = useState<AdminAuthStatus>(DEFAULT_AUTH_STATUS);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('LOGIN');
+  const [authModalReason, setAuthModalReason] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -106,27 +121,33 @@ export function AdminConsolePage() {
 
   const notify = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3200);
+    setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3500);
   };
+
+  const openAuthModal = useCallback(
+    (mode?: AuthModalMode, reason?: string | null) => {
+      const targetMode = mode ?? (authStatus.accountExists ? 'LOGIN' : 'SETUP');
+      setAuthModalMode(targetMode);
+      setAuthModalReason(reason ?? null);
+      setAuthModalOpen(true);
+    },
+    [authStatus.accountExists],
+  );
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      // Authenticate via primary dashboard first before fanning out 7 secondary requests
-      const dash = await apiRequest<DashboardPayload & { policy: MarginPolicy }>(
-        '/api/admin/dashboard',
-        { admin: true },
-      );
-      const [prds, aud, ords, clms, cs, ldg, man] = await Promise.all([
+      // Load read-only non-PII monitoring views immediately without blocking on login
+      const [dash, prds, aud, man] = await Promise.all([
+        apiRequest<DashboardPayload & { policy: MarginPolicy; auth?: AdminAuthStatus }>(
+          '/api/admin/dashboard',
+          { admin: true },
+        ),
         apiRequest<{ products: StoreProduct[] }>('/api/admin/products', { admin: true }),
         apiRequest<{ audits: typeof audits; winningPresets?: WinningNichePreset[] }>(
           '/api/admin/sourcing/audits',
           { admin: true },
         ),
-        apiRequest<{ orders: OrderRecord[] }>('/api/admin/orders', { admin: true }),
-        apiRequest<{ claims: ClaimRecord[] }>('/api/admin/claims', { admin: true }),
-        apiRequest<{ tickets: CsTicketRecord[] }>('/api/admin/cs', { admin: true }),
-        apiRequest<{ entries: LedgerEntryRecord[] }>('/api/admin/ledger', { admin: true }),
         apiRequest<{
           rules: LiveRule[];
           exceptions: ConsignmentExceptionScenario[];
@@ -134,6 +155,8 @@ export function AdminConsolePage() {
         }>('/api/admin/manuals', { admin: true }),
       ]);
 
+      const nextAuth: AdminAuthStatus = dash.auth ?? DEFAULT_AUTH_STATUS;
+      setAuthStatus(nextAuth);
       setDashboard(dash);
       setPolicy(dash.policy);
       setProducts(prds.products);
@@ -141,55 +164,58 @@ export function AdminConsolePage() {
       if (aud.winningPresets) {
         setWinningPresets(aud.winningPresets);
       }
-      setOrders(ords.orders);
-      setClaims(clms.claims);
-      setTickets(cs.tickets);
-      setLedger(ldg.entries);
       setRules(man.rules);
       setExceptions(man.exceptions);
       setAdaptation(man.adaptation);
-      setAuthError(null);
-      setAuthVerified(true);
-      setNeedsManualKey(false);
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('인증')) {
-        setStoredAdminKey('');
-        setAuthReady(false);
-        setAuthVerified(false);
-        setAuthError('운영자 인증 키가 유효하지 않습니다. 전용 ADMIN_API_KEY를 입력해 주세요.');
-        setNeedsManualKey(true);
-      } else {
-        notify(err instanceof Error ? err.message : '관제 데이터를 불러오지 못했습니다.');
+
+      // Clear stale stored credentials silently if server reported unauthenticated
+      if (!nextAuth.authenticated && (getStoredAdminToken() || getStoredAdminKey())) {
+        clearStoredAdminAuth();
       }
+
+      // Load customer PII & financial ledger only when authenticated as admin
+      if (nextAuth.authenticated) {
+        const [ords, clms, cs, ldg] = await Promise.all([
+          apiRequest<{ orders: OrderRecord[] }>('/api/admin/orders', { admin: true }),
+          apiRequest<{ claims: ClaimRecord[] }>('/api/admin/claims', { admin: true }),
+          apiRequest<{ tickets: CsTicketRecord[] }>('/api/admin/cs', { admin: true }),
+          apiRequest<{ entries: LedgerEntryRecord[] }>('/api/admin/ledger', { admin: true }),
+        ]);
+        setOrders(ords.orders);
+        setClaims(clms.claims);
+        setTickets(cs.tickets);
+        setLedger(ldg.entries);
+      } else {
+        setOrders([]);
+        setClaims([]);
+        setTickets([]);
+        setLedger([]);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '관제 데이터를 불러오지 못했습니다.');
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void ensureAdminKey().then((k) => {
-      if (!k) {
-        setNeedsManualKey(true);
-        setLoading(false);
-      } else {
-        setAuthReady(true);
-      }
+    void ensureAdminKey().finally(() => {
+      void loadAll();
     });
-  }, []);
+  }, [loadAll]);
 
   useEffect(() => {
-    if (!authReady) return;
-    void loadAll();
-  }, [authReady, loadAll]);
-
-  useEffect(() => {
-    if (!authVerified) return;
+    if (!authStatus.authenticated) return;
+    const token = getStoredAdminToken();
     const key = getStoredAdminKey();
-    if (!key) return;
+    const qs = token
+      ? `adminToken=${encodeURIComponent(token)}`
+      : key
+        ? `adminKey=${encodeURIComponent(key)}`
+        : '';
+    if (!qs) return;
 
-    const es = new EventSource(
-      buildApiUrl(`/api/admin/events/stream?adminKey=${encodeURIComponent(key)}`),
-    );
+    const es = new EventSource(buildApiUrl(`/api/admin/events/stream?${qs}`));
     es.onmessage = (msg) => {
       try {
         const evt = JSON.parse(msg.data) as AutopilotEventRecord;
@@ -208,9 +234,24 @@ export function AdminConsolePage() {
     return () => {
       es.close();
     };
-  }, [authVerified]);
+  }, [authStatus.authenticated]);
+
+  const requireEditAuth = (reason: string): boolean => {
+    if (authStatus.authenticated) return true;
+    openAuthModal(authStatus.accountExists ? 'LOGIN' : 'SETUP', reason);
+    return false;
+  };
+
+  const handleProtectedError = (err: unknown, fallback: string) => {
+    if (err instanceof ApiError && err.status === 401) {
+      openAuthModal(authStatus.accountExists ? 'LOGIN' : 'SETUP', err.message);
+      return;
+    }
+    notify(err instanceof Error ? err.message : fallback);
+  };
 
   const handleRunTick = async (forceConfirm: boolean) => {
+    if (!requireEditAuth('자율 운영 사이클 실행은 어드민 계정 로그인 후 실행할 수 있습니다.')) return;
     setBusyAction('tick');
     try {
       const res = await apiRequest<{
@@ -226,13 +267,14 @@ export function AdminConsolePage() {
       );
       await loadAll();
     } catch (err) {
-      notify(err instanceof Error ? err.message : '오토파일럿 실행 실패');
+      handleProtectedError(err, '오토파일럿 실행 실패');
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleSyncChannels = async () => {
+    if (!requireEditAuth('멀티채널 등록 페이로드 동기화는 어드민 계정 로그인 후 실행할 수 있습니다.')) return;
     setBusyAction('channels');
     try {
       const res = await apiRequest<{ syncedCount: number; blockedCount: number }>(
@@ -242,13 +284,14 @@ export function AdminConsolePage() {
       notify(`멀티채널 동기화 완료: 성공 ${res.syncedCount}건 / 매뉴얼·마진 차단 ${res.blockedCount}건`);
       await loadAll();
     } catch (err) {
-      notify(err instanceof Error ? err.message : '채널 동기화 실패');
+      handleProtectedError(err, '채널 동기화 실패');
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleTopupEmoney = async () => {
+    if (!requireEditAuth('예치금 충전은 어드민 계정 로그인 후 실행할 수 있습니다.')) return;
     setBusyAction('emoney');
     try {
       await apiRequest('/api/admin/emoney/topup', {
@@ -259,13 +302,14 @@ export function AdminConsolePage() {
       notify('도매꾹 e-money 500,000원 충전 및 대기 주문 자동발주 완료');
       await loadAll();
     } catch (err) {
-      notify(err instanceof Error ? err.message : '예치금 충전 실패');
+      handleProtectedError(err, '예치금 충전 실패');
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleSyncEmoney = async () => {
+    if (!requireEditAuth('도매꾹 실잔액 조회(getMyAsset)는 어드민 계정 로그인 후 실행할 수 있습니다.')) return;
     setBusyAction('emoney-sync');
     try {
       const res = await apiRequest<{ asset: DomeggookAssetResult }>('/api/admin/emoney/sync', {
@@ -277,66 +321,57 @@ export function AdminConsolePage() {
       notify(res.asset.message);
       await loadAll();
     } catch (err) {
-      notify(err instanceof Error ? err.message : '도매꾹 실잔액 조회 실패');
+      handleProtectedError(err, '도매꾹 실잔액 조회 실패');
     } finally {
       setBusyAction(null);
     }
   };
 
-  if (needsManualKey) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const trimmed = keyInput.trim();
-            if (!trimmed) return;
-            setAuthError(null);
-            setStoredAdminKey(trimmed);
-            setNeedsManualKey(false);
-            setAuthReady(true);
-          }}
-          className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-lg"
-        >
-          <div className="flex items-center gap-2 text-slate-900">
-            <Lock className="h-5 w-5 text-[#0F4C3A]" />
-            <h1 className="text-base font-extrabold">마진옵스 운영자 관제센터 인증</h1>
-          </div>
-          <p className="mt-2 text-xs text-slate-600">
-            프로덕션 보안이 활성화되었습니다. 발급된 전용 <code>ADMIN_API_KEY</code>를 입력하세요.
-          </p>
-          {authError && (
-            <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
-              {authError}
-            </div>
-          )}
-          <input
-            type="password"
-            value={keyInput}
-            onChange={(e) => setKeyInput(e.target.value)}
-            required
-            placeholder="운영자 전용 인증 키 입력"
-            className="mt-4 h-11 w-full rounded-xl border border-slate-300 px-3.5 text-sm"
-          />
-          <button
-            type="submit"
-            className="mt-3 h-11 w-full rounded-xl bg-[#0F4C3A] text-sm font-bold text-white hover:bg-[#0B3B2D]"
-          >
-            관제센터 입장
-          </button>
-        </form>
-      </div>
-    );
-  }
+  const handleLogout = async () => {
+    try {
+      await apiRequest('/api/admin/auth/logout', { method: 'POST' });
+    } catch {
+      // Ignore logout network issue
+    }
+    clearStoredAdminAuth();
+    setAuthStatus((prev) => ({
+      ...prev,
+      authenticated: false,
+      authMethod: 'NONE',
+      sessionExpiresAt: null,
+    }));
+    notify('어드민 로그아웃 완료. 열람 모드로 전환되었습니다.');
+    await loadAll();
+  };
 
-  const navItems: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard }> = [
+  const navItems: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard; protectedTab?: boolean }> = [
     { id: 'OVERVIEW', label: '통합 관제 · 7채널 KPI', icon: LayoutDashboard },
     { id: 'SOURCING', label: '자동소싱 · 실시간재고 · 상품', icon: Layers },
     { id: 'MARGIN', label: '마진 시뮬레이터 · 방어정책', icon: Calculator },
-    { id: 'OPERATIONS', label: '주문 · 발주 · 클레임 · 원장', icon: ClipboardList },
-    { id: 'INTEGRATIONS', label: 'API 통합 설정', icon: KeyRound },
+    { id: 'OPERATIONS', label: '주문 · 발주 · 클레임 · 원장', icon: ClipboardList, protectedTab: true },
+    { id: 'INTEGRATIONS', label: 'API 통합 설정', icon: KeyRound, protectedTab: true },
     { id: 'MANUALS', label: '내장매뉴얼 · 14예외 · 변경대응', icon: BookOpenCheck },
   ];
+
+  const renderProtectedTabGate = (title: string, description: string) => (
+    <div className="mx-auto max-w-lg rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-xs">
+      <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-[#0F4C3A]">
+        <Lock className="h-6 w-6" />
+      </div>
+      <h2 className="mt-4 text-base font-extrabold text-slate-900">{title}</h2>
+      <p className="mt-2 text-xs leading-relaxed text-slate-600">{description}</p>
+      <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+        <button
+          type="button"
+          onClick={() => openAuthModal(authStatus.accountExists ? 'LOGIN' : 'SETUP', description)}
+          className="btn-press inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#0F4C3A] px-5 text-xs font-extrabold text-white hover:bg-[#0B3B2D]"
+        >
+          {authStatus.accountExists ? <LogIn className="h-3.5 w-3.5" /> : <UserPlus className="h-3.5 w-3.5" />}
+          {authStatus.accountExists ? '어드민 계정 로그인' : '최초 어드민 계정 생성'}
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
@@ -360,7 +395,52 @@ export function AdminConsolePage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {authStatus.authenticated ? (
+              <>
+                <span className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 text-xs font-extrabold text-emerald-900">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#0F4C3A]" />
+                  어드민 · {authStatus.username}
+                </span>
+                {authStatus.accountExists && (
+                  <button
+                    type="button"
+                    onClick={() => openAuthModal('CHANGE_PASSWORD')}
+                    className="btn-press inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    비밀번호 변경
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="btn-press inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  로그아웃
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="inline-flex h-9 items-center rounded-lg border border-slate-200 bg-slate-50 px-3 text-[11px] font-bold text-slate-600">
+                  열람 모드 (수정 시 로그인)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => openAuthModal(authStatus.accountExists ? 'LOGIN' : 'SETUP')}
+                  className="btn-press inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0F4C3A] px-3.5 text-xs font-extrabold text-white hover:bg-[#0B3B2D]"
+                >
+                  {authStatus.accountExists ? (
+                    <LogIn className="h-3.5 w-3.5" />
+                  ) : (
+                    <UserPlus className="h-3.5 w-3.5" />
+                  )}
+                  {authStatus.accountExists ? '어드민 로그인' : '어드민 계정 생성'}
+                </button>
+              </>
+            )}
+
             <button
               type="button"
               onClick={() => void loadAll()}
@@ -368,20 +448,6 @@ export function AdminConsolePage() {
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               새로고침
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setStoredAdminKey('');
-                setKeyInput('');
-                setAuthReady(false);
-                setAuthVerified(false);
-                setNeedsManualKey(true);
-              }}
-              className="btn-press inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700 hover:bg-slate-100"
-            >
-              <Lock className="h-3.5 w-3.5" />
-              잠금
             </button>
           </div>
         </div>
@@ -403,6 +469,9 @@ export function AdminConsolePage() {
               >
                 <Icon className="h-3.5 w-3.5" />
                 {item.label}
+                {item.protectedTab && !authStatus.authenticated && (
+                  <Lock className={`h-3 w-3 ${active ? 'text-amber-300' : 'text-slate-400'}`} />
+                )}
               </button>
             );
           })}
@@ -434,6 +503,8 @@ export function AdminConsolePage() {
                 audits={audits}
                 suppliers={dashboard.suppliers}
                 winningPresets={winningPresets}
+                isAuthenticated={authStatus.authenticated}
+                onRequireAuth={(reason) => openAuthModal(authStatus.accountExists ? 'LOGIN' : 'SETUP', reason)}
                 onRefresh={() => void loadAll()}
                 onNotify={notify}
               />
@@ -442,33 +513,50 @@ export function AdminConsolePage() {
             {activeTab === 'MARGIN' && policy && (
               <MarginLabTab
                 policy={policy}
+                isAuthenticated={authStatus.authenticated}
+                onRequireAuth={(reason) => openAuthModal(authStatus.accountExists ? 'LOGIN' : 'SETUP', reason)}
                 onPolicySaved={() => void loadAll()}
                 onNotify={notify}
               />
             )}
 
-            {activeTab === 'OPERATIONS' && (
-              <OperationsAndLedgerTab
-                orders={orders}
-                claims={claims}
-                tickets={tickets}
-                ledger={ledger}
-                onRefresh={() => void loadAll()}
-                onNotify={notify}
-              />
-            )}
+            {activeTab === 'OPERATIONS' &&
+              (authStatus.authenticated ? (
+                <OperationsAndLedgerTab
+                  orders={orders}
+                  claims={claims}
+                  tickets={tickets}
+                  ledger={ledger}
+                  onRefresh={() => void loadAll()}
+                  onNotify={notify}
+                />
+              ) : (
+                renderProtectedTabGate(
+                  '고객 주문·클레임·정산 원장 보호 영역',
+                  '주문자 성명·연락처·배송지 및 부가세 원장은 개인정보 보호를 위해 어드민 계정 로그인 후 열람·처리할 수 있습니다.',
+                )
+              ))}
 
-            {activeTab === 'INTEGRATIONS' && dashboard && (
-              <ManualsAndAdaptationTab
-                viewMode="INTEGRATIONS"
-                rules={rules}
-                exceptions={exceptions}
-                adaptation={adaptation}
-                config={dashboard.config}
-                onRefresh={() => void loadAll()}
-                onNotify={notify}
-              />
-            )}
+            {activeTab === 'INTEGRATIONS' &&
+              dashboard &&
+              (authStatus.authenticated ? (
+                <ManualsAndAdaptationTab
+                  viewMode="INTEGRATIONS"
+                  rules={rules}
+                  exceptions={exceptions}
+                  adaptation={adaptation}
+                  config={dashboard.config}
+                  isAuthenticated={authStatus.authenticated}
+                  onRequireAuth={(reason) => openAuthModal(authStatus.accountExists ? 'LOGIN' : 'SETUP', reason)}
+                  onRefresh={() => void loadAll()}
+                  onNotify={notify}
+                />
+              ) : (
+                renderProtectedTabGate(
+                  '3대 마켓 API 통합 설정 보호 영역',
+                  '도매꾹·쿠팡 윙·네이버 스마트스토어 API 키와 출고지·반품지 설정은 어드민 계정 로그인 후 조회·수정할 수 있습니다.',
+                )
+              ))}
 
             {activeTab === 'MANUALS' && dashboard && (
               <ManualsAndAdaptationTab
@@ -477,6 +565,8 @@ export function AdminConsolePage() {
                 exceptions={exceptions}
                 adaptation={adaptation}
                 config={dashboard.config}
+                isAuthenticated={authStatus.authenticated}
+                onRequireAuth={(reason) => openAuthModal(authStatus.accountExists ? 'LOGIN' : 'SETUP', reason)}
                 onRefresh={() => void loadAll()}
                 onNotify={notify}
               />
@@ -484,6 +574,24 @@ export function AdminConsolePage() {
           </>
         )}
       </main>
+
+      <AdminAuthModal
+        open={authModalOpen}
+        mode={authModalMode}
+        authStatus={authStatus}
+        reason={authModalReason}
+        onClose={() => {
+          setAuthModalOpen(false);
+          setAuthModalReason(null);
+        }}
+        onAuthenticated={(nextAuth, message) => {
+          setAuthStatus(nextAuth);
+          setAuthModalOpen(false);
+          setAuthModalReason(null);
+          notify(message);
+          void loadAll();
+        }}
+      />
 
       {toast && (
         <div className="fixed bottom-6 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full bg-slate-900 px-5 py-2.5 text-xs font-bold text-white shadow-xl">

@@ -3,13 +3,59 @@ import { handleStandaloneFallback } from './standaloneFallback';
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
 const STORAGE_ADMIN_KEY = 'moaselect_admin_key';
+const STORAGE_ADMIN_TOKEN = 'moaselect_admin_session_token';
+
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+
+  constructor(message: string, status: number, code = 'API_ERROR') {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
 
 export function getStoredAdminKey(): string {
   return localStorage.getItem(STORAGE_ADMIN_KEY) ?? '';
 }
 
 export function setStoredAdminKey(key: string): void {
-  localStorage.setItem(STORAGE_ADMIN_KEY, key);
+  if (key) {
+    localStorage.setItem(STORAGE_ADMIN_KEY, key);
+  } else {
+    localStorage.removeItem(STORAGE_ADMIN_KEY);
+  }
+}
+
+export function getStoredAdminToken(): string {
+  return localStorage.getItem(STORAGE_ADMIN_TOKEN) ?? '';
+}
+
+export function setStoredAdminToken(token: string): void {
+  if (token) {
+    localStorage.setItem(STORAGE_ADMIN_TOKEN, token);
+  } else {
+    localStorage.removeItem(STORAGE_ADMIN_TOKEN);
+  }
+}
+
+export function clearStoredAdminAuth(): void {
+  localStorage.removeItem(STORAGE_ADMIN_TOKEN);
+  localStorage.removeItem(STORAGE_ADMIN_KEY);
+}
+
+export function getAdminAuthHeaders(): Record<string, string> {
+  const token = getStoredAdminToken();
+  if (token) {
+    return { Authorization: `Bearer ${token}` };
+  }
+  const key = getStoredAdminKey();
+  if (key) {
+    return { 'x-admin-key': key };
+  }
+  return {};
 }
 
 export function buildApiUrl(path: string): string {
@@ -31,10 +77,7 @@ export async function apiRequest<T>(
     headers['Content-Type'] = 'application/json';
   }
   if (options.admin) {
-    const key = getStoredAdminKey();
-    if (key) {
-      headers['x-admin-key'] = key;
-    }
+    Object.assign(headers, getAdminAuthHeaders());
   }
 
   try {
@@ -58,7 +101,8 @@ export async function apiRequest<T>(
         typeof data.message === 'string'
           ? data.message
           : `API 요청 실패 (${res.status})`;
-      throw new Error(message);
+      const code = typeof data.error === 'string' ? data.error : 'API_ERROR';
+      throw new ApiError(message, res.status, code);
     }
     return data as T;
   } catch (err) {
@@ -70,9 +114,13 @@ export async function apiRequest<T>(
 }
 
 export async function ensureAdminKey(): Promise<string> {
-  const existing = getStoredAdminKey();
-  if (existing) {
-    return existing;
+  const existingToken = getStoredAdminToken();
+  if (existingToken) {
+    return existingToken;
+  }
+  const existingKey = getStoredAdminKey();
+  if (existingKey) {
+    return existingKey;
   }
   try {
     const info = await apiRequest<{ localDemoKey: string | null }>('/api/admin/bootstrap-info');
@@ -81,7 +129,7 @@ export async function ensureAdminKey(): Promise<string> {
       return info.localDemoKey;
     }
   } catch {
-    // Ignore when static or remote requires manual key entry
+    // Ignore when static or remote runs in viewer mode
   }
   return '';
 }

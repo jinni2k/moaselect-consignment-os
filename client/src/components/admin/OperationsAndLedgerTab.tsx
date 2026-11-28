@@ -5,7 +5,7 @@ import type {
   OrderRecord,
 } from '@shared/types';
 import { Download, Send } from 'lucide-react';
-import { apiRequest, buildApiUrl, getStoredAdminKey } from '../../lib/apiClient';
+import { apiRequest, buildApiUrl, getAdminAuthHeaders } from '../../lib/apiClient';
 import {
   CLAIM_REASON_LABELS,
   formatDateTime,
@@ -61,10 +61,9 @@ export function OperationsAndLedgerTab({
   };
 
   const downloadCsv = async () => {
-    const key = getStoredAdminKey();
     try {
       const res = await fetch(buildApiUrl('/api/admin/ledger/export.csv'), {
-        headers: key ? { 'x-admin-key': key } : {},
+        headers: getAdminAuthHeaders(),
       });
       if (!res.ok) {
         throw new Error(`CSV 다운로드 실패 (${res.status})`);

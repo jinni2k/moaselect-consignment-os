@@ -3,6 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_MARGIN_POLICY,
+  type AdminAccountRecord,
   type AutopilotEventRecord,
   type ClaimRecord,
   type CsTicketRecord,
@@ -300,6 +301,15 @@ export class ConsignmentDatabase {
 
   public saveSecrets(secrets: StoredSecrets): void {
     this.setKv('integration_secrets', secrets);
+  }
+
+  public getAdminAccount(): AdminAccountRecord | null {
+    return this.getKv<AdminAccountRecord>('admin_account');
+  }
+
+  public saveAdminAccount(account: AdminAccountRecord): AdminAccountRecord {
+    this.setKv('admin_account', account);
+    return account;
   }
 
   public nextCatalogCode(): string {

@@ -208,8 +208,12 @@ describe('Full Autonomous Consignment Platform E2E API Lifecycle', () => {
   });
 
   it('P11 + Security + Schema Drift: enforces admin auth, builds Coupang HMAC headers, syncs channel payloads, and recovers from API schema drift', async () => {
-    // Unauthorized access rejected
-    await request(runtime.app).get('/api/admin/dashboard').expect(401);
+    // Read-only monitoring allowed while PII, API configs, and mutations reject unauthenticated calls
+    const viewerDash = await request(runtime.app).get('/api/admin/dashboard').expect(200);
+    expect(viewerDash.body.auth.authenticated).toBe(false);
+    await request(runtime.app).get('/api/admin/orders').expect(401);
+    await request(runtime.app).get('/api/admin/integrations').expect(401);
+    await request(runtime.app).post('/api/admin/channels/sync').send({}).expect(401);
 
     // Coupang HMAC-SHA256 CEA signature format check
     const auth = buildCoupangHmacHeader({

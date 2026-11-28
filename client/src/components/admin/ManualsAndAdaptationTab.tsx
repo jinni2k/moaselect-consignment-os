@@ -19,7 +19,7 @@ import {
   Wallet,
   Wrench,
 } from 'lucide-react';
-import { apiRequest } from '../../lib/apiClient';
+import { ApiError, apiRequest } from '../../lib/apiClient';
 import { formatPercent } from '../../lib/formatters';
 
 interface ApiHealthEntry {
@@ -60,6 +60,8 @@ interface Props {
   exceptions: ConsignmentExceptionScenario[];
   adaptation: { supplierMappings: SupplierMappingProfile[] };
   config: PlatformIntegrationConfig;
+  isAuthenticated: boolean;
+  onRequireAuth: (reason: string) => void;
   onRefresh: () => void;
   onNotify: (msg: string) => void;
 }
@@ -82,6 +84,8 @@ export function ManualsAndAdaptationTab({
   exceptions,
   adaptation,
   config,
+  isAuthenticated,
+  onRequireAuth,
   onRefresh,
   onNotify,
 }: Props) {
@@ -172,9 +176,10 @@ export function ManualsAndAdaptationTab({
   };
 
   useEffect(() => {
+    if (viewMode === 'MANUALS' || !isAuthenticated) return;
     void runLiveDiagnostics(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [viewMode, isAuthenticated]);
 
   const filteredRules =
     domainFilter === 'ALL' ? rules : rules.filter((r) => r.domain === domainFilter);
@@ -182,6 +187,10 @@ export function ManualsAndAdaptationTab({
   const runIpKillSwitch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!killKeyword.trim()) return;
+    if (!isAuthenticated) {
+      onRequireAuth('EX-13 지재권 긴급 킬스위치는 어드민 계정 로그인 후 실행할 수 있습니다.');
+      return;
+    }
     try {
       const res = await apiRequest<{ retiredCount: number }>(
         '/api/admin/exceptions/ip-killswitch',
@@ -195,11 +204,19 @@ export function ManualsAndAdaptationTab({
       setKillKeyword('');
       onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '킬스위치 실행 실패');
+      if (err instanceof ApiError && err.status === 401) {
+        onRequireAuth(err.message);
+      } else {
+        onNotify(err instanceof Error ? err.message : '킬스위치 실행 실패');
+      }
     }
   };
 
   const runDriftTest = async (source: SupplierSource) => {
+    if (!isAuthenticated) {
+      onRequireAuth('외부 사이트 구조 변경 복구 테스트는 어드민 계정 로그인 후 실행할 수 있습니다.');
+      return;
+    }
     try {
       const res = await apiRequest<{
         result: { recovered: boolean; usedFallback: boolean };
@@ -220,7 +237,11 @@ export function ManualsAndAdaptationTab({
       );
       onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '드리프트 테스트 오류');
+      if (err instanceof ApiError && err.status === 401) {
+        onRequireAuth(err.message);
+      } else {
+        onNotify(err instanceof Error ? err.message : '드리프트 테스트 오류');
+      }
     }
   };
 

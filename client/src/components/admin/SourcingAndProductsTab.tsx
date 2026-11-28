@@ -18,7 +18,7 @@ import {
   TrendingUp,
   Zap,
 } from 'lucide-react';
-import { apiRequest } from '../../lib/apiClient';
+import { ApiError, apiRequest } from '../../lib/apiClient';
 import {
   formatKrw,
   formatPercent,
@@ -47,6 +47,8 @@ interface Props {
   audits: SourcingAudit[];
   suppliers: SupplierDirectoryEntry[];
   winningPresets?: WinningNichePreset[];
+  isAuthenticated: boolean;
+  onRequireAuth: (reason: string) => void;
   onRefresh: () => void;
   onNotify: (msg: string) => void;
 }
@@ -64,6 +66,8 @@ export function SourcingAndProductsTab({
   audits,
   suppliers,
   winningPresets,
+  isAuthenticated,
+  onRequireAuth,
   onRefresh,
   onNotify,
 }: Props) {
@@ -81,6 +85,10 @@ export function SourcingAndProductsTab({
     winningPresets && winningPresets.length > 0 ? winningPresets : WINNING_NICHE_PRESETS;
 
   const executeSourcing = async (params: { keyword?: string; supplierItemUrlOrNo?: string }) => {
+    if (!isAuthenticated) {
+      onRequireAuth('신규 상품 자동 소싱·등록은 어드민 계정 로그인 후 실행할 수 있습니다.');
+      return;
+    }
     setRunning(true);
     try {
       const res = await apiRequest<{
@@ -101,7 +109,11 @@ export function SourcingAndProductsTab({
       );
       onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '소싱 실행 실패');
+      if (err instanceof ApiError && err.status === 401) {
+        onRequireAuth(err.message);
+      } else {
+        onNotify(err instanceof Error ? err.message : '소싱 실행 실패');
+      }
     } finally {
       setRunning(false);
     }
@@ -134,6 +146,10 @@ export function SourcingAndProductsTab({
     supplierItemNo: string,
     action: 'PRICE_HIKE' | 'OUT_OF_STOCK' | 'RESTOCK' | 'PHANTOM_STOCKOUT',
   ) => {
+    if (!isAuthenticated) {
+      onRequireAuth('상품 상태 변경 및 실시간 방어 테스트는 어드민 로그인 후 실행할 수 있습니다.');
+      return;
+    }
     try {
       await apiRequest('/api/admin/simulator/shock', {
         method: 'POST',
@@ -147,11 +163,19 @@ export function SourcingAndProductsTab({
       onNotify(`[${supplierItemNo}] ${action} 실시간 방어 테스트 실행 완료`);
       onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '시뮬레이션 오류');
+      if (err instanceof ApiError && err.status === 401) {
+        onRequireAuth(err.message);
+      } else {
+        onNotify(err instanceof Error ? err.message : '시뮬레이션 오류');
+      }
     }
   };
 
   const inspectChannelPayloads = async (product: StoreProduct) => {
+    if (!isAuthenticated) {
+      onRequireAuth('판매채널 API 등록 페이로드 조회·동기화는 어드민 로그인 후 이용할 수 있습니다.');
+      return;
+    }
     try {
       const res = await apiRequest<{
         results: Array<{
@@ -172,7 +196,11 @@ export function SourcingAndProductsTab({
         });
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '페이로드 조회 실패');
+      if (err instanceof ApiError && err.status === 401) {
+        onRequireAuth(err.message);
+      } else {
+        onNotify(err instanceof Error ? err.message : '페이로드 조회 실패');
+      }
     }
   };
 

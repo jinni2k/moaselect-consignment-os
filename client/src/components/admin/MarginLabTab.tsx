@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
 import type { MarginBreakdown, MarginPolicy, SalesChannel } from '@shared/types';
 import { Calculator, Save, Shield } from 'lucide-react';
-import { apiRequest } from '../../lib/apiClient';
+import { ApiError, apiRequest } from '../../lib/apiClient';
 import { formatKrw, formatPercent } from '../../lib/formatters';
 
 interface Props {
   policy: MarginPolicy;
+  isAuthenticated: boolean;
+  onRequireAuth: (reason: string) => void;
   onPolicySaved: () => void;
   onNotify: (msg: string) => void;
 }
@@ -20,7 +22,7 @@ const CHANNEL_LABELS: Record<SalesChannel, string> = {
   LOTTE_ON: '롯데온',
 };
 
-export function MarginLabTab({ policy, onPolicySaved, onNotify }: Props) {
+export function MarginLabTab({ policy, isAuthenticated, onRequireAuth, onPolicySaved, onNotify }: Props) {
   const [form, setForm] = useState<MarginPolicy>(policy);
   const [saving, setSaving] = useState(false);
 
@@ -67,6 +69,10 @@ export function MarginLabTab({ policy, onPolicySaved, onNotify }: Props) {
 
   const handleSavePolicy = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthenticated) {
+      onRequireAuth('마진 방어 정책 수정 및 전 상품 재계산은 어드민 로그인 후 저장할 수 있습니다.');
+      return;
+    }
     setSaving(true);
     try {
       await apiRequest('/api/admin/policy', {
@@ -77,7 +83,11 @@ export function MarginLabTab({ policy, onPolicySaved, onNotify }: Props) {
       onNotify('마진 방어 정책 저장 및 전 상품 실시간 재평가 완료');
       onPolicySaved();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '정책 저장 실패');
+      if (err instanceof ApiError && err.status === 401) {
+        onRequireAuth(err.message);
+      } else {
+        onNotify(err instanceof Error ? err.message : '정책 저장 실패');
+      }
     } finally {
       setSaving(false);
     }
