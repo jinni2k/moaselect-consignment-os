@@ -12,10 +12,12 @@
 | `01_문서_보고서/02_판매채널_매뉴얼_및_예외대응_운영가이드.md` | 운영 매뉴얼 | 7대 판매채널 수수료·정산 규칙, 5대 소싱처 연동 기준, 14대 실전 예외 플레이북 |
 | `01_문서_보고서/03_클라우드플레어_온라인_배포_및_API연동_가이드.md` | 배포 가이드 | GitHub → Cloudflare Pages(`*.pages.dev`) 배포 및 도매꾹·쿠팡윙·스마트스토어 LIVE API 연동 안내 |
 | `01_문서_보고서/04_보안_감사_리포트.md` | 보안 감사 | 인증, 시크릿 격리, SQL 파라미터화, 멱등성, XSS 방어 감사 결과 |
-| `shared/src/` | 공유 도메인 코어 | 정밀 마진·역산 가격 엔진, 법규/지재권/KC 스크리너, 6단계 스코어링, 17대 실행형 판매자 매뉴얼, 14대 예외 플레이북, 주문 FSM |
-| `server/src/` | 백엔드 API & 데몬 | 도매꾹 Open/Private API 어댑터, 쿠팡 윙 HMAC-SHA256 & 스마트스토어 어댑터, 스키마 드리프트 변경대응 레지스트리, SQLite 저장소, 자율 운영 엔진, Express REST/SSE 서버 |
-| `client/src/` | 프론트엔드 SPA | 고객용 위탁 스토어프론트(`/`) 및 운영자 마진·멀티채널·매뉴얼 관제센터(`/admin`), Cloudflare Pages 정적 호스팅 단독 폴백 포함 |
-| `tests/` | 자동 검증 스위트 | Vitest 단위 테스트(12건) 및 풀스택 API 전 절차 통합 테스트(6건, 총 18/18 통과) |
+| `01_문서_보고서/05_오픈전_종합_테스트_계획서.md` | QA 계획서 | 8대 도메인(정적·보안·비즈니스·3대 API·인프라·브라우저 E2E) 오픈 전 종합 테스트 계획서 |
+| `01_문서_보고서/06_오픈전_종합_QA_검증_및_결함수정_결과보고서.md` | QA 결과서 | 발견 결함 15건 근본 원인 조치, 양대 운영 서버 재배포 및 사후 재검증 실측 결과 보고서 |
+| `shared/src/` | 공유 도메인 코어 | 정밀 마진·역산 가격 엔진, 법규/지재권/KC/주문제작 스크리너, 6단계 스코어링, 17대 실행형 판매자 매뉴얼, 14대 예외 플레이북, 주문 FSM, CSV 보안 유틸리티 |
+| `server/src/` | 백엔드 API & 데몬 | 도매꾹 Open/Private API 어댑터, 쿠팡 윙 HMAC-SHA256 & 스마트스토어 OAuth2 어댑터, 스키마 드리프트 변경대응 레지스트리, SQLite 저장소, 자율 운영 엔진, Express REST/SSE 서버 |
+| `client/src/` | 프론트엔드 SPA | 고객용 위탁 스토어프론트(`/`) 및 코드 분할된 운영자 관제센터(`/admin`, API 통합 설정 전용 탭 포함), Cloudflare Pages 정적 호스팅 폴백 포함 |
+| `tests/` | 자동 검증 스위트 | Vitest 단위·API 어댑터·전 절차 통합·QA 회귀 테스트 6개 스위트(총 28/28 통과) |
 | `worker/src/` & `client/public/data/manuals-bundle.json` | Cloudflare Pages Edge 런타임 | Cloudflare Pages `_worker.js` + D1(`moaselect-db`) + 30분 주기 Cron Worker(`moaselect-stock-cron`) 실배포 소스 및 정적 매뉴얼 번들 |
 | `wrangler.toml`, `firebase.json`, `.firebaserc.example` | 프론트 온라인 배포 설정 | Cloudflare Pages(`https://moaselect-consignment-os.pages.dev`) 및 Firebase Hosting(`*.web.app`) SPA·캐시·보안 헤더 설정 |
 | `Dockerfile`, `docker-compose.yml`, `ecosystem.config.cjs` | 백엔드 프로덕션 런타임 | Google Cloud `e2-micro`(1GB RAM) 최적화 Docker 멀티스테이지 이미지 및 PM2 프로세스 관리 설정 |
@@ -26,8 +28,9 @@
 
 ## 3. 온라인 라이브 운영 주소 및 실행 명령어
 
-- 온라인 고객 스토어프론트: https://moaselect-consignment-os.pages.dev
-- 온라인 운영 관제센터: https://moaselect-consignment-os.pages.dev/admin
+- 온라인 고객 스토어프론트 (Cloudflare Pages): https://moaselect-consignment-os.pages.dev
+- 온라인 운영 관제센터 (Cloudflare Pages): https://moaselect-consignment-os.pages.dev/admin
+- 24시간 고정 IP API·릴레이 서버 (GCP Always Free): https://35-212-218-148.sslip.io (`35.212.218.148`)
 - 원클릭 온라인 열기(`ego lite` 기본 브라우저): `open_live_ego.bat`
 - 개발 모드 실행: `npm run dev`
 - 전체 타입체크: `npm run typecheck`
