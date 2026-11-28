@@ -167,7 +167,6 @@ CRON
 chmod +x /etc/cron.daily/moaselect-db-backup
 
 PUBLIC_IP="$(curl -fsS -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip 2>/dev/null || curl -fsS https://api.ipify.org || echo 'UNKNOWN')"
-SAVED_KEY="$(grep '^ADMIN_API_KEY=' "${APP_DIR}/.env" | cut -d= -f2-)"
 
 echo "======================================================================"
 echo " MoaSelect e2-micro Production Deployment Complete"
@@ -175,6 +174,6 @@ echo "----------------------------------------------------------------------"
 echo " HTTPS Endpoint       : https://${DOMAIN}"
 echo " Health Check         : https://${DOMAIN}/api/health"
 echo " Static External IPv4 : ${PUBLIC_IP}  <-- Register in Naver SmartStore API"
-echo " Admin API Key        : ${SAVED_KEY}"
+echo " Admin API Key        : [REDACTED - stored in ${APP_DIR}/.env]"
 echo " Runtime Mode         : ${MODE}"
 echo "======================================================================"
