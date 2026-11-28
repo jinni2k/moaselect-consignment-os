@@ -1,0 +1,32 @@
+# 모아셀렉트 (MOASELECT) 자율 위탁판매 플랫폼 자료 목록
+
+## 1. 프로젝트 개요
+
+도매꾹·도매매, 오너클랜, 온채널, 도매토피아, 젠트레이드 5대 국내 위탁 소싱처와 자사몰·쿠팡 윙·네이버 스마트스토어·11번가·G마켓/옥션(ESM+)·카카오톡 쇼핑하기·롯데온 7대 판매채널을 연결하여 마진 최우선 상품 자동 선별, 실시간 재고 감시, 자동 발주, 송장 추적, 업체 재고오류 0원 무료반품, 24시간 자동 CS, 부가세 원장 집계를 무인 자동화하는 TypeScript 풀스택 온라인 플랫폼이다.
+
+## 2. 디렉토리 및 산출물 구성
+
+| 경로 | 구분 | 설명 |
+| :--- | :--- | :--- |
+| `01_문서_보고서/01_시스템_아키텍처_및_자동화_설계서.md` | 설계 문서 | 전체 아키텍처, 한국형 부가세·수수료 마진 공식, 6단계 심사 및 10대 절차 설계서 |
+| `01_문서_보고서/02_판매채널_매뉴얼_및_예외대응_운영가이드.md` | 운영 매뉴얼 | 7대 판매채널 수수료·정산 규칙, 5대 소싱처 연동 기준, 14대 실전 예외 플레이북 |
+| `01_문서_보고서/03_클라우드플레어_온라인_배포_및_API연동_가이드.md` | 배포 가이드 | GitHub → Cloudflare Pages(`*.pages.dev`) 배포 및 도매꾹·쿠팡윙·스마트스토어 LIVE API 연동 안내 |
+| `01_문서_보고서/04_보안_감사_리포트.md` | 보안 감사 | 인증, 시크릿 격리, SQL 파라미터화, 멱등성, XSS 방어 감사 결과 |
+| `shared/src/` | 공유 도메인 코어 | 정밀 마진·역산 가격 엔진, 법규/지재권/KC 스크리너, 6단계 스코어링, 17대 실행형 판매자 매뉴얼, 14대 예외 플레이북, 주문 FSM |
+| `server/src/` | 백엔드 API & 데몬 | 도매꾹 Open/Private API 어댑터, 쿠팡 윙 HMAC-SHA256 & 스마트스토어 어댑터, 스키마 드리프트 변경대응 레지스트리, SQLite 저장소, 자율 운영 엔진, Express REST/SSE 서버 |
+| `client/src/` | 프론트엔드 SPA | 고객용 위탁 스토어프론트(`/`) 및 운영자 마진·멀티채널·매뉴얼 관제센터(`/admin`), Cloudflare Pages 정적 호스팅 단독 폴백 포함 |
+| `tests/` | 자동 검증 스위트 | Vitest 단위 테스트(12건) 및 풀스택 API 전 절차 통합 테스트(5건) |
+| `wrangler.toml`, `firebase.json`, `.firebaserc.example` | 프론트 온라인 배포 설정 | Cloudflare Pages(`*.pages.dev`) 및 Firebase Hosting(`*.web.app`) SPA·캐시·보안 헤더 설정 |
+| `Dockerfile`, `docker-compose.yml`, `ecosystem.config.cjs` | 백엔드 프로덕션 런타임 | Google Cloud `e2-micro`(1GB RAM) 최적화 Docker 멀티스테이지 이미지 및 PM2 프로세스 관리 설정 |
+| `deploy/gcp/` (`create_free_vm.ps1`, `setup_e2_micro.sh`, `nginx-moaselect.conf.template`) | GCP 무료 VM 원클릭 배포 | Always Free 조건 강제 VM 생성, 2GB Swap, PM2/Docker, Nginx SSE 리버스 프록시, Certbot HTTPS 자동인증, 일일 DB 백업 |
+| `deploy/frontend/deploy_frontend.ps1` | 프론트 원클릭 배포기 | Windows PowerShell에서 Cloudflare Pages / Firebase Hosting 단독 또는 동시 배포 실행 |
+| `.github/workflows/` (`ci-deploy-pages.yml`, `deploy-firebase.yml`) | CI/CD 자동화 | GitHub Push 시 타입체크·테스트·빌드 및 Cloudflare Pages / Firebase Hosting 자동 배포 |
+| `start_platform.bat` | 로컬 원클릭 실행기 | Windows 환경에서 의존성 확인·빌드·서버 기동 및 스토어/관제센터 자동 오픈 |
+
+## 3. 빠른 실행 명령어
+
+- 개발 모드 실행: `npm run dev`
+- 전체 타입체크: `npm run typecheck`
+- 전체 자동 테스트: `npm test`
+- 프로덕션 빌드: `npm run build`
+- 프로덕션 서버 기동: `npm start` (또는 `start_platform.bat` 실행)

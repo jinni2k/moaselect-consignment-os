@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+*.log
+.env
+.env.local
+data/*.db
+data/*.db-wal
+data/*.db-shm
+.vite/
+playwright-report/
+test-results/

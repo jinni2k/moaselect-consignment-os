@@ -1,0 +1,1460 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import {
+  CHANNEL_FEE_PROFILES,
+  SUPPLIER_DIRECTORY,
+  buildChannelListingPlans,
+  calculateMarginBreakdown,
+  canTransitionOrder,
+  classifyAndDraftCsReply,
+  evaluateSupplierItem,
+  isRemotePostalCode,
+  resolveClaimAutomatically,
+  solveBestShippingAndPrice,
+  type AutopilotEventRecord,
+  type ClaimReason,
+  type ClaimRecord,
+  type ClaimType,
+  type CsTicketRecord,
+  type MarginPolicy,
+  type OrderItem,
+  type OrderRecord,
+  type PlatformIntegrationConfig,
+  type SalesChannel,
+  type SellerHealthScorecard,
+  type StoreProduct,
+  type SupplierDirectoryEntry,
+  type SupplierItemRaw,
+  type SupplierSource,
+} from '../../../shared/src/index.js';
+import {
+  MarketplaceChannelAdapter,
+  type CoupangWingCredentials,
+  type NaverSmartStoreCredentials,
+} from '../adapters/channelAdapters.js';
+import {
+  DomeggookAdapter,
+  type DomeggookCredentials,
+} from '../adapters/domeggookAdapter.js';
+import { ConsignmentDatabase, type SourcingAuditRow } from '../db/database.js';
+
+function uuid(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+export class AutopilotService {
+  public readonly events = new EventEmitter();
+  private schedulerHandle: NodeJS.Timeout | null = null;
+  private phantomIncidentsBySource = new Map<SupplierSource, number>();
+
+  constructor(
+    public readonly db: ConsignmentDatabase,
+    public readonly domeggook: DomeggookAdapter,
+    public readonly channels: MarketplaceChannelAdapter,
+  ) {}
+
+  public getDomeggookCredentials(): DomeggookCredentials {
+    const cfg = this.db.getIntegrationConfig();
+    const secrets = this.db.getSecrets();
+    return {
+      mode: cfg.mode,
+      endpoint: cfg.endpoint,
+      market: cfg.market,
+      apiKey: secrets.domeggookApiKey,
+      userId: cfg.userId,
+      userPw: secrets.domeggookUserPw,
+    };
+  }
+
+  public getCoupangCredentials(): CoupangWingCredentials {
+    const cfg = this.db.getIntegrationConfig();
+    const secrets = this.db.getSecrets();
+    return {
+      mode: cfg.mode,
+      enabled: cfg.coupangWingEnabled,
+      vendorId: cfg.coupangVendorId,
+      accessKey: secrets.coupangAccessKey,
+      secretKey: secrets.coupangSecretKey,
+      outboundShippingPlaceCode: cfg.coupangOutboundCode,
+      returnCenterCode: cfg.coupangReturnCenterCode,
+    };
+  }
+
+  public getNaverCredentials(): NaverSmartStoreCredentials {
+    const cfg = this.db.getIntegrationConfig();
+    const secrets = this.db.getSecrets();
+    return {
+      mode: cfg.mode,
+      enabled: cfg.naverSmartStoreEnabled,
+      clientId: secrets.naverClientId,
+      clientSecret: secrets.naverClientSecret,
+    };
+  }
+
+  public emitEvent(
+    procedureCode: AutopilotEventRecord['procedureCode'],
+    severity: AutopilotEventRecord['severity'],
+    title: string,
+    detail: string,
+    entityType: string | null = null,
+    entityId: string | null = null,
+  ): AutopilotEventRecord {
+    const record: AutopilotEventRecord = {
+      id: uuid('evt'),
+      procedureCode,
+      severity,
+      title,
+      detail,
+      entityType,
+      entityId,
+      createdAt: new Date().toISOString(),
+    };
+    this.db.insertAutopilotEvent(record);
+    this.events.emit('autopilot_event', record);
+    return record;
+  }
+
+  public getSupplierDirectory(): SupplierDirectoryEntry[] {
+    return SUPPLIER_DIRECTORY.map((entry) => ({
+      ...entry,
+      phantomStockoutIncidents: this.phantomIncidentsBySource.get(entry.source) ?? 0,
+    }));
+  }
+
+  // Bootstrap initial live catalog on fresh DB so storefront & console are immediately populated
+  public async bootstrapIfEmpty(): Promise<void> {
+    if (this.db.listProducts().length === 0) {
+      await this.runAutoSourcing({ limit: 30 });
+    }
+  }
+
+  // =========================================================================
+  // P1: Multi-Supplier Automated Sourcing, 6-Gate Screening & 7-Channel Pricing
+  // =========================================================================
+  public async runAutoSourcing(params: {
+    keyword?: string;
+    categoryCode?: string;
+    supplierItemUrlOrNo?: string;
+    limit?: number;
+  } = {}): Promise<{
+    scannedCount: number;
+    publishedCount: number;
+    reviewQueueCount: number;
+    rejectedCount: number;
+    audits: SourcingAuditRow[];
+  }> {
+    const policy = this.db.getMarginPolicy();
+    const cfg = this.db.getIntegrationConfig();
+    const creds = this.getDomeggookCredentials();
+
+    const rawItems = await this.domeggook.searchItems(creds, {
+      keyword: params.keyword,
+      categoryCode: params.categoryCode,
+      itemNo: params.supplierItemUrlOrNo,
+      limit: params.limit ?? 30,
+    });
+
+    let publishedCount = 0;
+    let reviewQueueCount = 0;
+    let rejectedCount = 0;
+    const audits: SourcingAuditRow[] = [];
+
+    for (const raw of rawItems) {
+      const evaluation = evaluateSupplierItem(raw, policy, {
+        coupangOutboundCode: cfg.coupangOutboundCode,
+        coupangReturnCenterCode: cfg.coupangReturnCenterCode,
+      });
+
+      const failedGate = evaluation.gateResults.find((g) => !g.passed);
+      const summaryReason = failedGate
+        ? `[${failedGate.code}] ${failedGate.message}`
+        : `6단계 전 항목 통과 (점수 ${evaluation.totalScore}점, 순마진 ${(evaluation.margin.netMarginRate * 100).toFixed(1)}%, 건당 순이익 ${evaluation.margin.netProfitKrw.toLocaleString()}원)`;
+
+      const audit: SourcingAuditRow = {
+        id: uuid('aud'),
+        supplierItemNo: raw.supplierItemNo,
+        title: evaluation.compliance.sanitizedTitle,
+        categoryName: raw.categoryName,
+        supplyPriceKrw: raw.supplyPriceKrw,
+        recommendedSellingPriceKrw: evaluation.recommendedSellingPriceKrw,
+        netProfitKrw: evaluation.margin.netProfitKrw,
+        netMarginRate: evaluation.margin.netMarginRate,
+        totalScore: evaluation.totalScore,
+        verdict: evaluation.verdict,
+        summaryReason,
+        evaluation,
+        rawItem: raw,
+        evaluatedAt: evaluation.evaluatedAt,
+      };
+      this.db.insertSourcingAudit(audit);
+      audits.push(audit);
+
+      if (evaluation.verdict === 'REJECTED') {
+        rejectedCount += 1;
+        continue;
+      }
+
+      if (evaluation.verdict === 'PUBLISHED') {
+        publishedCount += 1;
+      } else {
+        reviewQueueCount += 1;
+      }
+
+      const existing = this.db.getProductById(raw.supplierItemNo);
+      const now = new Date().toISOString();
+      const ownPlan = evaluation.channelPlans.find((c) => c.channel === 'OWN_MALL');
+
+      const product: StoreProduct = {
+        id: existing?.id ?? uuid('prd'),
+        catalogCode: existing?.catalogCode ?? this.db.nextCatalogCode(),
+        supplierSource: raw.supplierSource ?? 'DOMEGGOOK',
+        supplierItemNo: raw.supplierItemNo,
+        market: raw.market,
+        sourceUrl: raw.sourceUrl,
+        originalTitle: raw.title,
+        title: evaluation.compliance.sanitizedTitle,
+        categoryCode: raw.categoryCode,
+        categoryName: raw.categoryName,
+        status: evaluation.verdict,
+        statusReason: summaryReason,
+        supplyPriceKrw: raw.supplyPriceKrw,
+        supplierShippingFeeKrw: raw.supplierShippingFeeKrw,
+        marketReferencePriceKrw: raw.marketReferencePriceKrw,
+        sellingPriceKrw: evaluation.recommendedSellingPriceKrw,
+        customerShippingFeeKrw: ownPlan?.customerShippingFeeKrw ?? policy.customerShippingFeeKrw,
+        returnShippingFeeKrw: raw.returnShippingFeeKrw,
+        remoteAreaShippingFeeKrw: raw.remoteAreaShippingFeeKrw,
+        netProfitKrw: evaluation.margin.netProfitKrw,
+        netMarginRate: evaluation.margin.netMarginRate,
+        selectionScore: evaluation.totalScore,
+        stockQty: raw.stockQty,
+        canMergeShipping: raw.canMergeShipping,
+        taxInvoiceAvailable: raw.taxInvoiceAvailable,
+        kcCertNumber: raw.kcCertNumber,
+        originCountry: raw.originCountry,
+        supplierId: raw.supplierId,
+        supplierName: raw.supplierName,
+        supplierGrade: raw.supplierGrade,
+        avgDispatchDays: raw.avgDispatchDays,
+        supplierReturnRate: raw.supplierReturnRate,
+        thumbnailUrl: raw.thumbnailUrl,
+        imageUrls: raw.imageUrls,
+        description: evaluation.compliance.sanitizedDescription,
+        legalNotice: evaluation.compliance.legalNoticeHtml,
+        options: raw.options.map((o) => ({
+          optionCode: o.optionCode,
+          optionName: o.optionName,
+          supplyDeltaKrw: o.priceDeltaKrw,
+          sellingDeltaKrw: Math.round((o.priceDeltaKrw * 1.45) / 100) * 100,
+          stockQty: o.stockQty,
+          active: o.active && o.stockQty > 0,
+        })),
+        keywords: raw.keywords,
+        channelPlans: evaluation.channelPlans,
+        salesCount: existing?.salesCount ?? 0,
+        returnCount: existing?.returnCount ?? 0,
+        marginBreachCount: existing?.marginBreachCount ?? 0,
+        lastSyncedAt: now,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+
+      this.db.upsertProduct(product);
+    }
+
+    this.emitEvent(
+      'P1_SOURCING',
+      'SUCCESS',
+      `자동 소싱 및 6단계 심사 완료 (${rawItems.length}건 스캔)`,
+      `자동 진열 ${publishedCount}건, 검토대기 ${reviewQueueCount}건, 마진·법규 탈락 ${rejectedCount}건 처리 완료.`,
+    );
+
+    return {
+      scannedCount: rawItems.length,
+      publishedCount,
+      reviewQueueCount,
+      rejectedCount,
+      audits,
+    };
+  }
+
+  // =========================================================================
+  // P2: Real-Time Inventory Guard, Supply Price Repricing & Margin Circuit Breaker
+  // =========================================================================
+  public async runRealTimeInventoryAndMarginSync(): Promise<{
+    checkedCount: number;
+    repricedCount: number;
+    pausedMarginCount: number;
+    outOfStockCount: number;
+    restockedCount: number;
+  }> {
+    const policy = this.db.getMarginPolicy();
+    const cfg = this.db.getIntegrationConfig();
+    const creds = this.getDomeggookCredentials();
+    const products = this.db.listProducts().filter((p) => p.status !== 'RETIRED');
+
+    let checkedCount = 0;
+    let repricedCount = 0;
+    let pausedMarginCount = 0;
+    let outOfStockCount = 0;
+    let restockedCount = 0;
+
+    for (const product of products) {
+      checkedCount += 1;
+      const live = await this.domeggook.fetchItemDetail(creds, product.supplierItemNo);
+      if (!live) continue;
+
+      const now = new Date().toISOString();
+      const updated: StoreProduct = structuredClone(product);
+      updated.supplyPriceKrw = live.supplyPriceKrw;
+      updated.supplierShippingFeeKrw = live.supplierShippingFeeKrw;
+      updated.stockQty = live.stockQty;
+      updated.lastSyncedAt = now;
+      updated.updatedAt = now;
+      updated.options = live.options.map((o) => ({
+        optionCode: o.optionCode,
+        optionName: o.optionName,
+        supplyDeltaKrw: o.priceDeltaKrw,
+        sellingDeltaKrw: Math.round((o.priceDeltaKrw * 1.45) / 100) * 100,
+        stockQty: o.stockQty,
+        active: o.active && o.stockQty > 0,
+      }));
+
+      // 1. REAL-TIME STOCK KILL-SWITCH across ALL 7 channels!
+      if (live.stockQty <= 0) {
+        if (updated.status !== 'OUT_OF_STOCK') {
+          updated.status = 'OUT_OF_STOCK';
+          updated.statusReason = '실시간 재고 감시: 공급사 품절 감지 → 7대 판매 채널 즉시 판매중지';
+          updated.channelPlans = updated.channelPlans.map((cp) => ({
+            ...cp,
+            status: 'OUT_OF_STOCK',
+          }));
+          outOfStockCount += 1;
+          this.emitEvent(
+            'P2_MARGIN_GUARD',
+            'WARN',
+            `[실시간 품절 차단] ${updated.catalogCode} ${updated.title}`,
+            '공급사 재고 0개 감지. 품절취소 CS와 쿠팡 셀러점수 하락을 막기 위해 7대 채널을 즉시 품절 전환했습니다.',
+            'PRODUCT',
+            updated.id,
+          );
+        }
+        this.db.upsertProduct(updated);
+        continue;
+      }
+
+      // 2. Recalculate current margin with live wholesale price & shipping
+      const currentMargin = calculateMarginBreakdown({
+        sellingPriceKrw: updated.sellingPriceKrw,
+        customerShippingFeeKrw: updated.customerShippingFeeKrw,
+        supplyPriceKrw: live.supplyPriceKrw,
+        supplierShippingFeeKrw: live.supplierShippingFeeKrw,
+        marketReferencePriceKrw: live.marketReferencePriceKrw,
+        taxInvoiceAvailable: live.taxInvoiceAvailable,
+        categoryName: live.categoryName,
+        salesChannel: 'OWN_MALL',
+        policy,
+      });
+
+      const refreshedPlans = buildChannelListingPlans(live, policy, true, {
+        coupangOutboundCode: cfg.coupangOutboundCode,
+        coupangReturnCenterCode: cfg.coupangReturnCenterCode,
+      });
+      updated.channelPlans = refreshedPlans;
+
+      if (!currentMargin.isAboveHardFloor) {
+        // Attempt auto-repricing within market competitiveness limit
+        const solved = solveBestShippingAndPrice({
+          supplyPriceKrw: live.supplyPriceKrw,
+          supplierShippingFeeKrw: live.supplierShippingFeeKrw,
+          marketReferencePriceKrw: live.marketReferencePriceKrw,
+          taxInvoiceAvailable: live.taxInvoiceAvailable,
+          categoryName: live.categoryName,
+          salesChannel: 'OWN_MALL',
+          policy,
+        });
+
+        if (policy.autoRepriceEnabled && solved.margin.isMarginSafe) {
+          const oldPrice = updated.sellingPriceKrw;
+          updated.sellingPriceKrw = solved.sellingPriceKrw;
+          updated.customerShippingFeeKrw = solved.customerShippingFeeKrw;
+          updated.netProfitKrw = solved.margin.netProfitKrw;
+          updated.netMarginRate = solved.margin.netMarginRate;
+          updated.status = 'PUBLISHED';
+          updated.statusReason = `원가 변동 자동 재가격(${oldPrice.toLocaleString()}원 → ${solved.sellingPriceKrw.toLocaleString()}원, 순마진 ${(solved.margin.netMarginRate * 100).toFixed(1)}%)`;
+          repricedCount += 1;
+          this.emitEvent(
+            'P2_MARGIN_GUARD',
+            'INFO',
+            `[마진 자동 방어 재가격] ${updated.catalogCode}`,
+            `공급원가 변동 감지. 시장가 한도 내에서 ${oldPrice.toLocaleString()}원 → ${solved.sellingPriceKrw.toLocaleString()}원으로 자동 인상해 순마진 ${(solved.margin.netMarginRate * 100).toFixed(1)}%를 방어했습니다.`,
+            'PRODUCT',
+            updated.id,
+          );
+        } else if (policy.autoPauseOnMarginBreach) {
+          updated.netProfitKrw = currentMargin.netProfitKrw;
+          updated.netMarginRate = currentMargin.netMarginRate;
+          updated.marginBreachCount += 1;
+          updated.status = 'PAUSED_MARGIN_BREACH';
+          updated.statusReason = `마진 방어선 붕괴 자동 중지: ${solved.margin.breachReason ?? currentMargin.breachReason ?? '최소 순마진 미달'}`;
+          updated.channelPlans = refreshedPlans.map((cp) => ({
+            ...cp,
+            status: 'BLOCKED_MARGIN',
+          }));
+          pausedMarginCount += 1;
+          this.emitEvent(
+            'P2_MARGIN_GUARD',
+            'CRITICAL',
+            `[역마진 서킷브레이커 발동] ${updated.catalogCode} 판매 자동 중지`,
+            `공급원가 상승(${live.supplyPriceKrw.toLocaleString()}원)으로 목표 마진과 시중가 한도를 동시 충족 불가. 7대 채널 판매를 즉시 중지했습니다.`,
+            'PRODUCT',
+            updated.id,
+          );
+        }
+      } else {
+        updated.netProfitKrw = currentMargin.netProfitKrw;
+        updated.netMarginRate = currentMargin.netMarginRate;
+        if (updated.status === 'OUT_OF_STOCK' && live.stockQty >= policy.minStockThreshold) {
+          updated.status = 'PUBLISHED';
+          updated.statusReason = `재입고 자동 복구 (재고 ${live.stockQty}개, 순마진 ${(currentMargin.netMarginRate * 100).toFixed(1)}%)`;
+          restockedCount += 1;
+          this.emitEvent(
+            'P2_MARGIN_GUARD',
+            'SUCCESS',
+            `[재입고 자동 복구] ${updated.catalogCode} 판매 재개`,
+            `공급사 재고 ${live.stockQty}개 확인 및 마진 정상 검증 완료. 전 채널 판매를 자동 재개했습니다.`,
+            'PRODUCT',
+            updated.id,
+          );
+        }
+      }
+
+      this.db.upsertProduct(updated);
+    }
+
+    return {
+      checkedCount,
+      repricedCount,
+      pausedMarginCount,
+      outOfStockCount,
+      restockedCount,
+    };
+  }
+
+  // =========================================================================
+  // P3 + P12: Order Placement -> Live Margin & Stock Re-Check -> Supplier Dispatch
+  //           -> Phantom Stockout Auto-Recovery (0 KRW Free Refund + Supplier Penalty)
+  // =========================================================================
+  public async createOrderAndAutoDispatch(input: {
+    idempotencyKey?: string;
+    salesChannel?: SalesChannel;
+    customerName: string;
+    customerPhone: string;
+    customerEmail: string;
+    postalCode: string;
+    address: string;
+    addressDetail: string;
+    deliveryMemo: string;
+    items: Array<{ productId: string; optionCode: string; quantity: number }>;
+  }): Promise<{ order: OrderRecord; phantomStockoutClaim?: ClaimRecord }> {
+    const idempotencyKey =
+      input.idempotencyKey?.trim() ||
+      `ord_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+    const duplicate = this.db.getOrderByIdempotencyKey(idempotencyKey);
+    if (duplicate) {
+      return { order: duplicate };
+    }
+
+    const policy = this.db.getMarginPolicy();
+    const channel: SalesChannel = input.salesChannel ?? 'OWN_MALL';
+    const orderId = uuid('ord');
+    const orderNumber = `MS-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+
+    const orderItems: OrderItem[] = [];
+    let itemsSubtotalKrw = 0;
+    let supplySubtotalKrw = 0;
+    let supplierShippingFeeKrw = 0;
+    let firstCategory = '주방·생활용품';
+    let allTaxInvoice = true;
+    const seenSuppliers = new Set<string>();
+
+    for (const reqItem of input.items) {
+      const product = this.db.getProductById(reqItem.productId);
+      if (!product) {
+        throw new Error(`상품을 찾을 수 없습니다: ${reqItem.productId}`);
+      }
+      if (product.status !== 'PUBLISHED') {
+        throw new Error(`현재 판매 중이 아닌 상품입니다: ${product.title} (${product.status})`);
+      }
+      const opt = product.options.find((o) => o.optionCode === reqItem.optionCode);
+      if (!opt || !opt.active || opt.stockQty < reqItem.quantity) {
+        throw new Error(`선택한 옵션의 재고가 부족합니다: ${product.title}`);
+      }
+
+      const channelPlan = product.channelPlans.find((c) => c.channel === channel);
+      const baseSelling = channelPlan?.recommendedSellingPriceKrw ?? product.sellingPriceKrw;
+      const unitSellingPriceKrw = baseSelling + opt.sellingDeltaKrw;
+      const unitSupplyPriceKrw = product.supplyPriceKrw + opt.supplyDeltaKrw;
+
+      const lineRevenueKrw = unitSellingPriceKrw * reqItem.quantity;
+      const lineSupplyCostKrw = unitSupplyPriceKrw * reqItem.quantity;
+
+      itemsSubtotalKrw += lineRevenueKrw;
+      supplySubtotalKrw += lineSupplyCostKrw;
+      firstCategory = product.categoryName;
+      if (!product.taxInvoiceAvailable) {
+        allTaxInvoice = false;
+      }
+
+      if (!product.canMergeShipping || !seenSuppliers.has(product.supplierId)) {
+        supplierShippingFeeKrw += product.supplierShippingFeeKrw;
+        seenSuppliers.add(product.supplierId);
+      }
+
+      orderItems.push({
+        id: uuid('oit'),
+        orderId,
+        productId: product.id,
+        supplierItemNo: product.supplierItemNo,
+        productTitle: product.title,
+        optionCode: opt.optionCode,
+        optionName: opt.optionName,
+        quantity: reqItem.quantity,
+        unitSellingPriceKrw,
+        unitSupplyPriceKrw,
+        lineRevenueKrw,
+        lineSupplyCostKrw,
+        thumbnailUrl: product.thumbnailUrl,
+      });
+    }
+
+    const isRemoteArea = isRemotePostalCode(input.postalCode);
+    const customerShippingFeeKrw =
+      itemsSubtotalKrw >= policy.freeShippingThresholdKrw ? 0 : policy.customerShippingFeeKrw;
+    const remoteAreaSurchargeKrw = isRemoteArea ? policy.remoteAreaSurchargeKrw : 0;
+    const totalPaidKrw = itemsSubtotalKrw + customerShippingFeeKrw + remoteAreaSurchargeKrw;
+
+    const marginCheck = calculateMarginBreakdown({
+      sellingPriceKrw: itemsSubtotalKrw,
+      customerShippingFeeKrw: customerShippingFeeKrw + remoteAreaSurchargeKrw,
+      supplyPriceKrw: supplySubtotalKrw,
+      supplierShippingFeeKrw: supplierShippingFeeKrw + remoteAreaSurchargeKrw,
+      marketReferencePriceKrw: itemsSubtotalKrw,
+      taxInvoiceAvailable: allTaxInvoice,
+      categoryName: firstCategory,
+      salesChannel: channel,
+      policy,
+    });
+
+    const now = new Date();
+    const slaDeadline = new Date(
+      now.getTime() + CHANNEL_FEE_PROFILES[channel].dispatchSlaBusinessDays * 24 * 60 * 60 * 1000,
+    ).toISOString();
+
+    const order: OrderRecord = {
+      id: orderId,
+      orderNumber,
+      salesChannel: channel,
+      idempotencyKey,
+      status: 'PAID',
+      customerName: input.customerName,
+      customerPhone: input.customerPhone,
+      customerEmail: input.customerEmail,
+      postalCode: input.postalCode,
+      address: input.address,
+      addressDetail: input.addressDetail,
+      deliveryMemo: input.deliveryMemo,
+      isRemoteArea,
+      itemsSubtotalKrw,
+      customerShippingFeeKrw,
+      remoteAreaSurchargeKrw,
+      totalPaidKrw,
+      supplySubtotalKrw,
+      supplierShippingFeeKrw,
+      estimatedPgFeeKrw: marginCheck.pgFeeKrw,
+      estimatedChannelFeeKrw: marginCheck.channelFeeKrw + marginCheck.shippingCommissionFeeKrw,
+      estimatedVatPayableKrw: marginCheck.vatPayableKrw,
+      estimatedNetProfitKrw: marginCheck.netProfitKrw,
+      estimatedNetMarginRate: marginCheck.netMarginRate,
+      supplierOrderNo: null,
+      externalChannelOrderNo: channel === 'OWN_MALL' ? null : `${channel.slice(0, 3)}-${Date.now().toString().slice(-8)}`,
+      courierName: null,
+      trackingNumber: null,
+      slaDispatchDeadlineAt: slaDeadline,
+      dispatchedAt: null,
+      shippedAt: null,
+      deliveredAt: null,
+      confirmedAt: null,
+      delayAlertSent: false,
+      notes: isRemoteArea ? '도서산간 자동 감지 및 추가배송비 반영' : '',
+      items: orderItems,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+
+    this.db.saveOrder(order);
+
+    // Record initial SALE ledger entry
+    this.db.insertLedgerEntry({
+      id: uuid('ldg'),
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      salesChannel: order.salesChannel,
+      entryType: 'SALE',
+      grossRevenueKrw: order.totalPaidKrw,
+      supplyCostKrw: order.supplySubtotalKrw,
+      shippingCostKrw: order.supplierShippingFeeKrw + (order.isRemoteArea ? order.remoteAreaSurchargeKrw : 0),
+      pgFeeKrw: order.estimatedPgFeeKrw,
+      channelFeeKrw: order.estimatedChannelFeeKrw,
+      vatPayableKrw: order.estimatedVatPayableKrw,
+      claimLossKrw: 0,
+      netProfitKrw: order.estimatedNetProfitKrw,
+      taxInvoiceStatus: allTaxInvoice ? 'ISSUED' : 'PENDING',
+      settled: false,
+      memo: `[${CHANNEL_FEE_PROFILES[channel].label}] 고객 결제 완료`,
+      createdAt: now.toISOString(),
+    });
+
+    if (policy.autoDispatchOrders) {
+      return this.dispatchOrderToSupplier(order.id);
+    }
+
+    return { order };
+  }
+
+  public async dispatchOrderToSupplier(
+    orderId: string,
+  ): Promise<{ order: OrderRecord; phantomStockoutClaim?: ClaimRecord }> {
+    const order = this.db.getOrderById(orderId);
+    if (!order) {
+      throw new Error(`주문을 찾을 수 없습니다: ${orderId}`);
+    }
+    if (order.status !== 'PAID' && order.status !== 'AWAITING_EMONEY' && order.status !== 'MARGIN_HOLD') {
+      return { order };
+    }
+
+    const policy = this.db.getMarginPolicy();
+    const cfg = this.db.getIntegrationConfig();
+    const creds = this.getDomeggookCredentials();
+
+    // Pre-dispatch live supplier inventory & supply cost re-verification!
+    let liveSupplySum = 0;
+    let liveShipSum = 0;
+    for (const line of order.items) {
+      const liveItem = await this.domeggook.fetchItemDetail(creds, line.supplierItemNo);
+      const isPhantom = this.domeggook.isPhantomStockoutArmed(line.supplierItemNo);
+      const liveOpt = liveItem?.options.find((o) => o.optionCode === line.optionCode);
+
+      if (isPhantom || !liveItem || liveItem.stockQty < line.quantity || (liveOpt && liveOpt.stockQty < line.quantity)) {
+        // P12: SUPPLIER PHANTOM STOCKOUT DETECTED!
+        // Online stock showed available, but supplier warehouse actually out of stock!
+        // Immediately kill-switch all 7 channels + 0 KRW free refund + apology CS + supplier penalty!
+        const product = this.db.getProductById(line.productId);
+        if (product) {
+          const source = product.supplierSource;
+          this.phantomIncidentsBySource.set(source, (this.phantomIncidentsBySource.get(source) ?? 0) + 1);
+          product.status = 'OUT_OF_STOCK';
+          product.stockQty = 0;
+          product.statusReason = '업체측 유령재고(재고관리 오류) 감지 → 전 7개 채널 즉시 품절 차단 및 고객 0원 무료환불 실행';
+          product.channelPlans = product.channelPlans.map((cp) => ({ ...cp, status: 'OUT_OF_STOCK' }));
+          product.updatedAt = new Date().toISOString();
+          this.db.upsertProduct(product);
+        }
+
+        const claim = await this.submitCustomerClaim({
+          orderNumber: order.orderNumber,
+          customerPhone: order.customerPhone,
+          type: 'CANCEL',
+          reason: 'SUPPLIER_STOCKOUT_ERROR',
+          customerDetail: `[자동감지] 온라인 재고는 정상이었으나 공급사(${line.supplierItemNo}) 실재고 부족(유령재고)으로 발주 불가. 고객 부담 0원 전액 즉시 무료환불 집행.`,
+        });
+
+        await this.submitCsTicket({
+          orderNumber: order.orderNumber,
+          productId: line.productId,
+          customerName: order.customerName,
+          customerEmail: order.customerEmail,
+          subject: `[자동 안내] 주문 ${order.orderNumber} 공급사 재고 오류로 인한 무료 전액 환불 완료`,
+          message: `공급사 측 실재고 관리 오류로 출고가 지연될 수 있어 고객 보호 원칙에 따라 배송비 포함 결제 전액(${order.totalPaidKrw.toLocaleString()}원)을 수수료 0원으로 즉시 무료 환불 완료했습니다.`,
+        });
+
+        this.emitEvent(
+          'P3_AUTO_DISPATCH',
+          'CRITICAL',
+          `[유령재고 감지·무료환불 자동집행] ${order.orderNumber}`,
+          `공급사 재고관리 오류(${line.supplierItemNo}) 포착. 전 7개 채널 즉시 품절 차단, 고객 0원 전액 환불(${order.totalPaidKrw.toLocaleString()}원) 및 공급사 유령재고 페널티를 자동 반영했습니다.`,
+          'ORDER',
+          order.id,
+        );
+
+        const refreshed = this.db.getOrderById(order.id)!;
+        return { order: refreshed, phantomStockoutClaim: claim };
+      }
+
+      liveSupplySum += (liveItem.supplyPriceKrw + (liveOpt?.priceDeltaKrw ?? 0)) * line.quantity;
+      liveShipSum = Math.max(liveShipSum, liveItem.supplierShippingFeeKrw);
+    }
+
+    // Re-verify hard floor margin before dispatching!
+    const liveMargin = calculateMarginBreakdown({
+      sellingPriceKrw: order.itemsSubtotalKrw,
+      customerShippingFeeKrw: order.customerShippingFeeKrw + order.remoteAreaSurchargeKrw,
+      supplyPriceKrw: liveSupplySum,
+      supplierShippingFeeKrw: liveShipSum + order.remoteAreaSurchargeKrw,
+      marketReferencePriceKrw: order.itemsSubtotalKrw,
+      taxInvoiceAvailable: true,
+      salesChannel: order.salesChannel,
+      policy,
+    });
+
+    if (!liveMargin.isAboveHardFloor) {
+      order.status = 'MARGIN_HOLD';
+      order.notes = `발주 직전 실시간 원가 급등으로 역마진 차단 보류 (${liveMargin.breachReason ?? '최소 마진 미달'})`;
+      order.updatedAt = new Date().toISOString();
+      this.db.saveOrder(order);
+      this.emitEvent(
+        'P3_AUTO_DISPATCH',
+        'CRITICAL',
+        `[발주 직전 역마진 차단] ${order.orderNumber}`,
+        `실시간 도매가 변동으로 순마진이 ${(liveMargin.netMarginRate * 100).toFixed(1)}%로 하락하여 자동 발주를 보류(MARGIN_HOLD)했습니다.`,
+        'ORDER',
+        order.id,
+      );
+      return { order };
+    }
+
+    // Check Domeggook e-money balance
+    const requiredEmoney =
+      order.supplySubtotalKrw +
+      order.supplierShippingFeeKrw +
+      (order.isRemoteArea ? order.remoteAreaSurchargeKrw : 0);
+
+    if (cfg.emoneyBalanceKrw < requiredEmoney) {
+      order.status = 'AWAITING_EMONEY';
+      order.notes = `도매꾹 예치금 부족(필요 ${requiredEmoney.toLocaleString()}원 / 잔액 ${cfg.emoneyBalanceKrw.toLocaleString()}원)`;
+      order.updatedAt = new Date().toISOString();
+      this.db.saveOrder(order);
+      this.emitEvent(
+        'P3_AUTO_DISPATCH',
+        'CRITICAL',
+        `[예치금 부족 발주 대기] ${order.orderNumber}`,
+        `필요 예치금 ${requiredEmoney.toLocaleString()}원 대비 현재 잔액 ${cfg.emoneyBalanceKrw.toLocaleString()}원. 충전 시 즉시 자동 발주 재개됩니다.`,
+        'ORDER',
+        order.id,
+      );
+      return { order };
+    }
+
+    // Execute idempotent supplier dispatch!
+    const dispatchResult = await this.domeggook.placeConsignmentOrder(creds, {
+      idempotencyKey: `dispatch_${order.idempotencyKey}`,
+      order,
+    });
+
+    if (!dispatchResult.alreadyDispatched) {
+      cfg.emoneyBalanceKrw = Math.max(0, cfg.emoneyBalanceKrw - dispatchResult.chargedEmoneyKrw);
+      this.db.saveIntegrationConfig(cfg);
+
+      if (cfg.emoneyBalanceKrw < policy.minEmoneyBalanceKrw) {
+        this.emitEvent(
+          'P3_AUTO_DISPATCH',
+          'WARN',
+          '도매꾹 e-money 안전잔고 하회 경보',
+          `현재 예치금 ${cfg.emoneyBalanceKrw.toLocaleString()}원이 최소 안전기준(${policy.minEmoneyBalanceKrw.toLocaleString()}원) 미만입니다.`,
+        );
+      }
+
+      for (const line of order.items) {
+        const prd = this.db.getProductById(line.productId);
+        if (prd) {
+          prd.salesCount += line.quantity;
+          prd.stockQty = Math.max(0, prd.stockQty - line.quantity);
+          prd.options = prd.options.map((o) =>
+            o.optionCode === line.optionCode
+              ? { ...o, stockQty: Math.max(0, o.stockQty - line.quantity) }
+              : o,
+          );
+          prd.updatedAt = new Date().toISOString();
+          this.db.upsertProduct(prd);
+        }
+      }
+    }
+
+    order.status = 'SUPPLIER_ORDERED';
+    order.supplierOrderNo = dispatchResult.supplierOrderNo;
+    order.dispatchedAt = new Date().toISOString();
+    order.updatedAt = new Date().toISOString();
+    order.notes = `공급사 자동발주 완료 (${dispatchResult.supplierOrderNo}, 예치금 ${dispatchResult.chargedEmoneyKrw.toLocaleString()}원 차감)`;
+    this.db.saveOrder(order);
+
+    this.emitEvent(
+      'P3_AUTO_DISPATCH',
+      'SUCCESS',
+      `[자동 발주 완료] ${order.orderNumber} → ${dispatchResult.supplierOrderNo}`,
+      `마진 재검증 통과(순이익 ${order.estimatedNetProfitKrw.toLocaleString()}원). 예치금 잔액 ${cfg.emoneyBalanceKrw.toLocaleString()}원.`,
+      'ORDER',
+      order.id,
+    );
+
+    return { order };
+  }
+
+  // =========================================================================
+  // P4 + P5: Tracking Polling, SLA Delay Guard & Auto Purchase Confirmation
+  // =========================================================================
+  public async runTrackingAndFulfillmentSync(forceConfirmDelivered = false): Promise<{
+    dispatchedRetried: number;
+    shippedCount: number;
+    deliveredCount: number;
+    confirmedCount: number;
+    delayAlertsCount: number;
+  }> {
+    const creds = this.getDomeggookCredentials();
+    const orders = this.db.listOrders();
+    let dispatchedRetried = 0;
+    let shippedCount = 0;
+    let deliveredCount = 0;
+    let confirmedCount = 0;
+    let delayAlertsCount = 0;
+
+    for (const order of orders) {
+      if (order.status === 'AWAITING_EMONEY' || order.status === 'PAID') {
+        const res = await this.dispatchOrderToSupplier(order.id);
+        if (res.order.status === 'SUPPLIER_ORDERED') {
+          dispatchedRetried += 1;
+        }
+        continue;
+      }
+
+      if ((order.status === 'SUPPLIER_ORDERED' || order.status === 'SHIPPED') && order.supplierOrderNo) {
+        const track = await this.domeggook.pollOrderTracking(creds, order.supplierOrderNo, true);
+        const now = new Date().toISOString();
+
+        if (track.status === 'SHIPPED' && order.status === 'SUPPLIER_ORDERED' && track.trackingNumber) {
+          order.status = 'SHIPPED';
+          order.courierName = track.courierName;
+          order.trackingNumber = track.trackingNumber;
+          order.shippedAt = now;
+          order.updatedAt = now;
+          this.db.saveOrder(order);
+          shippedCount += 1;
+          this.emitEvent(
+            'P4_TRACKING_SYNC',
+            'SUCCESS',
+            `[송장 자동 수집·전송] ${order.orderNumber}`,
+            `${track.courierName} ${track.trackingNumber} 확보 완료. 고객 및 판매 채널에 송장을 자동 반영했습니다.`,
+            'ORDER',
+            order.id,
+          );
+        } else if (track.status === 'DELIVERED') {
+          order.status = 'DELIVERED';
+          order.courierName = track.courierName ?? order.courierName;
+          order.trackingNumber = track.trackingNumber ?? order.trackingNumber;
+          order.deliveredAt = now;
+          order.updatedAt = now;
+          this.db.saveOrder(order);
+          deliveredCount += 1;
+          this.emitEvent(
+            'P4_TRACKING_SYNC',
+            'INFO',
+            `[배송 완료 감지] ${order.orderNumber}`,
+            '택배 배송 완료 확인. 7일 무클레임 시 자동 구매확정 및 정산 원장에 확정 반영됩니다.',
+            'ORDER',
+            order.id,
+          );
+        } else if (
+          order.status === 'SUPPLIER_ORDERED' &&
+          !order.delayAlertSent &&
+          new Date(now).getTime() > new Date(order.slaDispatchDeadlineAt).getTime()
+        ) {
+          order.delayAlertSent = true;
+          order.updatedAt = now;
+          this.db.saveOrder(order);
+          delayAlertsCount += 1;
+          this.emitEvent(
+            'P4_TRACKING_SYNC',
+            'WARN',
+            `[SLA 출고 지연 경보] ${order.orderNumber}`,
+            '약속 출고 기한 초과 미송장 감지. 공급사 자동 독촉 및 고객 지연 안내를 발송했습니다.',
+            'ORDER',
+            order.id,
+          );
+        }
+      }
+
+      if (order.status === 'DELIVERED' && order.deliveredAt) {
+        const elapsedMs = Date.now() - new Date(order.deliveredAt).getTime();
+        const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+        if (forceConfirmDelivered || elapsedMs >= sevenDaysMs) {
+          order.status = 'PURCHASE_CONFIRMED';
+          order.confirmedAt = new Date().toISOString();
+          order.updatedAt = order.confirmedAt;
+          this.db.saveOrder(order);
+          this.db.markLedgerSettledForOrder(order.id);
+          confirmedCount += 1;
+          this.emitEvent(
+            'P5_AUTO_CONFIRM',
+            'SUCCESS',
+            `[자동 구매확정·정산 완료] ${order.orderNumber}`,
+            `확정 순이익 ${order.estimatedNetProfitKrw.toLocaleString()}원이 정산 완료 원장에 반영되었습니다.`,
+            'ORDER',
+            order.id,
+          );
+        }
+      }
+    }
+
+    return {
+      dispatchedRetried,
+      shippedCount,
+      deliveredCount,
+      confirmedCount,
+      delayAlertsCount,
+    };
+  }
+
+  // =========================================================================
+  // P6 + P7: Autonomous Cancel / Return / Exchange & Free Return on Supplier Error
+  // =========================================================================
+  public async submitCustomerClaim(input: {
+    orderNumber: string;
+    customerPhone: string;
+    type: ClaimType;
+    reason: ClaimReason;
+    customerDetail: string;
+  }): Promise<ClaimRecord> {
+    const order = this.db.getOrderByNumber(input.orderNumber);
+    if (!order) {
+      throw new Error(`주문번호를 찾을 수 없습니다: ${input.orderNumber}`);
+    }
+    const cleanInputPhone = input.customerPhone.replace(/\D/g, '');
+    const cleanOrderPhone = order.customerPhone.replace(/\D/g, '');
+    if (cleanInputPhone !== cleanOrderPhone) {
+      throw new Error('주문자 연락처가 일치하지 않습니다.');
+    }
+
+    const firstItem = order.items[0];
+    const prd = firstItem ? this.db.getProductById(firstItem.productId) : null;
+    const roundTripReturnShippingKrw = (prd?.returnShippingFeeKrw ?? 3000) * 2;
+
+    const resolution = resolveClaimAutomatically({
+      order,
+      requestedType: input.type,
+      reason: input.reason,
+      roundTripReturnShippingKrw,
+    });
+
+    if (resolution.effectiveType === 'CANCEL' && order.supplierOrderNo) {
+      await this.domeggook.cancelSupplierOrder(order.supplierOrderNo);
+      const cfg = this.db.getIntegrationConfig();
+      cfg.emoneyBalanceKrw += order.supplySubtotalKrw + order.supplierShippingFeeKrw;
+      this.db.saveIntegrationConfig(cfg);
+    }
+
+    let supplierClaimRef: string | null = null;
+    if (resolution.fault === 'SUPPLIER') {
+      const supRes = await this.domeggook.submitSupplierClaim({
+        supplierOrderNo: order.supplierOrderNo,
+        reason: input.reason,
+        detail: input.customerDetail,
+      });
+      supplierClaimRef = supRes.supplierClaimRef;
+    }
+
+    const now = new Date().toISOString();
+    const claim: ClaimRecord = {
+      id: uuid('clm'),
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      type: resolution.effectiveType,
+      reason: input.reason,
+      fault: resolution.fault,
+      status: resolution.effectiveType === 'CANCEL' ? 'COMPLETED' : 'AUTO_APPROVED',
+      customerDetail: input.customerDetail,
+      deductedShippingFeeKrw: resolution.deductedShippingFeeKrw,
+      refundAmountKrw: resolution.refundAmountKrw,
+      supplierLossKrw: resolution.supplierLossKrw,
+      supplierClaimRef,
+      replacementOrderId: null,
+      resolutionNote: resolution.autoActionSummary,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.db.saveClaim(claim);
+
+    if (canTransitionOrder(order.status, resolution.nextOrderStatus)) {
+      order.status = resolution.nextOrderStatus;
+      order.updatedAt = now;
+      order.notes = resolution.autoActionSummary;
+      this.db.saveOrder(order);
+    }
+
+    // Update product return counters & supplier penalty on return/defect/stockout error
+    if (prd) {
+      prd.returnCount += 1;
+      if (input.reason === 'SUPPLIER_STOCKOUT_ERROR') {
+        const src = prd.supplierSource;
+        this.phantomIncidentsBySource.set(src, (this.phantomIncidentsBySource.get(src) ?? 0) + 1);
+      }
+      prd.updatedAt = now;
+      this.db.upsertProduct(prd);
+    }
+
+    // Record exact financial adjustment in accounting ledger
+    this.db.insertLedgerEntry({
+      id: uuid('ldg'),
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      salesChannel: order.salesChannel,
+      entryType: 'CLAIM_ADJUSTMENT',
+      grossRevenueKrw: -resolution.refundAmountKrw,
+      supplyCostKrw: resolution.effectiveType === 'CANCEL' ? -order.supplySubtotalKrw : 0,
+      shippingCostKrw: resolution.supplierLossKrw,
+      pgFeeKrw: 0,
+      channelFeeKrw: 0,
+      vatPayableKrw: -Math.round(resolution.refundAmountKrw / 11),
+      claimLossKrw: resolution.supplierLossKrw,
+      netProfitKrw: -(order.estimatedNetProfitKrw + resolution.supplierLossKrw),
+      taxInvoiceStatus: 'NOT_APPLICABLE',
+      settled: true,
+      memo: `[${resolution.effectiveType}/${resolution.fault}] ${resolution.autoActionSummary}`,
+      createdAt: now,
+    });
+
+    this.emitEvent(
+      resolution.effectiveType === 'CANCEL' ? 'P6_AUTO_CANCEL' : 'P7_AUTO_CLAIM',
+      resolution.fault === 'SUPPLIER' ? 'WARN' : 'INFO',
+      `[${resolution.effectiveType} 자동 처리] ${order.orderNumber} (${resolution.fault === 'SUPPLIER' ? '공급사 귀책·무료처리' : '고객 단순변심'})`,
+      resolution.autoActionSummary,
+      'CLAIM',
+      claim.id,
+    );
+
+    return claim;
+  }
+
+  // =========================================================================
+  // P8: Autonomous CS Classification & 24h SLA Auto-Responder
+  // =========================================================================
+  public async submitCsTicket(input: {
+    orderNumber?: string | null;
+    productId?: string | null;
+    customerName: string;
+    customerEmail: string;
+    subject: string;
+    message: string;
+  }): Promise<CsTicketRecord> {
+    const policy = this.db.getMarginPolicy();
+    const linkedOrder = input.orderNumber ? this.db.getOrderByNumber(input.orderNumber) : null;
+    const now = new Date();
+    const slaDeadline = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+
+    const drafted = classifyAndDraftCsReply({
+      subject: input.subject,
+      message: input.message,
+      order: linkedOrder,
+    });
+
+    const autoRespond = policy.autoRespondCs;
+    const ticket: CsTicketRecord = {
+      id: uuid('cs'),
+      orderNumber: input.orderNumber ?? null,
+      productId: input.productId ?? null,
+      customerName: input.customerName,
+      customerEmail: input.customerEmail,
+      category: drafted.category,
+      subject: input.subject,
+      message: input.message,
+      status: autoRespond
+        ? drafted.shouldEscalate
+          ? 'ESCALATED'
+          : 'AUTO_ANSWERED'
+        : 'OPEN',
+      autoReply: autoRespond ? drafted.replyText : null,
+      confidenceScore: drafted.confidenceScore,
+      slaDeadlineAt: slaDeadline,
+      respondedAt: autoRespond ? now.toISOString() : null,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+
+    this.db.saveCsTicket(ticket);
+
+    this.emitEvent(
+      'P8_AUTO_CS',
+      drafted.shouldEscalate ? 'WARN' : 'SUCCESS',
+      `[CS ${ticket.status === 'ESCALATED' ? '긴급 에스컬레이션' : '즉시 자동응답'}] ${ticket.category}`,
+      `문의 "${ticket.subject}"에 대해 24시간 SLA 내 1차 답변 완료 (신뢰도 ${Math.round(ticket.confidenceScore * 100)}%).`,
+      'CS',
+      ticket.id,
+    );
+
+    return ticket;
+  }
+
+  // =========================================================================
+  // P10: Low-Performer / High-Return Automatic Catalog Pruning
+  // =========================================================================
+  public runCatalogPruning(): { retiredCount: number } {
+    const policy = this.db.getMarginPolicy();
+    if (!policy.autoPruneLowPerformers) {
+      return { retiredCount: 0 };
+    }
+
+    const products = this.db.listProducts().filter((p) => p.status !== 'RETIRED');
+    let retiredCount = 0;
+
+    for (const product of products) {
+      const returnRate =
+        product.salesCount >= 5 ? product.returnCount / product.salesCount : 0;
+      const shouldRetire =
+        (product.salesCount >= 5 && returnRate > policy.maxReturnRateThreshold) ||
+        product.marginBreachCount >= 3;
+
+      if (shouldRetire) {
+        product.status = 'RETIRED';
+        product.statusReason =
+          product.marginBreachCount >= 3
+            ? `마진 방어선 반복 위반(${product.marginBreachCount}회)으로 자동 도태`
+            : `반품률(${(returnRate * 100).toFixed(1)}%) 임계치(${(policy.maxReturnRateThreshold * 100).toFixed(1)}%) 초과로 자동 도태`;
+        product.channelPlans = product.channelPlans.map((cp) => ({ ...cp, status: 'PAUSED' }));
+        product.updatedAt = new Date().toISOString();
+        this.db.upsertProduct(product);
+        retiredCount += 1;
+
+        this.emitEvent(
+          'P10_CATALOG_PRUNE',
+          'WARN',
+          `[저성과 상품 자동 도태] ${product.catalogCode} ${product.title}`,
+          product.statusReason,
+          'PRODUCT',
+          product.id,
+        );
+      }
+    }
+
+    return { retiredCount };
+  }
+
+  // =========================================================================
+  // P11: Multi-Channel Payload Generation & Sync (Coupang WING + Naver SmartStore)
+  // =========================================================================
+  public async syncChannelPayloads(productId?: string): Promise<{
+    syncedCount: number;
+    blockedCount: number;
+    results: Array<{
+      productId: string;
+      catalogCode: string;
+      title: string;
+      coupang: { synced: boolean; externalProductId: string | null; message: string; payload: Record<string, unknown> };
+      naver: { synced: boolean; externalProductId: string | null; message: string; payload: Record<string, unknown> };
+    }>;
+  }> {
+    const products = productId
+      ? ([this.db.getProductById(productId)].filter(Boolean) as StoreProduct[])
+      : this.db.listProducts({ status: 'PUBLISHED' });
+
+    const wingCreds = this.getCoupangCredentials();
+    const naverCreds = this.getNaverCredentials();
+
+    let syncedCount = 0;
+    let blockedCount = 0;
+    const results: Array<{
+      productId: string;
+      catalogCode: string;
+      title: string;
+      coupang: { synced: boolean; externalProductId: string | null; message: string; payload: Record<string, unknown> };
+      naver: { synced: boolean; externalProductId: string | null; message: string; payload: Record<string, unknown> };
+    }> = [];
+
+    for (const product of products) {
+      const wingPlan = product.channelPlans.find((c) => c.channel === 'COUPANG_WING');
+      const naverPlan = product.channelPlans.find((c) => c.channel === 'NAVER_SMARTSTORE');
+      if (!wingPlan || !naverPlan) continue;
+
+      const wingRes = await this.channels.syncCoupangWingProduct(product, wingPlan, wingCreds);
+      const naverRes = await this.channels.syncNaverSmartStoreProduct(product, naverPlan, naverCreds);
+
+      if (wingRes.synced) syncedCount += 1;
+      else blockedCount += 1;
+      if (naverRes.synced) syncedCount += 1;
+      else blockedCount += 1;
+
+      results.push({
+        productId: product.id,
+        catalogCode: product.catalogCode,
+        title: product.title,
+        coupang: wingRes,
+        naver: naverRes,
+      });
+    }
+
+    this.emitEvent(
+      'P11_CHANNEL_SYNC',
+      'SUCCESS',
+      `멀티채널 등록 동기화 완료 (성공 ${syncedCount}건 / 규정차단 ${blockedCount}건)`,
+      '쿠팡 윙(HMAC-SHA256 규격) 및 네이버 스마트스토어 상품 등록 페이로드 검증·동기화를 완료했습니다.',
+    );
+
+    return { syncedCount, blockedCount, results };
+  }
+
+  // =========================================================================
+  // P9: Full Dashboard Analytics, Seller Health Scorecard & VAT CSV Export
+  // =========================================================================
+  public getDashboardAnalytics(): {
+    kpi: {
+      publishedProducts: number;
+      totalProducts: number;
+      avgNetMarginRate: number;
+      avgNetProfitKrw: number;
+      totalOrders: number;
+      grossRevenueKrw: number;
+      realizedNetProfitKrw: number;
+      estimatedVatPayableKrw: number;
+      emoneyBalanceKrw: number;
+      openClaimsCount: number;
+      autoAnsweredCsRate: number;
+      blockedMarginProducts: number;
+      outOfStockProducts: number;
+    };
+    scorecard: SellerHealthScorecard;
+    channelSummary: Array<{
+      channel: SalesChannel;
+      label: string;
+      syncedProducts: number;
+      blockedProducts: number;
+      avgNetMarginRate: number;
+      avgNetProfitKrw: number;
+      settlementLockupDays: number;
+    }>;
+    categoryProfitability: Array<{
+      categoryName: string;
+      productCount: number;
+      avgMarginPercent: number;
+      avgProfitKrw: number;
+    }>;
+    suppliers: SupplierDirectoryEntry[];
+  } {
+    const products = this.db.listProducts();
+    const published = products.filter((p) => p.status === 'PUBLISHED');
+    const orders = this.db.listOrders();
+    const claims = this.db.listClaims();
+    const tickets = this.db.listCsTickets();
+    const ledger = this.db.listLedgerEntries(500);
+    const cfg = this.db.getIntegrationConfig();
+    const policy = this.db.getMarginPolicy();
+
+    const avgNetMarginRate =
+      published.length > 0
+        ? published.reduce((s, p) => s + p.netMarginRate, 0) / published.length
+        : 0;
+    const avgNetProfitKrw =
+      published.length > 0
+        ? Math.round(published.reduce((s, p) => s + p.netProfitKrw, 0) / published.length)
+        : 0;
+
+    const grossRevenueKrw = ledger.reduce((s, l) => s + l.grossRevenueKrw, 0);
+    const realizedNetProfitKrw = ledger.reduce((s, l) => s + l.netProfitKrw, 0);
+    const estimatedVatPayableKrw = Math.max(
+      0,
+      ledger.reduce((s, l) => s + l.vatPayableKrw, 0),
+    );
+
+    const answeredTickets = tickets.filter((t) => t.respondedAt !== null).length;
+    const autoAnsweredCsRate =
+      tickets.length > 0 ? answeredTickets / tickets.length : 1;
+
+    // Seller Health Scorecard (Coupang WING 3 KPIs + Manual Rule Compliance)
+    const delayedOrders = orders.filter((o) => o.delayAlertSent).length;
+    const onTimeDispatchRate =
+      orders.length > 0 ? Math.max(0, 1 - delayedOrders / orders.length) : 1;
+    const supplierFaultClaims = claims.filter((c) => c.fault === 'SUPPLIER').length;
+    const orderFulfillmentRate =
+      orders.length > 0 ? Math.max(0, 1 - supplierFaultClaims / orders.length) : 1;
+
+    const allChecks = published.flatMap((p) => p.channelPlans.flatMap((cp) => cp.manualChecks));
+    const passedChecks = allChecks.filter((c) => c.passed).length;
+    const manualRuleComplianceRate =
+      allChecks.length > 0 ? passedChecks / allChecks.length : 1;
+
+    const estimatedWingSellerScore = Math.round(
+      (onTimeDispatchRate * 0.4 + orderFulfillmentRate * 0.35 + autoAnsweredCsRate * 0.25) * 100,
+    );
+
+    const cashflowLockupKrw = ledger
+      .filter((l) => !l.settled && l.grossRevenueKrw > 0)
+      .reduce((s, l) => s + l.supplyCostKrw + l.shippingCostKrw, 0);
+
+    const emoneyCoverageRatio =
+      policy.minEmoneyBalanceKrw > 0
+        ? Number((cfg.emoneyBalanceKrw / policy.minEmoneyBalanceKrw).toFixed(2))
+        : 1;
+
+    const riskAlerts: string[] = [];
+    if (cfg.emoneyBalanceKrw < policy.minEmoneyBalanceKrw) {
+      riskAlerts.push(`도매꾹 e-money 잔액(${cfg.emoneyBalanceKrw.toLocaleString()}원) 안전기준 미달`);
+    }
+    if (products.some((p) => p.status === 'PAUSED_MARGIN_BREACH')) {
+      riskAlerts.push('원가 급등으로 역마진 자동 차단된 상품 존재');
+    }
+    if (products.some((p) => p.status === 'OUT_OF_STOCK')) {
+      riskAlerts.push('실시간 재고 감시로 품절 차단된 상품 존재');
+    }
+
+    // Channel summary across all 7 channels
+    const channelKeys = Object.keys(CHANNEL_FEE_PROFILES) as SalesChannel[];
+    const channelSummary = channelKeys.map((channel) => {
+      const plans = published
+        .map((p) => p.channelPlans.find((cp) => cp.channel === channel))
+        .filter((cp): cp is NonNullable<typeof cp> => Boolean(cp));
+      const synced = plans.filter((cp) => cp.status === 'SYNCED');
+      const blocked = plans.filter((cp) => cp.status !== 'SYNCED');
+      const profile = CHANNEL_FEE_PROFILES[channel];
+      return {
+        channel,
+        label: profile.label,
+        syncedProducts: synced.length,
+        blockedProducts: blocked.length,
+        avgNetMarginRate:
+          synced.length > 0
+            ? synced.reduce((s, c) => s + c.estimatedNetMarginRate, 0) / synced.length
+            : 0,
+        avgNetProfitKrw:
+          synced.length > 0
+            ? Math.round(synced.reduce((s, c) => s + c.estimatedNetProfitKrw, 0) / synced.length)
+            : 0,
+        settlementLockupDays:
+          profile.autoConfirmDaysAfterDelivery + profile.settlementDaysAfterConfirm,
+      };
+    });
+
+    // Category profitability
+    const byCat = new Map<string, StoreProduct[]>();
+    for (const p of published) {
+      const list = byCat.get(p.categoryName) ?? [];
+      list.push(p);
+      byCat.set(p.categoryName, list);
+    }
+    const categoryProfitability = Array.from(byCat.entries()).map(([categoryName, list]) => ({
+      categoryName,
+      productCount: list.length,
+      avgMarginPercent: Number(
+        ((list.reduce((s, p) => s + p.netMarginRate, 0) / list.length) * 100).toFixed(1),
+      ),
+      avgProfitKrw: Math.round(list.reduce((s, p) => s + p.netProfitKrw, 0) / list.length),
+    }));
+
+    return {
+      kpi: {
+        publishedProducts: published.length,
+        totalProducts: products.length,
+        avgNetMarginRate: Number(avgNetMarginRate.toFixed(4)),
+        avgNetProfitKrw,
+        totalOrders: orders.length,
+        grossRevenueKrw,
+        realizedNetProfitKrw,
+        estimatedVatPayableKrw,
+        emoneyBalanceKrw: cfg.emoneyBalanceKrw,
+        openClaimsCount: claims.filter((c) => c.status !== 'COMPLETED').length,
+        autoAnsweredCsRate: Number(autoAnsweredCsRate.toFixed(4)),
+        blockedMarginProducts: products.filter((p) => p.status === 'PAUSED_MARGIN_BREACH').length,
+        outOfStockProducts: products.filter((p) => p.status === 'OUT_OF_STOCK').length,
+      },
+      scorecard: {
+        onTimeDispatchRate: Number(onTimeDispatchRate.toFixed(4)),
+        orderFulfillmentRate: Number(orderFulfillmentRate.toFixed(4)),
+        csWithin24hRate: Number(autoAnsweredCsRate.toFixed(4)),
+        manualRuleComplianceRate: Number(manualRuleComplianceRate.toFixed(4)),
+        estimatedWingSellerScore,
+        cashflowLockupKrw,
+        emoneyCoverageRatio,
+        riskAlerts,
+      },
+      channelSummary,
+      categoryProfitability,
+      suppliers: this.getSupplierDirectory(),
+    };
+  }
+
+  public exportVatLedgerCsv(): string {
+    const entries = this.db.listLedgerEntries(1000);
+    const header = [
+      '발생일시',
+      '주문번호',
+      '판매채널',
+      '분개유형',
+      '매출액(원)',
+      '공급매입원가(원)',
+      '배송비원가(원)',
+      'PG수수료(원)',
+      '채널수수료(원)',
+      '예상부가세(원)',
+      '클레임손실(원)',
+      '실질순이익(원)',
+      '세금계산서상태',
+      '정산확정',
+      '적요',
+    ];
+    const rows = entries.map((e) =>
+      [
+        e.createdAt,
+        e.orderNumber,
+        e.salesChannel,
+        e.entryType,
+        e.grossRevenueKrw,
+        e.supplyCostKrw,
+        e.shippingCostKrw,
+        e.pgFeeKrw,
+        e.channelFeeKrw,
+        e.vatPayableKrw,
+        e.claimLossKrw,
+        e.netProfitKrw,
+        e.taxInvoiceStatus,
+        e.settled ? '확정' : '미정산',
+        `"${e.memo.replace(/"/g, '""')}"`,
+      ].join(','),
+    );
+    return `\uFEFF${header.join(',')}\n${rows.join('\n')}`;
+  }
+
+  public async runFullAutopilotCycle(): Promise<{
+    sync: Awaited<ReturnType<AutopilotService['runRealTimeInventoryAndMarginSync']>>;
+    fulfillment: Awaited<ReturnType<AutopilotService['runTrackingAndFulfillmentSync']>>;
+    pruning: ReturnType<AutopilotService['runCatalogPruning']>;
+  }> {
+    const sync = await this.runRealTimeInventoryAndMarginSync();
+    const fulfillment = await this.runTrackingAndFulfillmentSync(false);
+    const pruning = this.runCatalogPruning();
+    return { sync, fulfillment, pruning };
+  }
+
+  public startScheduler(): void {
+    this.stopScheduler();
+    const cfg = this.db.getIntegrationConfig();
+    if (!cfg.autopilotEnabled) {
+      return;
+    }
+    const intervalMs = Math.max(10_000, cfg.autopilotIntervalSec * 1000);
+    this.schedulerHandle = setInterval(() => {
+      void this.runFullAutopilotCycle().catch((err) => {
+        this.emitEvent(
+          'SYSTEM',
+          'CRITICAL',
+          '오토파일럿 주기 실행 오류',
+          err instanceof Error ? err.message : String(err),
+        );
+      });
+    }, intervalMs);
+    this.schedulerHandle.unref();
+  }
+
+  public stopScheduler(): void {
+    if (this.schedulerHandle) {
+      clearInterval(this.schedulerHandle);
+      this.schedulerHandle = null;
+    }
+  }
+}

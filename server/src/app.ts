@@ -1,0 +1,869 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import compression from 'compression';
+import cors from 'cors';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import rateLimit from 'express-rate-limit';
+import helmet from 'helmet';
+import {
+  CHANNEL_FEE_PROFILES,
+  CONSIGNMENT_EXCEPTION_PLAYBOOK,
+  SELLER_MANUAL_RULES,
+  calculateMarginBreakdown,
+  compareMultiChannelMargins,
+  createClaimSchema,
+  createCsTicketSchema,
+  createOrderSchema,
+  emoneyTopupSchema,
+  integrationConfigUpdateSchema,
+  marginPolicyPatchSchema,
+  marginSimulateSchema,
+  simulatorShockSchema,
+  solveBestShippingAndPrice,
+  sourcingRunSchema,
+  type SupplierSource,
+} from '../../shared/src/index.js';
+import { MarketplaceChannelAdapter } from './adapters/channelAdapters.js';
+import { DomeggookAdapter } from './adapters/domeggookAdapter.js';
+import { ResilientAdapterRegistry } from './adapters/resilientAdapterRegistry.js';
+import { ConsignmentDatabase } from './db/database.js';
+import { AutopilotService } from './services/autopilotService.js';
+import { renderProductSvg } from './services/productSvgGenerator.js';
+
+export interface AppRuntime {
+  app: express.Express;
+  db: ConsignmentDatabase;
+  domeggook: DomeggookAdapter;
+  channels: MarketplaceChannelAdapter;
+  registry: ResilientAdapterRegistry;
+  autopilot: AutopilotService;
+  adminApiKey: string;
+}
+
+function timingSafeCompare(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function createApp(options?: {
+  dbPath?: string;
+  adminApiKey?: string;
+  enableRateLimit?: boolean;
+}): AppRuntime {
+  const dbPath =
+    options?.dbPath ??
+    process.env.DATABASE_PATH ??
+    path.resolve(process.cwd(), 'data', 'consignment.db');
+  const adminApiKey =
+    options?.adminApiKey ??
+    process.env.ADMIN_API_KEY ??
+    'moaselect-admin-2026-local-key';
+
+  const db = new ConsignmentDatabase(dbPath);
+  const domeggook = new DomeggookAdapter();
+  const channels = new MarketplaceChannelAdapter();
+  const registry = new ResilientAdapterRegistry(db);
+  const autopilot = new AutopilotService(db, domeggook, channels);
+
+  const allowedOrigins = (process.env.CORS_ORIGINS ?? '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(
+    helmet({
+      contentSecurityPolicy: false,
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+    }),
+  );
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin || allowedOrigins.length === 0 || allowedOrigins.includes(origin)) {
+          callback(null, true);
+          return;
+        }
+        callback(new Error(`허용되지 않은 Origin입니다: ${origin}`));
+      },
+      credentials: false,
+    }),
+  );
+  app.use(compression());
+  app.use(express.json({ limit: '1mb' }));
+
+  if (options?.enableRateLimit !== false) {
+    app.use(
+      '/api/',
+      rateLimit({
+        windowMs: 60 * 1000,
+        max: 300,
+        standardHeaders: true,
+        legacyHeaders: false,
+      }),
+    );
+  }
+
+  // Optional lightweight admin key middleware: protects destructive/config/operator routes
+  // Note: Local SPA sends x-admin-key header (or query token for SSE).
+  const requireAdmin = (req: Request, res: Response, next: NextFunction): void => {
+    const provided =
+      (typeof req.headers['x-admin-key'] === 'string' ? req.headers['x-admin-key'] : '') ||
+      (typeof req.query.adminKey === 'string' ? req.query.adminKey : '');
+
+    if (!provided || !timingSafeCompare(provided, adminApiKey)) {
+      res.status(401).json({
+        error: 'UNAUTHORIZED_ADMIN',
+        message: '운영자 인증 키가 필요합니다.',
+      });
+      return;
+    }
+    next();
+  };
+
+  // =========================================================================
+  // HEALTH & STUDIO PRODUCT SVG ASSET ENDPOINT
+  // =========================================================================
+  app.get('/api/health', (_req, res) => {
+    const cfg = db.getIntegrationConfig();
+    res.json({
+      status: 'ok',
+      service: 'moaselect-autonomous-consignment',
+      mode: cfg.mode,
+      publishedProducts: db.listProducts({ status: 'PUBLISHED' }).length,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/assets/product/:itemNo.svg', (req, res) => {
+    const rawItemNo = String(req.params.itemNo ?? '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const product = db.getProductById(rawItemNo);
+    const svg = renderProductSvg({
+      itemNo: rawItemNo || '000000',
+      title: product?.title ?? `위탁 큐레이션 상품 ${rawItemNo}`,
+      categoryName: product?.categoryName ?? '주방·생활용품',
+      catalogCode: product?.catalogCode ?? `ITEM ${rawItemNo.slice(-4)}`,
+    });
+    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(svg);
+  });
+
+  // =========================================================================
+  // PUBLIC CUSTOMER STOREFRONT API
+  // =========================================================================
+  app.get('/api/store/products', (req, res) => {
+    const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+    const search = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const products = db.listProducts({ status: 'PUBLISHED', category, search });
+    const policy = db.getMarginPolicy();
+    const categories = Array.from(
+      new Set(db.listProducts({ status: 'PUBLISHED' }).map((p) => p.categoryName)),
+    );
+
+    res.json({
+      products: products.map((p) => ({
+        id: p.id,
+        catalogCode: p.catalogCode,
+        supplierSource: p.supplierSource,
+        supplierItemNo: p.supplierItemNo,
+        title: p.title,
+        categoryName: p.categoryName,
+        sellingPriceKrw: p.sellingPriceKrw,
+        marketReferencePriceKrw: p.marketReferencePriceKrw,
+        customerShippingFeeKrw: p.customerShippingFeeKrw,
+        returnShippingFeeKrw: p.returnShippingFeeKrw,
+        remoteAreaShippingFeeKrw: p.remoteAreaShippingFeeKrw,
+        stockQty: p.stockQty,
+        originCountry: p.originCountry,
+        kcCertNumber: p.kcCertNumber,
+        avgDispatchDays: p.avgDispatchDays,
+        thumbnailUrl: p.thumbnailUrl,
+        imageUrls: p.imageUrls,
+        description: p.description,
+        legalNotice: p.legalNotice,
+        options: p.options,
+        keywords: p.keywords,
+        salesCount: p.salesCount,
+        channelBadges: p.channelPlans
+          .filter((cp) => cp.status === 'SYNCED')
+          .map((cp) => ({
+            channel: cp.channel,
+            label: cp.channelLabel,
+            priceKrw: cp.recommendedSellingPriceKrw,
+            url: cp.externalProductUrl,
+          })),
+      })),
+      categories,
+      shippingPolicy: {
+        baseShippingFeeKrw: policy.customerShippingFeeKrw,
+        freeShippingThresholdKrw: policy.freeShippingThresholdKrw,
+        remoteAreaSurchargeKrw: policy.remoteAreaSurchargeKrw,
+      },
+    });
+  });
+
+  app.get('/api/store/products/:id', (req, res) => {
+    const product = db.getProductById(String(req.params.id));
+    if (!product || product.status !== 'PUBLISHED') {
+      res.status(404).json({ error: 'NOT_FOUND', message: '상품을 찾을 수 없거나 판매 중지 상태입니다.' });
+      return;
+    }
+    res.json({
+      product: {
+        id: product.id,
+        catalogCode: product.catalogCode,
+        supplierSource: product.supplierSource,
+        supplierItemNo: product.supplierItemNo,
+        title: product.title,
+        categoryName: product.categoryName,
+        sellingPriceKrw: product.sellingPriceKrw,
+        marketReferencePriceKrw: product.marketReferencePriceKrw,
+        customerShippingFeeKrw: product.customerShippingFeeKrw,
+        returnShippingFeeKrw: product.returnShippingFeeKrw,
+        remoteAreaShippingFeeKrw: product.remoteAreaShippingFeeKrw,
+        stockQty: product.stockQty,
+        originCountry: product.originCountry,
+        kcCertNumber: product.kcCertNumber,
+        avgDispatchDays: product.avgDispatchDays,
+        thumbnailUrl: product.thumbnailUrl,
+        imageUrls: product.imageUrls,
+        description: product.description,
+        legalNotice: product.legalNotice,
+        options: product.options,
+        keywords: product.keywords,
+        salesCount: product.salesCount,
+        channelBadges: product.channelPlans
+          .filter((cp) => cp.status === 'SYNCED')
+          .map((cp) => ({
+            channel: cp.channel,
+            label: cp.channelLabel,
+            priceKrw: cp.recommendedSellingPriceKrw,
+            url: cp.externalProductUrl,
+          })),
+      },
+    });
+  });
+
+  app.post('/api/store/orders', async (req, res, next) => {
+    try {
+      const parsed = createOrderSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const result = await autopilot.createOrderAndAutoDispatch(parsed.data);
+      res.status(201).json({
+        order: result.order,
+        phantomStockoutClaim: result.phantomStockoutClaim ?? null,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/store/orders/lookup', (req, res) => {
+    const orderNumber = typeof req.query.orderNumber === 'string' ? req.query.orderNumber.trim() : '';
+    const phone = typeof req.query.phone === 'string' ? req.query.phone.trim() : '';
+
+    if (orderNumber) {
+      const order = db.getOrderByNumber(orderNumber);
+      if (!order) {
+        res.status(404).json({ error: 'NOT_FOUND', message: '해당 주문번호를 찾을 수 없습니다.' });
+        return;
+      }
+      if (phone && order.customerPhone.replace(/\D/g, '') !== phone.replace(/\D/g, '')) {
+        res.status(403).json({ error: 'PHONE_MISMATCH', message: '주문자 연락처가 일치하지 않습니다.' });
+        return;
+      }
+      const claims = db.listClaims().filter((c) => c.orderNumber === order.orderNumber);
+      res.json({ orders: [order], claims });
+      return;
+    }
+
+    if (phone) {
+      const orders = db.listOrders({ phone });
+      const claims = db
+        .listClaims()
+        .filter((c) => orders.some((o) => o.orderNumber === c.orderNumber));
+      res.json({ orders, claims });
+      return;
+    }
+
+    res.status(400).json({ error: 'MISSING_QUERY', message: '주문번호 또는 연락처를 입력하세요.' });
+  });
+
+  app.post('/api/store/claims', async (req, res, next) => {
+    try {
+      const parsed = createClaimSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const claim = await autopilot.submitCustomerClaim(parsed.data);
+      res.status(201).json({ claim });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/store/cs', async (req, res, next) => {
+    try {
+      const parsed = createCsTicketSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const ticket = await autopilot.submitCsTicket(parsed.data);
+      res.status(201).json({ ticket });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // OPERATOR AUTONOMOUS CONTROL CENTER API (/api/admin/*)
+  // =========================================================================
+  app.get('/api/admin/bootstrap-info', (_req, res) => {
+    // Provides non-secret connection status for local single-operator console login UX
+    res.json({
+      requiresKey: true,
+      defaultLocalHint:
+        process.env.NODE_ENV === 'production'
+          ? '운영 환경변수 ADMIN_API_KEY를 입력하세요.'
+          : '로컬 기본 키가 설정되어 있습니다.',
+      localDemoKey: process.env.NODE_ENV === 'production' ? null : adminApiKey,
+    });
+  });
+
+  app.get('/api/admin/dashboard', requireAdmin, (_req, res) => {
+    const analytics = autopilot.getDashboardAnalytics();
+    const policy = db.getMarginPolicy();
+    const config = db.getIntegrationConfig();
+    const recentEvents = db.listAutopilotEvents(30);
+    res.json({
+      ...analytics,
+      policy,
+      config,
+      recentEvents,
+      channelProfiles: CHANNEL_FEE_PROFILES,
+    });
+  });
+
+  app.get('/api/admin/products', requireAdmin, (req, res) => {
+    const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+    const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+    const search = typeof req.query.q === 'string' ? req.query.q : undefined;
+    res.json({
+      products: db.listProducts({ status, category, search }),
+    });
+  });
+
+  app.patch('/api/admin/products/:id/status', requireAdmin, (req, res) => {
+    const product = db.getProductById(String(req.params.id));
+    if (!product) {
+      res.status(404).json({ error: 'NOT_FOUND', message: '상품을 찾을 수 없습니다.' });
+      return;
+    }
+    const nextStatus = String(req.body?.status ?? '');
+    if (
+      !['PUBLISHED', 'REVIEW_QUEUE', 'PAUSED_MARGIN_BREACH', 'OUT_OF_STOCK', 'RETIRED'].includes(
+        nextStatus,
+      )
+    ) {
+      res.status(400).json({ error: 'INVALID_STATUS', message: '유효하지 않은 상태입니다.' });
+      return;
+    }
+    product.status = nextStatus as typeof product.status;
+    product.statusReason = String(req.body?.reason ?? '운영자 수동 상태 변경');
+    product.updatedAt = new Date().toISOString();
+    db.upsertProduct(product);
+    res.json({ product });
+  });
+
+  app.get('/api/admin/sourcing/audits', requireAdmin, (_req, res) => {
+    res.json({
+      audits: db.listSourcingAudits(80),
+      suppliers: autopilot.getSupplierDirectory(),
+    });
+  });
+
+  app.post('/api/admin/sourcing/run', requireAdmin, async (req, res, next) => {
+    try {
+      const parsed = sourcingRunSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const result = await autopilot.runAutoSourcing(parsed.data);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/margin/simulate', requireAdmin, (req, res) => {
+    const parsed = marginSimulateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+      return;
+    }
+    const policy = db.getMarginPolicy();
+    const d = parsed.data;
+    const multiChannel = compareMultiChannelMargins({
+      supplyPriceKrw: d.supplyPriceKrw,
+      supplierShippingFeeKrw: d.supplierShippingFeeKrw,
+      marketReferencePriceKrw: d.marketReferencePriceKrw,
+      taxInvoiceAvailable: d.taxInvoiceAvailable,
+      categoryName: d.categoryName,
+      policy,
+    });
+
+    const selectedSolved = solveBestShippingAndPrice({
+      supplyPriceKrw: d.supplyPriceKrw,
+      supplierShippingFeeKrw: d.supplierShippingFeeKrw,
+      marketReferencePriceKrw: d.marketReferencePriceKrw,
+      taxInvoiceAvailable: d.taxInvoiceAvailable,
+      categoryName: d.categoryName,
+      salesChannel: d.salesChannel,
+      policy,
+      channelFeeRateOverride: d.channelFeeRateOverride,
+    });
+
+    const customBreakdown = d.sellingPriceKrw
+      ? calculateMarginBreakdown({
+          sellingPriceKrw: d.sellingPriceKrw,
+          customerShippingFeeKrw:
+            d.customerShippingFeeKrw ?? selectedSolved.customerShippingFeeKrw,
+          supplyPriceKrw: d.supplyPriceKrw,
+          supplierShippingFeeKrw: d.supplierShippingFeeKrw,
+          marketReferencePriceKrw: d.marketReferencePriceKrw,
+          taxInvoiceAvailable: d.taxInvoiceAvailable,
+          categoryName: d.categoryName,
+          salesChannel: d.salesChannel,
+          channelFeeRateOverride: d.channelFeeRateOverride,
+          policy,
+        })
+      : selectedSolved.margin;
+
+    res.json({
+      recommended: selectedSolved,
+      evaluated: customBreakdown,
+      multiChannel,
+    });
+  });
+
+  app.get('/api/admin/policy', requireAdmin, (_req, res) => {
+    res.json({ policy: db.getMarginPolicy() });
+  });
+
+  app.put('/api/admin/policy', requireAdmin, async (req, res, next) => {
+    try {
+      const parsed = marginPolicyPatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const nextPolicy = { ...db.getMarginPolicy(), ...parsed.data };
+      db.saveMarginPolicy(nextPolicy);
+      const syncResult = await autopilot.runRealTimeInventoryAndMarginSync();
+      autopilot.emitEvent(
+        'P2_MARGIN_GUARD',
+        'INFO',
+        '마진 정책 업데이트 및 전 상품 재평가 완료',
+        `목표 순마진 ${(nextPolicy.targetNetMarginRate * 100).toFixed(1)}%, 절대 하한 ${(nextPolicy.hardFloorMarginRate * 100).toFixed(1)}%, 과세유형 ${nextPolicy.taxRegime}. 재가격 ${syncResult.repricedCount}건, 마진차단 ${syncResult.pausedMarginCount}건.`,
+      );
+      res.json({ policy: nextPolicy, syncResult });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/orders', requireAdmin, (req, res) => {
+    const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+    res.json({ orders: db.listOrders({ status }) });
+  });
+
+  app.post('/api/admin/orders/:id/dispatch', requireAdmin, async (req, res, next) => {
+    try {
+      const result = await autopilot.dispatchOrderToSupplier(String(req.params.id));
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/claims', requireAdmin, (_req, res) => {
+    res.json({ claims: db.listClaims() });
+  });
+
+  app.get('/api/admin/cs', requireAdmin, (_req, res) => {
+    res.json({ tickets: db.listCsTickets() });
+  });
+
+  app.patch('/api/admin/cs/:id', requireAdmin, (req, res) => {
+    const tickets = db.listCsTickets();
+    const target = tickets.find((t) => t.id === String(req.params.id));
+    if (!target) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'CS 문의를 찾을 수 없습니다.' });
+      return;
+    }
+    target.autoReply = String(req.body?.reply ?? target.autoReply ?? '');
+    target.status = 'CLOSED';
+    target.respondedAt = new Date().toISOString();
+    target.updatedAt = target.respondedAt;
+    db.saveCsTicket(target);
+    res.json({ ticket: target });
+  });
+
+  app.get('/api/admin/ledger', requireAdmin, (_req, res) => {
+    res.json({
+      entries: db.listLedgerEntries(300),
+      analytics: autopilot.getDashboardAnalytics().kpi,
+    });
+  });
+
+  app.get('/api/admin/ledger/export.csv', requireAdmin, (_req, res) => {
+    const csv = autopilot.exportVatLedgerCsv();
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="moaselect-vat-ledger-${new Date().toISOString().slice(0, 10)}.csv"`,
+    );
+    res.send(csv);
+  });
+
+  // =========================================================================
+  // EXECUTABLE SELLER MANUALS & CHANNEL COMPLIANCE CENTER
+  // =========================================================================
+  app.get('/api/admin/manuals', requireAdmin, (_req, res) => {
+    const products = db.listProducts({ status: 'PUBLISHED' });
+    const ruleStats = SELLER_MANUAL_RULES.map((rule) => {
+      let checked = 0;
+      let passed = 0;
+      let failed = 0;
+      for (const product of products) {
+        for (const plan of product.channelPlans) {
+          for (const check of plan.manualChecks) {
+            if (check.ruleId === rule.ruleId) {
+              checked += 1;
+              if (check.passed) passed += 1;
+              else failed += 1;
+            }
+          }
+        }
+      }
+      return {
+        ...rule,
+        liveStats: {
+          checked,
+          passed,
+          failed,
+          complianceRate: checked > 0 ? Number((passed / checked).toFixed(4)) : 1,
+        },
+      };
+    });
+
+    res.json({
+      rules: ruleStats,
+      exceptions: CONSIGNMENT_EXCEPTION_PLAYBOOK,
+      channelProfiles: CHANNEL_FEE_PROFILES,
+      adaptation: registry.getState(),
+      scorecard: autopilot.getDashboardAnalytics().scorecard,
+    });
+  });
+
+  // EX-13: 0-second IP / Legal / Supplier Emergency Kill-Switch across all 7 channels
+  app.post('/api/admin/exceptions/ip-killswitch', requireAdmin, (req, res) => {
+    const keyword = String(req.body?.keyword ?? '').trim().toLowerCase();
+    const supplierId = String(req.body?.supplierId ?? '').trim();
+    if (!keyword && !supplierId) {
+      res.status(400).json({ error: 'MISSING_FILTER', message: '차단할 키워드 또는 공급사 ID를 입력하세요.' });
+      return;
+    }
+
+    const targets = db.listProducts().filter((p) => {
+      if (p.status === 'RETIRED') return false;
+      const hitKeyword =
+        keyword &&
+        (p.title.toLowerCase().includes(keyword) ||
+          p.originalTitle.toLowerCase().includes(keyword) ||
+          p.keywords.some((k) => k.toLowerCase().includes(keyword)));
+      const hitSupplier = supplierId && p.supplierId === supplierId;
+      return Boolean(hitKeyword || hitSupplier);
+    });
+
+    const now = new Date().toISOString();
+    for (const prd of targets) {
+      prd.status = 'RETIRED';
+      prd.statusReason = `[EX-13 긴급 킬스위치] 지재권/법규 위험 차단 (${keyword || supplierId}) → 7대 채널 즉시 판매종료`;
+      prd.channelPlans = prd.channelPlans.map((cp) => ({ ...cp, status: 'PAUSED' }));
+      prd.updatedAt = now;
+      db.upsertProduct(prd);
+    }
+
+    autopilot.emitEvent(
+      'P10_CATALOG_PRUNE',
+      'CRITICAL',
+      `[EX-13 지재권·법규 긴급 킬스위치] ${targets.length}개 상품 7대 채널 일괄 내림`,
+      `대상 조건("${keyword || supplierId}")에 해당하는 전 상품을 0초 만에 판매 종료 처리했습니다.`,
+    );
+
+    res.json({ retiredCount: targets.length, retiredIds: targets.map((t) => t.id) });
+  });
+
+  app.post('/api/admin/channels/sync', requireAdmin, async (req, res, next) => {
+    try {
+      const productId = typeof req.body?.productId === 'string' ? req.body.productId : undefined;
+      const result = await autopilot.syncChannelPayloads(productId);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // RESILIENT SCHEMA DRIFT & CHANNEL RULE HOT-PATCH API
+  // =========================================================================
+  app.get('/api/admin/adaptation', requireAdmin, (_req, res) => {
+    res.json({ adaptation: registry.getState() });
+  });
+
+  app.put('/api/admin/adaptation/supplier/:source', requireAdmin, (req, res) => {
+    const source = String(req.params.source) as SupplierSource;
+    const updated = registry.updateSupplierMapping(source, req.body ?? {});
+    autopilot.emitEvent(
+      'SYSTEM',
+      'INFO',
+      `[변경 대응 핫패치] ${source} 스키마·셀렉터 매핑 갱신`,
+      '외부 사이트/API 구조 변경에 대응하여 동적 필드 매핑 프로파일을 무중단 업데이트했습니다.',
+    );
+    res.json({ adaptation: updated });
+  });
+
+  app.post('/api/admin/adaptation/drift-test/:source', requireAdmin, (req, res) => {
+    const source = String(req.params.source) as SupplierSource;
+    const sample = (req.body?.samplePayload ?? {
+      title: '변경된 API 구조 테스트 상품',
+      price: { supply: 11200 },
+      stockQty: 85,
+      shippingFee: 2500,
+    }) as Record<string, unknown>;
+    const result = registry.testDriftRecovery(source, sample);
+    res.json({ result, adaptation: registry.getState() });
+  });
+
+  // =========================================================================
+  // AUTOPILOT TRIGGERS, MARKET SHOCK SIMULATOR & INTEGRATION CONFIG
+  // =========================================================================
+  app.post('/api/admin/autopilot/tick', requireAdmin, async (req, res, next) => {
+    try {
+      const forceConfirm = Boolean(req.body?.forceConfirmDelivered);
+      const sync = await autopilot.runRealTimeInventoryAndMarginSync();
+      const fulfillment = await autopilot.runTrackingAndFulfillmentSync(forceConfirm);
+      const pruning = autopilot.runCatalogPruning();
+      res.json({ sync, fulfillment, pruning });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/simulator/shock', requireAdmin, async (req, res, next) => {
+    try {
+      const parsed = simulatorShockSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const shocked = domeggook.applyMarketShock(parsed.data);
+      if (!shocked) {
+        res.status(404).json({ error: 'NOT_FOUND', message: '시뮬레이션 대상 상품번호가 없습니다.' });
+        return;
+      }
+      const syncResult =
+        parsed.data.action === 'PHANTOM_STOCKOUT'
+          ? null
+          : await autopilot.runRealTimeInventoryAndMarginSync();
+
+      if (parsed.data.action === 'PHANTOM_STOCKOUT') {
+        autopilot.emitEvent(
+          'P2_MARGIN_GUARD',
+          'WARN',
+          `[유령재고 시나리오 무장] ${parsed.data.supplierItemNo}`,
+          '온라인 재고는 유지되지만 공급사 창고 실재고가 없는 상태로 설정되었습니다. 해당 상품 주문 시 0원 무료환불 및 7채널 즉시 품절이 자동 발동됩니다.',
+        );
+      }
+      res.json({ shockedItem: shocked, syncResult });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/emoney/topup', requireAdmin, async (req, res, next) => {
+    try {
+      const parsed = emoneyTopupSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const cfg = db.getIntegrationConfig();
+      cfg.emoneyBalanceKrw += parsed.data.amountKrw;
+      db.saveIntegrationConfig(cfg);
+      db.insertLedgerEntry({
+        id: `ldg_${crypto.randomBytes(6).toString('hex')}`,
+        orderId: 'EMONEY',
+        orderNumber: 'EMONEY-TOPUP',
+        salesChannel: 'OWN_MALL',
+        entryType: 'EMONEY_TOPUP',
+        grossRevenueKrw: 0,
+        supplyCostKrw: 0,
+        shippingCostKrw: 0,
+        pgFeeKrw: 0,
+        channelFeeKrw: 0,
+        vatPayableKrw: 0,
+        claimLossKrw: 0,
+        netProfitKrw: 0,
+        taxInvoiceStatus: 'NOT_APPLICABLE',
+        settled: true,
+        memo: `${parsed.data.memo} (+${parsed.data.amountKrw.toLocaleString()}원)`,
+        createdAt: new Date().toISOString(),
+      });
+      const fulfillment = await autopilot.runTrackingAndFulfillmentSync(false);
+      autopilot.emitEvent(
+        'P3_AUTO_DISPATCH',
+        'SUCCESS',
+        `도매꾹 e-money 충전 (+${parsed.data.amountKrw.toLocaleString()}원)`,
+        `현재 잔액 ${cfg.emoneyBalanceKrw.toLocaleString()}원. 대기 중이던 주문 ${fulfillment.dispatchedRetried}건을 즉시 자동 발주했습니다.`,
+      );
+      res.json({ config: cfg, fulfillment });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/integrations', requireAdmin, async (_req, res) => {
+    const config = db.getIntegrationConfig();
+    const health = await domeggook.healthCheck(autopilot.getDomeggookCredentials());
+    res.json({ config, health, suppliers: autopilot.getSupplierDirectory() });
+  });
+
+  app.put('/api/admin/integrations', requireAdmin, async (req, res, next) => {
+    try {
+      const parsed = integrationConfigUpdateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const d = parsed.data;
+      const cfg = db.getIntegrationConfig();
+      const secrets = db.getSecrets();
+
+      if (d.mode !== undefined) cfg.mode = d.mode;
+      if (d.endpoint !== undefined) cfg.endpoint = d.endpoint;
+      if (d.market !== undefined) cfg.market = d.market;
+      if (d.userId !== undefined) cfg.userId = d.userId;
+      if (d.coupangWingEnabled !== undefined) cfg.coupangWingEnabled = d.coupangWingEnabled;
+      if (d.coupangVendorId !== undefined) cfg.coupangVendorId = d.coupangVendorId;
+      if (d.coupangOutboundCode !== undefined) cfg.coupangOutboundCode = d.coupangOutboundCode;
+      if (d.coupangReturnCenterCode !== undefined) cfg.coupangReturnCenterCode = d.coupangReturnCenterCode;
+      if (d.naverSmartStoreEnabled !== undefined) cfg.naverSmartStoreEnabled = d.naverSmartStoreEnabled;
+      if (d.autopilotEnabled !== undefined) cfg.autopilotEnabled = d.autopilotEnabled;
+      if (d.autopilotIntervalSec !== undefined) cfg.autopilotIntervalSec = d.autopilotIntervalSec;
+
+      if (d.apiKey !== undefined && d.apiKey.trim()) {
+        secrets.domeggookApiKey = d.apiKey.trim();
+        cfg.apiKeyConfigured = true;
+      }
+      if (d.userPw !== undefined && d.userPw.trim()) {
+        secrets.domeggookUserPw = d.userPw.trim();
+        cfg.hasPassword = true;
+      }
+      if (d.coupangAccessKey !== undefined && d.coupangAccessKey.trim()) {
+        secrets.coupangAccessKey = d.coupangAccessKey.trim();
+        cfg.coupangAccessKeyConfigured = true;
+      }
+      if (d.coupangSecretKey !== undefined && d.coupangSecretKey.trim()) {
+        secrets.coupangSecretKey = d.coupangSecretKey.trim();
+      }
+      if (d.naverClientId !== undefined && d.naverClientId.trim()) {
+        secrets.naverClientId = d.naverClientId.trim();
+        cfg.naverClientIdConfigured = true;
+      }
+      if (d.naverClientSecret !== undefined && d.naverClientSecret.trim()) {
+        secrets.naverClientSecret = d.naverClientSecret.trim();
+      }
+
+      db.saveSecrets(secrets);
+      const health = await domeggook.healthCheck(autopilot.getDomeggookCredentials());
+      cfg.lastHealthCheckAt = new Date().toISOString();
+      cfg.lastHealthStatus = health.ok ? 'OK' : 'DEGRADED';
+      db.saveIntegrationConfig(cfg);
+
+      if (cfg.autopilotEnabled) {
+        autopilot.startScheduler();
+      } else {
+        autopilot.stopScheduler();
+      }
+
+      res.json({ config: cfg, health });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/events', requireAdmin, (_req, res) => {
+    res.json({ events: db.listAutopilotEvents(100) });
+  });
+
+  app.get('/api/admin/events/stream', requireAdmin, (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const onEvent = (evt: unknown) => {
+      res.write(`data: ${JSON.stringify(evt)}\n\n`);
+    };
+
+    autopilot.events.on('autopilot_event', onEvent);
+    const keepalive = setInterval(() => {
+      res.write(': keepalive\n\n');
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      autopilot.events.off('autopilot_event', onEvent);
+    });
+  });
+
+  // Serve built client SPA when dist/client exists
+  const clientDistDir = path.resolve(process.cwd(), 'dist', 'client');
+  if (fs.existsSync(clientDistDir)) {
+    app.use(express.static(clientDistDir));
+    app.get(/^(?!\/api\/).*/, (_req, res) => {
+      res.sendFile(path.join(clientDistDir, 'index.html'));
+    });
+  }
+
+  // Centralized error handler (never leaks raw stack traces in production)
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const message = err instanceof Error ? err.message : '요청 처리 중 내부 오류가 발생했습니다.';
+    const status = message.includes('찾을 수 없습니다')
+      ? 404
+      : message.includes('일치하지 않습니다')
+        ? 403
+        : message.includes('재고가 부족') || message.includes('판매 중이 아닌')
+          ? 409
+          : 500;
+    res.status(status).json({ error: 'REQUEST_ERROR', message });
+  });
+
+  return { app, db, domeggook, channels, registry, autopilot, adminApiKey };
+}

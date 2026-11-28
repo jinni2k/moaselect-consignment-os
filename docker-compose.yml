@@ -1,0 +1,26 @@
+services:
+  moaselect-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: moaselect-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      BIND_HOST: "0.0.0.0"
+      DATABASE_PATH: /app/data/consignment.db
+    ports:
+      # Bind to loopback only; public HTTPS traffic terminates at Nginx + Certbot
+      - "127.0.0.1:4000:4000"
+    volumes:
+      - ./data:/app/data
+    mem_limit: 650m
+    memswap_limit: 1200m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

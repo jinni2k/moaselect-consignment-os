@@ -1,0 +1,8 @@
+name = "moaselect-consignment-os"
+compatibility_date = "2026-11-28"
+pages_build_output_dir = "dist/client"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "moaselect-db"
+database_id = "787fed0f-4314-47ee-90f0-1658d89415c4"

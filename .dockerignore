@@ -1,0 +1,9 @@
+node_modules
+dist
+data
+.git
+.env
+.env.local
+*.log
+coverage
+01_문서_보고서
