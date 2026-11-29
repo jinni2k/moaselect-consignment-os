@@ -10,7 +10,7 @@ import type { ComplianceIssue, ComplianceResult, SupplierItemRaw } from '../type
 const KC_NUMBER_PATTERN = /^[A-Z0-9]{2,6}-[A-Z0-9-]{4,24}$/i;
 
 export const BUYER_FORBIDDEN_WHOLESALE_RE =
-  /(도매꾹|도매매|Open\s*API(?:\(v[\d.]+\))?|공급코드|위탁공급|위탁판매|실시간\s*동기화|실시간\s*연동|자동화\s*고객센터|협력공급사)/gi;
+  /(도매꾹|도매매|오너클랜|온채널|도매토피아|젠트레이드|Open\s*API(?:\(v[\d.]+\))?|공급코드|위탁공급|위탁판매|자사\s*위탁몰|위탁몰|실시간\s*동기화|실시간\s*연동|자동화\s*고객센터|협력공급사)/gi;
 
 export function normalizeBuyerOriginCountry(rawOrigin?: string | null): string {
   const cleaned = String(rawOrigin ?? '').trim();

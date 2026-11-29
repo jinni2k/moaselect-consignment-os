@@ -13,7 +13,7 @@ interface Props {
 }
 
 const CHANNEL_LABELS: Record<SalesChannel, string> = {
-  OWN_MALL: '자사 위탁몰',
+  OWN_MALL: '모아셀렉트 공식몰',
   COUPANG_WING: '쿠팡 윙',
   NAVER_SMARTSTORE: '스마트스토어',
   ELEVEN_ST: '11번가',

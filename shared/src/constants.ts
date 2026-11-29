@@ -263,7 +263,7 @@ export const ALL_SALES_CHANNELS: readonly SalesChannel[] = [
 export const CHANNEL_FEE_PROFILES: Record<SalesChannel, ChannelFeeProfile> = {
   OWN_MALL: {
     channel: 'OWN_MALL',
-    label: '자사 위탁몰 (모아셀렉트)',
+    label: '모아셀렉트 공식몰',
     baseCommissionRate: 0.0,
     shippingCommissionRate: 0.0,
     pgFeeIncludedInChannelFee: false,

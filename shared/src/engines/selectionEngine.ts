@@ -499,6 +499,7 @@ export function enrichChannelListingPlanTruth(
 
   return {
     ...plan,
+    channelLabel: CHANNEL_FEE_PROFILES[plan.channel]?.label ?? plan.channelLabel,
     externalProductId: isOwnMall || hasRealId ? plan.externalProductId : null,
     externalProductUrl: isOwnMall || hasRealId ? plan.externalProductUrl : null,
     apiConnected,
@@ -527,7 +528,7 @@ export function buildPublicChannelBadges(
     })
     .map((cp) => ({
       channel: cp.channel,
-      label: cp.channelLabel,
+      label: CHANNEL_FEE_PROFILES[cp.channel]?.label ?? cp.channelLabel,
       priceKrw: cp.recommendedSellingPriceKrw,
       url: cp.externalProductUrl,
     }));

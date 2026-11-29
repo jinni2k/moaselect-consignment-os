@@ -27,8 +27,10 @@ import {
   marginSimulateSchema,
   marketRadarAnalyzeSchema,
   marketRadarImportSchema,
+  normalizeBuyerOriginCountry,
   orderSimulationSchema,
   productDetailRebuildSchema,
+  sanitizeBuyerFacingText,
   sanitizeConfigForViewer,
   simulatorShockSchema,
   solveBestShippingAndPrice,
@@ -40,6 +42,8 @@ import {
   verifyAdminSessionToken,
   type AdminAccountRecord,
   type AdminAuthStatus,
+  type PlatformIntegrationConfig,
+  type StoreProduct,
   type SupplierSource,
 } from '../../shared/src/index.js';
 import { MarketplaceChannelAdapter } from './adapters/channelAdapters.js';
@@ -258,6 +262,42 @@ export function createApp(options?: {
   // =========================================================================
   // PUBLIC CUSTOMER STOREFRONT API
   // =========================================================================
+  const toPublicStoreProduct = (p: StoreProduct, cfg: PlatformIntegrationConfig) => ({
+    id: p.id,
+    catalogCode: p.catalogCode,
+    supplierSource: p.supplierSource,
+    supplierItemNo: p.supplierItemNo,
+    title: p.title,
+    categoryName: p.categoryName,
+    sellingPriceKrw: p.sellingPriceKrw,
+    marketReferencePriceKrw: p.marketReferencePriceKrw,
+    customerShippingFeeKrw: p.customerShippingFeeKrw,
+    returnShippingFeeKrw: p.returnShippingFeeKrw,
+    remoteAreaShippingFeeKrw: p.remoteAreaShippingFeeKrw,
+    stockQty: p.stockQty,
+    originCountry: normalizeBuyerOriginCountry(p.originCountry),
+    kcCertNumber: p.kcCertNumber,
+    avgDispatchDays: p.avgDispatchDays,
+    thumbnailUrl: p.thumbnailUrl,
+    imageUrls: p.imageUrls,
+    detailImageUrls: p.detailImageUrls ?? [],
+    videoUrls: p.videoUrls ?? [],
+    detailHtml: p.detailHtml ? sanitizeBuyerFacingText(p.detailHtml) : p.detailHtml,
+    pageBlueprint: p.pageBlueprint,
+    description: sanitizeBuyerFacingText(p.description),
+    legalNotice: sanitizeBuyerFacingText(stripHtmlTags(p.legalNotice)),
+    options: p.options.map((o) => ({
+      optionCode: o.optionCode,
+      optionName: sanitizeBuyerFacingText(o.optionName),
+      sellingDeltaKrw: o.sellingDeltaKrw,
+      stockQty: o.stockQty,
+      active: o.active,
+    })),
+    keywords: p.keywords,
+    salesCount: p.salesCount,
+    channelBadges: buildPublicChannelBadges(p, cfg),
+  });
+
   app.get('/api/store/products', (req, res) => {
     const category = typeof req.query.category === 'string' ? req.query.category : undefined;
     const search = typeof req.query.q === 'string' ? req.query.q : undefined;
@@ -269,35 +309,7 @@ export function createApp(options?: {
     );
 
     res.json({
-      products: products.map((p) => ({
-        id: p.id,
-        catalogCode: p.catalogCode,
-        supplierSource: p.supplierSource,
-        supplierItemNo: p.supplierItemNo,
-        title: p.title,
-        categoryName: p.categoryName,
-        sellingPriceKrw: p.sellingPriceKrw,
-        marketReferencePriceKrw: p.marketReferencePriceKrw,
-        customerShippingFeeKrw: p.customerShippingFeeKrw,
-        returnShippingFeeKrw: p.returnShippingFeeKrw,
-        remoteAreaShippingFeeKrw: p.remoteAreaShippingFeeKrw,
-        stockQty: p.stockQty,
-        originCountry: p.originCountry,
-        kcCertNumber: p.kcCertNumber,
-        avgDispatchDays: p.avgDispatchDays,
-        thumbnailUrl: p.thumbnailUrl,
-        imageUrls: p.imageUrls,
-        detailImageUrls: p.detailImageUrls ?? [],
-        videoUrls: p.videoUrls ?? [],
-        detailHtml: p.detailHtml,
-        pageBlueprint: p.pageBlueprint,
-        description: p.description,
-        legalNotice: stripHtmlTags(p.legalNotice),
-        options: p.options,
-        keywords: p.keywords,
-        salesCount: p.salesCount,
-        channelBadges: buildPublicChannelBadges(p, cfg),
-      })),
+      products: products.map((p) => toPublicStoreProduct(p, cfg)),
       categories,
       shippingPolicy: {
         baseShippingFeeKrw: policy.customerShippingFeeKrw,
@@ -315,35 +327,7 @@ export function createApp(options?: {
     }
     const cfg = db.getIntegrationConfig();
     res.json({
-      product: {
-        id: product.id,
-        catalogCode: product.catalogCode,
-        supplierSource: product.supplierSource,
-        supplierItemNo: product.supplierItemNo,
-        title: product.title,
-        categoryName: product.categoryName,
-        sellingPriceKrw: product.sellingPriceKrw,
-        marketReferencePriceKrw: product.marketReferencePriceKrw,
-        customerShippingFeeKrw: product.customerShippingFeeKrw,
-        returnShippingFeeKrw: product.returnShippingFeeKrw,
-        remoteAreaShippingFeeKrw: product.remoteAreaShippingFeeKrw,
-        stockQty: product.stockQty,
-        originCountry: product.originCountry,
-        kcCertNumber: product.kcCertNumber,
-        avgDispatchDays: product.avgDispatchDays,
-        thumbnailUrl: product.thumbnailUrl,
-        imageUrls: product.imageUrls,
-        detailImageUrls: product.detailImageUrls ?? [],
-        videoUrls: product.videoUrls ?? [],
-        detailHtml: product.detailHtml,
-        pageBlueprint: product.pageBlueprint,
-        description: product.description,
-        legalNotice: stripHtmlTags(product.legalNotice),
-        options: product.options,
-        keywords: product.keywords,
-        salesCount: product.salesCount,
-        channelBadges: buildPublicChannelBadges(product, cfg),
-      },
+      product: toPublicStoreProduct(product, cfg),
     });
   });
 

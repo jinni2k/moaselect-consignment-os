@@ -171,11 +171,18 @@ describe('Truthfulness Audit & Full 5-Supplier / 7-Channel Registration Verifica
         expect(m.lastDriftStatus).toBe('NOT_CONNECTED');
       }
 
-      // 3. Public Storefront: channelBadges MUST ONLY contain OWN_MALL (zero fake 11st/Gmarket/Kakao/Lotte badges!)
+      // 3. Public Storefront: channelBadges MUST ONLY contain OWN_MALL with buyer-safe label and zero wholesale text leaks!
       const storeRes = await request(runtime.app).get('/api/store/products').expect(200);
       expect(storeRes.body.products.length).toBeGreaterThan(0);
-      for (const p of storeRes.body.products as Array<{ channelBadges: Array<{ channel: string }> }>) {
+      for (const p of storeRes.body.products as Array<{
+        description: string;
+        legalNotice: string;
+        channelBadges: Array<{ channel: string; label: string }>;
+      }>) {
         expect(p.channelBadges.map((b) => b.channel)).toEqual(['OWN_MALL']);
+        expect(p.channelBadges[0]?.label).toBe('모아셀렉트 공식몰');
+        const buyerPayload = `${p.description}\n${p.legalNotice}\n${p.channelBadges[0]?.label ?? ''}`;
+        expect(buyerPayload).not.toMatch(/도매꾹|도매매|위탁공급|위탁몰|오너클랜|온채널|도매토피아|젠트레이드/);
       }
     } finally {
       runtime.autopilot.stopScheduler();
