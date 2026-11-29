@@ -188,7 +188,7 @@ describe('Private Draft Marketplace Upload & Automated Marketplace Order Loop', 
     // Coupang PRIVATE_DRAFT MUST NEVER request approval (requested === false -> 임시저장)
     expect(cpPayload.requested).toBe(false);
     expect(cpPayload.brand).toBe('');
-    expect(cpPayload.manufacture).toBe('키친위탁공급');
+    expect(cpPayload.manufacture).toBe('상세페이지 표기');
     expect(cpPayload.remoteAreaDeliverable).toBe('N');
     expect(cpPayload.vendorUserId).toBe('jinni2k');
     expect(cpPayload.returnChargeName).toBe('마켓스탑 반품');

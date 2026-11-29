@@ -25,6 +25,8 @@ import {
   marginSimulateSchema,
   marketRadarAnalyzeSchema,
   marketRadarImportSchema,
+  orderSimulationSchema,
+  productDetailRebuildSchema,
   sanitizeConfigForViewer,
   simulatorShockSchema,
   solveBestShippingAndPrice,
@@ -282,6 +284,10 @@ export function createApp(options?: {
         avgDispatchDays: p.avgDispatchDays,
         thumbnailUrl: p.thumbnailUrl,
         imageUrls: p.imageUrls,
+        detailImageUrls: p.detailImageUrls ?? [],
+        videoUrls: p.videoUrls ?? [],
+        detailHtml: p.detailHtml,
+        pageBlueprint: p.pageBlueprint,
         description: p.description,
         legalNotice: stripHtmlTags(p.legalNotice),
         options: p.options,
@@ -330,6 +336,10 @@ export function createApp(options?: {
         avgDispatchDays: product.avgDispatchDays,
         thumbnailUrl: product.thumbnailUrl,
         imageUrls: product.imageUrls,
+        detailImageUrls: product.detailImageUrls ?? [],
+        videoUrls: product.videoUrls ?? [],
+        detailHtml: product.detailHtml,
+        pageBlueprint: product.pageBlueprint,
         description: product.description,
         legalNotice: stripHtmlTags(product.legalNotice),
         options: product.options,
@@ -1265,6 +1275,75 @@ export function createApp(options?: {
       res.json({ config: cfg, health, coupangHealth, naverHealth });
     } catch (err) {
       next(err);
+    }
+  });
+
+  app.post('/api/admin/products/:id/rebuild-detail', requireAdmin, async (req, res, next) => {
+    try {
+      const parsed = productDetailRebuildSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const result = await autopilot.rebuildProductDetailPage(String(req.params.id), parsed.data);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/simulation/order-lifecycle', requireAdmin, async (req, res, next) => {
+    try {
+      const parsed = orderSimulationSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const report = await autopilot.runOrderLifecycleSimulation({
+        ...parsed.data,
+        stepDelayMs: 0,
+      });
+      res.json({ report });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/simulation/order-lifecycle/stream', requireAdmin, async (req, res) => {
+    const parsed = orderSimulationSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeEvent = (eventName: string, payload: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    try {
+      const report = await autopilot.runOrderLifecycleSimulation(
+        parsed.data,
+        (stageEvent) => {
+          writeEvent('stage', stageEvent);
+        },
+      );
+      writeEvent('complete', { report });
+    } catch (err) {
+      writeEvent('error', {
+        message: err instanceof Error ? err.message : '실시간 시뮬레이션 실행 오류',
+      });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 

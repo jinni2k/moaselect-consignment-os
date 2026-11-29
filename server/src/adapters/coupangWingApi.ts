@@ -389,6 +389,39 @@ export async function createCoupangSellerProduct(
   };
 }
 
+export async function updateCoupangSellerProduct(
+  creds: CoupangWingAuthInput,
+  payload: Record<string, unknown>,
+): Promise<CoupangSellerProductCreateResult> {
+  const res = await coupangRequest(
+    creds,
+    'PUT',
+    '/v2/providers/seller_api/apis/api/v1/marketplace/seller-products',
+    '',
+    payload,
+  );
+  const code = String(res.json.code ?? '');
+  const dataVal = res.json.data;
+  const ok = res.ok && (code === 'SUCCESS' || (dataVal !== undefined && dataVal !== null && code !== 'ERROR'));
+  if (!ok) {
+    return {
+      ok: false,
+      status: res.status,
+      code,
+      message: String(res.json.message ?? `쿠팡 윙 HTTP ${res.status}`),
+      raw: res.json,
+    };
+  }
+  return {
+    ok: true,
+    status: res.status,
+    sellerProductId: String(dataVal ?? payload.sellerProductId ?? ''),
+    code: code || 'SUCCESS',
+    message: String(res.json.message ?? '쿠팡 윙 상품 수정 성공'),
+    raw: res.json,
+  };
+}
+
 export async function getCoupangSellerProduct(
   creds: CoupangWingAuthInput,
   sellerProductId: string,

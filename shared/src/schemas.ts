@@ -176,3 +176,17 @@ export const marketRadarImportSchema = z.object({
   bundleQty: z.union([z.literal(1), z.literal(2)]).default(1),
   initialStatus: z.enum(['REVIEW_QUEUE', 'PUBLISHED']).default('REVIEW_QUEUE'),
 });
+
+export const productDetailRebuildSchema = z.object({
+  videoUrls: z.array(z.string().trim().url()).max(4).optional(),
+  marketKeywordHint: z.string().trim().max(80).optional(),
+});
+
+export const orderSimulationSchema = z.object({
+  productId: z.string().trim().min(1).optional(),
+  channel: salesChannelSchema.default('COUPANG_WING'),
+  optionCode: z.string().trim().max(60).optional(),
+  quantity: z.number().int().min(1).max(10).default(1),
+  includeStockoutGuardTest: z.boolean().default(true),
+  stepDelayMs: z.number().int().min(0).max(800).default(180),
+});

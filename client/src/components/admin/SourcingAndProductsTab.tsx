@@ -11,6 +11,7 @@ import {
 import {
   AlertOctagon,
   Code2,
+  Film,
   PackageX,
   RefreshCcw,
   Search,
@@ -78,6 +79,9 @@ export function SourcingAndProductsTab({
   const [gradeFilter, setGradeFilter] = useState<'ALL' | 'S' | 'A' | 'B' | 'CD'>('ALL');
   const [running, setRunning] = useState(false);
   const [uploadingProductId, setUploadingProductId] = useState<string | null>(null);
+  const [detailModalProduct, setDetailModalProduct] = useState<StoreProduct | null>(null);
+  const [detailVideoInput, setDetailVideoInput] = useState('');
+  const [rebuildingDetail, setRebuildingDetail] = useState(false);
   const [payloadModal, setPayloadModal] = useState<{
     title: string;
     modeLabel: string;
@@ -547,6 +551,18 @@ export function SourcingAndProductsTab({
                         </button>
                         <button
                           type="button"
+                          onClick={() => {
+                            setDetailModalProduct(p);
+                            setDetailVideoInput((p.videoUrls ?? []).join('\n'));
+                          }}
+                          title="프리미엄 상세페이지 미리보기 · 영상 첨부 · 도매문구 자동 정제"
+                          className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[10px] font-bold text-indigo-800 hover:bg-indigo-100"
+                        >
+                          <Film className="h-3 w-3" />
+                          상세·영상
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => inspectChannelPayloads(p, 'DRY_RUN')}
                           title="쿠팡 윙 / 스마트스토어 API JSON 확인"
                           className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-slate-700 hover:bg-slate-100"
@@ -692,6 +708,97 @@ export function SourcingAndProductsTab({
                   {JSON.stringify(payloadModal.naver, null, 2)}
                 </pre>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {detailModalProduct && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
+              <div>
+                <div className="text-sm font-extrabold text-slate-900">
+                  프리미엄 상세페이지 · 영상 빌더 ({detailModalProduct.catalogCode})
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {detailModalProduct.title} · 상세이미지 {detailModalProduct.detailImageUrls?.length ?? 0}컷 · 영상 {detailModalProduct.videoUrls?.length ?? 0}건
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailModalProduct(null)}
+                className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-bold"
+              >
+                닫기
+              </button>
+            </div>
+
+            <div className="border-b border-slate-200 bg-slate-50 px-5 py-3">
+              <label className="block text-[11px] font-bold text-slate-700">
+                상품 소개 영상 URL (MP4 직링크 또는 YouTube 주소, 줄바꿈으로 최대 4개 입력 가능)
+              </label>
+              <div className="mt-1.5 flex gap-2">
+                <textarea
+                  rows={2}
+                  value={detailVideoInput}
+                  onChange={(e) => setDetailVideoInput(e.target.value)}
+                  placeholder="https://example.com/product-demo.mp4 또는 https://youtu.be/..."
+                  className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs focus:border-[#0F4C3A] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={rebuildingDetail}
+                  onClick={async () => {
+                    if (!isAuthenticated) {
+                      onRequireAuth('상세페이지 고도화 및 영상 반영은 어드민 로그인 후 실행할 수 있습니다.');
+                      return;
+                    }
+                    setRebuildingDetail(true);
+                    try {
+                      const videoUrls = detailVideoInput
+                        .split(/\r?\n/)
+                        .map((s) => s.trim())
+                        .filter((s) => s.startsWith('http'));
+                      const res = await apiRequest<{ product: StoreProduct }>(
+                        `/api/admin/products/${detailModalProduct.id}/rebuild-detail`,
+                        {
+                          method: 'POST',
+                          admin: true,
+                          body: { videoUrls },
+                        },
+                      );
+                      setDetailModalProduct(res.product);
+                      onNotify(
+                        `상세페이지 고도화 완료 (상세이미지 ${res.product.detailImageUrls?.length ?? 0}컷 · 영상 ${res.product.videoUrls?.length ?? 0}건)`,
+                      );
+                      onRefresh();
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : '상세페이지 재구성 실패');
+                    } finally {
+                      setRebuildingDetail(false);
+                    }
+                  }}
+                  className="shrink-0 rounded-xl bg-[#0F4C3A] px-4 py-2 text-xs font-extrabold text-white hover:bg-[#0B3B2D] disabled:opacity-50"
+                >
+                  {rebuildingDetail ? '분석·재구성 중...' : '원본 이미지·영상 반영 재구성'}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto bg-slate-100 p-4">
+              {detailModalProduct.detailHtml ? (
+                <iframe
+                  title="상세페이지 미리보기"
+                  sandbox="allow-popups allow-same-origin"
+                  srcDoc={detailModalProduct.detailHtml}
+                  className="h-[58vh] w-full rounded-xl border border-slate-200 bg-white"
+                />
+              ) : (
+                <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-xs text-slate-600">
+                  상단의 &apos;원본 이미지·영상 반영 재구성&apos; 버튼을 누르면 도매 문구를 제거하고 고품격 상세페이지와 영상을 자동 생성합니다.
+                </div>
+              )}
             </div>
           </div>
         </div>

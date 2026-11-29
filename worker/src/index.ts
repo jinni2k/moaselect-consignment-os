@@ -22,6 +22,15 @@ import {
   parseMarketResearchCsv,
 } from '../../shared/src/engines/marketRadarEngine.js';
 import {
+  normalizeBuyerOriginCountry,
+  sanitizeBuyerFacingText,
+} from '../../shared/src/engines/complianceEngine.js';
+import {
+  buildProductPageBlueprint,
+  renderPremiumProductDetailHtml,
+} from '../../shared/src/engines/productPageBuilder.js';
+import { runRealtimeOrderLifecycleSimulation } from '../../shared/src/engines/orderLifecycleSimulator.js';
+import {
   canTransitionOrder,
   classifyAndDraftCsReply,
   resolveClaimAutomatically,
@@ -184,13 +193,17 @@ function toPublicStoreProduct(p: StoreProduct) {
     returnShippingFeeKrw: p.returnShippingFeeKrw,
     remoteAreaShippingFeeKrw: p.remoteAreaShippingFeeKrw,
     stockQty: p.stockQty,
-    originCountry: p.originCountry,
+    originCountry: normalizeBuyerOriginCountry(p.originCountry),
     kcCertNumber: p.kcCertNumber,
     avgDispatchDays: p.avgDispatchDays,
     thumbnailUrl: p.thumbnailUrl,
     imageUrls: p.imageUrls,
-    description: p.description,
-    legalNotice: stripHtmlTags(p.legalNotice),
+    detailImageUrls: p.detailImageUrls ?? [],
+    videoUrls: p.videoUrls ?? [],
+    detailHtml: p.detailHtml,
+    pageBlueprint: p.pageBlueprint,
+    description: sanitizeBuyerFacingText(p.description),
+    legalNotice: sanitizeBuyerFacingText(stripHtmlTags(p.legalNotice)),
     options: p.options.map((o) => ({
       optionCode: o.optionCode,
       optionName: o.optionName,
@@ -546,7 +559,7 @@ async function runLiveDomemeSourcing(
       canMergeShipping: raw.canMergeShipping,
       taxInvoiceAvailable: raw.taxInvoiceAvailable,
       kcCertNumber: raw.kcCertNumber,
-      originCountry: raw.originCountry,
+      originCountry: normalizeBuyerOriginCountry(raw.originCountry),
       supplierId: raw.supplierId,
       supplierName: raw.supplierName,
       supplierGrade: raw.supplierGrade,
@@ -554,11 +567,16 @@ async function runLiveDomemeSourcing(
       supplierReturnRate: raw.supplierReturnRate,
       thumbnailUrl: raw.thumbnailUrl,
       imageUrls: raw.imageUrls,
+      detailImageUrls: raw.detailImageUrls ?? existing?.detailImageUrls ?? [],
+      videoUrls:
+        raw.videoUrls && raw.videoUrls.length > 0
+          ? raw.videoUrls
+          : (existing?.videoUrls ?? []),
       description: ev.compliance.sanitizedDescription,
       legalNotice: ev.compliance.legalNoticeHtml,
       options: raw.options.map((o) => ({
         optionCode: o.optionCode,
-        optionName: o.optionName,
+        optionName: sanitizeBuyerFacingText(o.optionName),
         supplyDeltaKrw: o.priceDeltaKrw,
         sellingDeltaKrw: Math.round((o.priceDeltaKrw * 1.45) / 100) * 100,
         stockQty: o.stockQty,
@@ -573,6 +591,30 @@ async function runLiveDomemeSourcing(
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
+    const bp = buildProductPageBlueprint({
+      title: product.title,
+      catalogCode: product.catalogCode,
+      categoryName: product.categoryName,
+      originCountry: product.originCountry,
+      avgDispatchDays: product.avgDispatchDays,
+      sellingPriceKrw: product.sellingPriceKrw,
+      marketReferencePriceKrw: product.marketReferencePriceKrw,
+      customerShippingFeeKrw: product.customerShippingFeeKrw,
+      returnShippingFeeKrw: product.returnShippingFeeKrw,
+      kcCertNumber: product.kcCertNumber,
+      thumbnailUrl: product.thumbnailUrl,
+      detailImageUrls: product.detailImageUrls,
+      videoUrls: product.videoUrls,
+      options: product.options,
+      keywords: product.keywords,
+      rawSpecEntries: raw.rawSpecEntries,
+    });
+    product.pageBlueprint = bp;
+    product.description = bp.subheadline;
+    product.detailHtml = renderPremiumProductDetailHtml(bp, product.legalNotice, {
+      target: 'STOREFRONT',
+      representativeImageUrl: product.thumbnailUrl,
+    });
 
     await upsertProduct(db, product);
   }
@@ -1810,7 +1852,7 @@ export default {
           canMergeShipping: adj.canMergeShipping,
           taxInvoiceAvailable: adj.taxInvoiceAvailable,
           kcCertNumber: adj.kcCertNumber,
-          originCountry: adj.originCountry,
+          originCountry: normalizeBuyerOriginCountry(adj.originCountry),
           supplierId: adj.supplierId,
           supplierName: adj.supplierName,
           supplierGrade: adj.supplierGrade,
@@ -1818,11 +1860,16 @@ export default {
           supplierReturnRate: adj.supplierReturnRate,
           thumbnailUrl: adj.thumbnailUrl,
           imageUrls: adj.imageUrls,
+          detailImageUrls: adj.detailImageUrls ?? existing?.detailImageUrls ?? [],
+          videoUrls:
+            adj.videoUrls && adj.videoUrls.length > 0
+              ? adj.videoUrls
+              : (existing?.videoUrls ?? []),
           description: evaluation.compliance.sanitizedDescription,
           legalNotice: evaluation.compliance.legalNoticeHtml,
           options: adj.options.map((o) => ({
             optionCode: o.optionCode,
-            optionName: o.optionName,
+            optionName: sanitizeBuyerFacingText(o.optionName),
             supplyDeltaKrw: o.priceDeltaKrw,
             sellingDeltaKrw: Math.round((o.priceDeltaKrw * 1.45) / 100) * 100,
             stockQty: o.stockQty,
@@ -1837,6 +1884,30 @@ export default {
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
         };
+        const bp = buildProductPageBlueprint({
+          title: product.title,
+          catalogCode: product.catalogCode,
+          categoryName: product.categoryName,
+          originCountry: product.originCountry,
+          avgDispatchDays: product.avgDispatchDays,
+          sellingPriceKrw: product.sellingPriceKrw,
+          marketReferencePriceKrw: product.marketReferencePriceKrw,
+          customerShippingFeeKrw: product.customerShippingFeeKrw,
+          returnShippingFeeKrw: product.returnShippingFeeKrw,
+          kcCertNumber: product.kcCertNumber,
+          thumbnailUrl: product.thumbnailUrl,
+          detailImageUrls: product.detailImageUrls,
+          videoUrls: product.videoUrls,
+          options: product.options,
+          keywords: product.keywords,
+          rawSpecEntries: adj.rawSpecEntries,
+        });
+        product.pageBlueprint = bp;
+        product.description = bp.subheadline;
+        product.detailHtml = renderPremiumProductDetailHtml(bp, product.legalNotice, {
+          target: 'STOREFRONT',
+          representativeImageUrl: product.thumbnailUrl,
+        });
         await upsertProduct(env.DB, product);
         await emitEvent(
           env.DB,
@@ -2531,6 +2602,164 @@ export default {
         return jsonResp(req, env, { retiredCount: hits.length });
       }
 
+      if (pathname.startsWith('/api/admin/products/') && pathname.endsWith('/rebuild-detail') && req.method === 'POST') {
+        const productId = decodeURIComponent(
+          pathname.slice('/api/admin/products/'.length, -'/rebuild-detail'.length),
+        );
+        const existing = await getProduct(env.DB, productId);
+        if (!existing) {
+          return jsonResp(req, env, { error: 'NOT_FOUND', message: `상품(${productId})을 찾을 수 없습니다.` }, 404);
+        }
+        const body = asObj(await req.json().catch(() => ({})));
+        const customVideos = Array.isArray(body.videoUrls)
+          ? body.videoUrls.filter((v): v is string => typeof v === 'string' && v.trim().startsWith('http'))
+          : undefined;
+        const cfg = await getConfig(env.DB, env);
+        const policy = await getPolicy(env.DB);
+        const apiKey = env.DOMEGGOOK_API_KEY?.trim() || '';
+        const liveRaw = apiKey
+          ? (await fetchLiveDomeggookApiItem({
+              apiKey,
+              endpoint: cfg.endpoint,
+              market: cfg.market,
+              supplierItemNo: existing.supplierItemNo,
+            }).catch(() => null))
+          : null;
+        if (liveRaw) {
+          if (liveRaw.detailImageUrls && liveRaw.detailImageUrls.length > 0) {
+            existing.detailImageUrls = liveRaw.detailImageUrls;
+            existing.imageUrls = [existing.thumbnailUrl, ...liveRaw.detailImageUrls.slice(0, 6)];
+          }
+          if (liveRaw.videoUrls && liveRaw.videoUrls.length > 0 && !customVideos) {
+            existing.videoUrls = Array.from(new Set([...(existing.videoUrls ?? []), ...liveRaw.videoUrls]));
+          }
+          existing.originCountry = normalizeBuyerOriginCountry(liveRaw.originCountry);
+          existing.legalNotice = evaluateSupplierItem(liveRaw, policy, {
+            coupangOutboundCode: cfg.coupangOutboundCode,
+            coupangReturnCenterCode: cfg.coupangReturnCenterCode,
+          }).compliance.legalNoticeHtml;
+        }
+        if (customVideos) {
+          existing.videoUrls = customVideos;
+        }
+        const bp = buildProductPageBlueprint({
+          title: existing.title,
+          catalogCode: existing.catalogCode,
+          categoryName: existing.categoryName,
+          originCountry: existing.originCountry,
+          avgDispatchDays: existing.avgDispatchDays,
+          sellingPriceKrw: existing.sellingPriceKrw,
+          marketReferencePriceKrw: existing.marketReferencePriceKrw,
+          customerShippingFeeKrw: existing.customerShippingFeeKrw,
+          returnShippingFeeKrw: existing.returnShippingFeeKrw,
+          kcCertNumber: existing.kcCertNumber,
+          thumbnailUrl: existing.thumbnailUrl,
+          detailImageUrls: existing.detailImageUrls,
+          videoUrls: existing.videoUrls,
+          options: existing.options,
+          keywords: existing.keywords,
+          rawSpecEntries: liveRaw?.rawSpecEntries,
+        });
+        existing.pageBlueprint = bp;
+        existing.description = bp.subheadline;
+        existing.legalNotice = sanitizeBuyerFacingText(existing.legalNotice);
+        existing.detailHtml = renderPremiumProductDetailHtml(bp, existing.legalNotice, {
+          target: 'STOREFRONT',
+          representativeImageUrl: existing.thumbnailUrl,
+        });
+        existing.updatedAt = new Date().toISOString();
+        await upsertProduct(env.DB, existing);
+        return jsonResp(req, env, { product: existing });
+      }
+
+      if (
+        (pathname === '/api/admin/simulation/order-lifecycle' ||
+          pathname === '/api/admin/simulation/order-lifecycle/stream') &&
+        req.method === 'POST'
+      ) {
+        const body = asObj(await req.json().catch(() => ({})));
+        const allProducts = await listProducts(env.DB);
+        const requestedId = asStr(body.productId);
+        const target =
+          (requestedId ? await getProduct(env.DB, requestedId) : null) ??
+          allProducts.find((p) => p.catalogCode === 'NO. 035') ??
+          allProducts[0];
+        if (!target) {
+          return jsonResp(req, env, { error: 'NOT_FOUND', message: '시뮬레이션 대상 상품을 찾을 수 없습니다.' }, 404);
+        }
+        const policy = await getPolicy(env.DB);
+        const cfg = await getConfig(env.DB, env);
+        const rawChannel = asStr(body.channel, 'COUPANG_WING');
+        const channel = (
+          rawChannel === 'NAVER_SMARTSTORE' || rawChannel === 'OWN_MALL' || rawChannel === 'COUPANG_WING'
+            ? rawChannel
+            : 'COUPANG_WING'
+        ) as SalesChannel;
+        const quantity = Math.max(1, Math.min(10, Math.round(asNum(body.quantity, 1))));
+        const optionCode = asStr(body.optionCode) || undefined;
+        const includeStockout = body.includeStockoutGuardTest !== false;
+
+        if (pathname.endsWith('/stream')) {
+          const stepDelayMs = Math.max(0, Math.min(800, Math.round(asNum(body.stepDelayMs, 180))));
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({
+            async start(controller) {
+              const send = (eventName: string, payload: unknown) => {
+                controller.enqueue(
+                  encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`),
+                );
+              };
+              try {
+                const report = await runRealtimeOrderLifecycleSimulation({
+                  product: target,
+                  policy,
+                  channel,
+                  optionCode,
+                  quantity,
+                  emoneyBalanceKrw: cfg.emoneyBalanceKrw,
+                  includeStockoutGuardTest: includeStockout,
+                  stepDelayMs,
+                  onStage: (evt) => send('stage', evt),
+                });
+                send('complete', { report });
+              } catch (err) {
+                send('error', {
+                  message: err instanceof Error ? err.message : '실시간 시뮬레이션 오류',
+                });
+              } finally {
+                controller.close();
+              }
+            },
+          });
+          return new Response(stream, {
+            headers: {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache, no-transform',
+              ...corsHeaders(req, env),
+            },
+          });
+        }
+
+        const report = await runRealtimeOrderLifecycleSimulation({
+          product: target,
+          policy,
+          channel,
+          optionCode,
+          quantity,
+          emoneyBalanceKrw: cfg.emoneyBalanceKrw,
+          includeStockoutGuardTest: includeStockout,
+          stepDelayMs: 0,
+        });
+        await emitEvent(
+          env.DB,
+          'P3_AUTO_DISPATCH',
+          report.allPassed ? 'SUCCESS' : 'WARN',
+          `[실시간 매수→발주→정산 시뮬레이션] ${report.catalogCode} (${report.stages.length}단계 ${report.allPassed ? '전부 통과' : '주의'})`,
+          `채널 ${report.channel} · 순이익 ${report.realizedNetProfitKrw.toLocaleString()}원(${(report.realizedNetMarginRate * 100).toFixed(1)}%) · 송장 ${report.trackingNumber ?? '-'}`,
+        );
+        return jsonResp(req, env, { report });
+      }
+
       if (pathname === '/api/admin/events/stream') {
         // SSE heartbeat for Workers (returns recent events snapshot cleanly)
         const events = (await env.DB.prepare('SELECT data_json FROM autopilot_events ORDER BY created_at DESC LIMIT 5').all<{ data_json: string }>()).results;
@@ -2552,5 +2781,19 @@ export default {
 
   async scheduled(_controller: unknown, env: WorkerEnv): Promise<void> {
     await runLiveStockAndMarginSync(env.DB, env);
+    // Also trigger full autopilot cycle (Coupang/Naver order polling, auto-dispatch, tracking sync) on Fixed-IP server
+    const adminKey = env.ADMIN_API_KEY?.trim() || '';
+    const fixedIpBase = (env.FIXED_IP_API_BASE?.trim() || 'https://35-212-218-148.sslip.io').replace(/\/$/, '');
+    if (adminKey) {
+      await fetch(`${fixedIpBase}/api/admin/autopilot/tick`, {
+        method: 'POST',
+        headers: {
+          'x-admin-key': adminKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ forceConfirmDelivered: false }),
+        signal: AbortSignal.timeout(25000),
+      }).catch(() => undefined);
+    }
   },
 };

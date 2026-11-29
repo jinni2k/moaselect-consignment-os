@@ -6,6 +6,8 @@ import type {
   SupplierProductOption,
 } from '../types.js';
 import { inferCategoryFromText } from './domemeLivePublicScraper.js';
+import { normalizeBuyerOriginCountry } from '../engines/complianceEngine.js';
+import { extractMediaFromSupplierHtml } from '../engines/productPageBuilder.js';
 
 export const DEFAULT_DOMEGGOOK_ENDPOINT = 'https://www.domeggook.com/ssl/api/';
 
@@ -80,7 +82,7 @@ export function parseDomeggookSelectOpt(
   return [
     {
       optionCode: `DM-${supplierItemNo}-STD`,
-      optionName: '기본 구성 (도매꾹 Open API)',
+      optionName: '기본 구성',
       priceDeltaKrw: 0,
       stockQty: fallbackStock,
       active: fallbackStock > 0,
@@ -255,7 +257,48 @@ export function mapDomeggookItemViewToSupplierItem(
       ? Math.max(1, parseDomeggookTieredNumber(qty.supplyUnit, 1))
       : Math.max(1, parseDomeggookTieredNumber(qty.domeMoq, 1));
 
-  const originCountry = String(detail.country ?? '대한민국').trim() || '대한민국';
+  const originCountry = normalizeBuyerOriginCountry(String(detail.country ?? '대한민국'));
+  const optionHint =
+    parsedOptions.length > 1
+      ? ` 총 ${parsedOptions.length}가지 옵션 중 선택 가능합니다.`
+      : '';
+
+  const descContents = asRecord(desc.contents);
+  const descHtml = String(descContents.item ?? '');
+  const extractedMedia = extractMediaFromSupplierHtml(descHtml, {
+    canUseImage,
+    extraVideoCandidates: [
+      typeof root.movie === 'string' ? root.movie : undefined,
+      typeof asRecord(root.movie).url === 'string' ? String(asRecord(root.movie).url) : undefined,
+      typeof root.video === 'string' ? root.video : undefined,
+      typeof asRecord(basis.movie).url === 'string' ? String(asRecord(basis.movie).url) : undefined,
+      typeof descContents.video === 'string' ? String(descContents.video) : undefined,
+    ],
+    maxDetailImages: 10,
+  });
+
+  const rawSpecEntries: Array<{ label: string; value: string }> = [];
+  for (const dutyItem of dutyItems) {
+    const rec = asRecord(dutyItem);
+    const label = String(rec.name ?? '').trim();
+    const val = String(rec.desc ?? '').trim();
+    if (
+      label &&
+      val &&
+      !/상세정보|별도표기|참조/.test(val) &&
+      !/제조사|공급사|전화번호|약관|청약철회|분쟁/.test(label)
+    ) {
+      rawSpecEntries.push({ label, value: val });
+    }
+  }
+  const sizeStr = String(detail.size ?? '').trim();
+  const weightStr = String(detail.weight ?? '').trim();
+  if (sizeStr && sizeStr !== '0' && sizeStr !== '0.0') {
+    rawSpecEntries.push({ label: '제품 크기', value: sizeStr });
+  }
+  if (weightStr && weightStr !== '0' && weightStr !== '0.0') {
+    rawSpecEntries.push({ label: '제품 무게', value: weightStr });
+  }
 
   return {
     supplierSource: 'DOMEGGOOK',
@@ -279,18 +322,21 @@ export function mapDomeggookItemViewToSupplierItem(
     remoteAreaShippingFeeKrw,
     returnShippingFeeKrw,
     supplierId: String(seller.id ?? 'dome_seller'),
-    supplierName: String(seller.nick ?? '도매꾹 공식공급사'),
+    supplierName: String(seller.nick ?? '협력 제조사'),
     supplierGrade,
     avgDispatchDays,
     supplierReturnRate: 0.018,
     demandScore: Math.min(96, Math.max(74, 72 + Math.min(18, sellerRank * 3) + (isPower ? 6 : 0))),
     thumbnailUrl: thumbUrl,
-    imageUrls: [thumbUrl],
+    imageUrls: [thumbUrl, ...extractedMedia.detailImageUrls.slice(0, 6)],
+    detailImageUrls: extractedMedia.detailImageUrls,
+    videoUrls: extractedMedia.videoUrls,
+    rawSpecEntries,
     imageWidthPx: 1000,
     imageHeightPx: 1000,
     hasWhiteBackground: true,
     hasImageWatermark: false,
-    detailDescription: `도매꾹·도매매 공식 Open API(v4.6) 연동 상품(${options.supplierItemNo})입니다. 원산지 ${originCountry}, 평균 출고일 ${avgDispatchDays}일, 제주 +${jejuFee.toLocaleString()}원 / 도서산간 +${islandFee.toLocaleString()}원 기준 실시간 동기화됩니다.`,
+    detailDescription: `${title}.${optionHint} 제조국 ${originCountry}. 결제 확인 후 평일 기준 순차 출고됩니다.`,
     options: parsedOptions,
     keywords: rawKwList.slice(0, 10),
     sourceUrl:

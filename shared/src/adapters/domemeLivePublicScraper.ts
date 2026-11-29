@@ -1,4 +1,6 @@
 import type { SupplierItemRaw } from '../types.js';
+import { normalizeBuyerOriginCountry } from '../engines/complianceEngine.js';
+import { extractMediaFromSupplierHtml } from '../engines/productPageBuilder.js';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -204,7 +206,7 @@ export async function fetchLiveDomemeItem(
         .replace(/<[^>]+>/g, ' ')
         .replace(/판매자정보|더보기|우수판매자|단골등록|파워판매자/g, ''),
     );
-    const sellerName = sellerText.split(' ').filter(Boolean)[0]?.slice(0, 28) || '도매매 공식공급사';
+    const sellerName = sellerText.split(' ').filter(Boolean)[0]?.slice(0, 28) || '협력 제조사';
 
     // Origin country
     const originRaw = decodeHtmlEntities(
@@ -254,6 +256,11 @@ export async function fetchLiveDomemeItem(
       ),
     ).slice(0, 8);
 
+      const extractedMedia = extractMediaFromSupplierHtml(supBody, {
+      canUseImage,
+      maxDetailImages: 10,
+    });
+
     return {
       supplierSource: 'DOMEGGOOK',
       supplierItemNo: cleanNo,
@@ -269,7 +276,7 @@ export async function fetchLiveDomemeItem(
       taxInvoiceAvailable,
       kcCertRequired,
       kcCertNumber,
-      originCountry,
+      originCountry: normalizeBuyerOriginCountry(originCountry),
       shippingType: supplierShippingFeeKrw === 0 ? 'FREE' : 'PAID',
       supplierShippingFeeKrw,
       canMergeShipping,
@@ -282,16 +289,18 @@ export async function fetchLiveDomemeItem(
       supplierReturnRate: 0.018,
       demandScore,
       thumbnailUrl: ogImg,
-      imageUrls: [ogImg],
+      imageUrls: [ogImg, ...extractedMedia.detailImageUrls.slice(0, 6)],
+      detailImageUrls: extractedMedia.detailImageUrls,
+      videoUrls: extractedMedia.videoUrls,
       imageWidthPx: 1000,
       imageHeightPx: 1000,
       hasWhiteBackground: true,
       hasImageWatermark: false,
-      detailDescription: `도매매 실물 위탁공급 상품(${cleanNo})입니다. 원산지 ${originCountry}, 평균 출고일 ${avgDispatchDays}일, 제주 +${jejuFee.toLocaleString()}원 / 도서산간 +${islandFee.toLocaleString()}원 기준 실시간 연동됩니다.`,
+      detailDescription: `${rawTitle}. 제조국 ${normalizeBuyerOriginCountry(originCountry)}. 결제 확인 후 평일 기준 순차 출고됩니다.`,
       options: [
         {
           optionCode: `DM-${cleanNo}-STD`,
-          optionName: '기본 구성 (실시간 연동)',
+          optionName: '기본 구성',
           priceDeltaKrw: 0,
           stockQty,
           active: stockQty > 0,

@@ -523,6 +523,7 @@ export function AdminConsolePage() {
             {activeTab === 'OPERATIONS' &&
               (authStatus.authenticated ? (
                 <OperationsAndLedgerTab
+                  products={products}
                   orders={orders}
                   claims={claims}
                   tickets={tickets}

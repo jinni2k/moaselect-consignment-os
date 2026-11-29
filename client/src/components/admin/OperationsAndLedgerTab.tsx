@@ -4,6 +4,7 @@ import type {
   CsTicketRecord,
   LedgerEntryRecord,
   OrderRecord,
+  StoreProduct,
 } from '@shared/types';
 import { Download, RefreshCw, Send } from 'lucide-react';
 import { apiRequest, buildApiUrl, getAdminAuthHeaders } from '../../lib/apiClient';
@@ -14,8 +15,10 @@ import {
   formatPercent,
   ORDER_STATUS_LABELS,
 } from '../../lib/formatters';
+import { LiveOrderSimulatorPanel } from './LiveOrderSimulatorPanel';
 
 interface Props {
+  products: StoreProduct[];
   orders: OrderRecord[];
   claims: ClaimRecord[];
   tickets: CsTicketRecord[];
@@ -25,6 +28,7 @@ interface Props {
 }
 
 export function OperationsAndLedgerTab({
+  products,
   orders,
   claims,
   tickets,
@@ -109,6 +113,8 @@ export function OperationsAndLedgerTab({
 
   return (
     <div className="space-y-6">
+      <LiveOrderSimulatorPanel products={products} onNotify={onNotify} />
+
       {/* Orders Pipeline */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">

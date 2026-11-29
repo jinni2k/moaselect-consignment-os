@@ -9,6 +9,45 @@ import type { ComplianceIssue, ComplianceResult, SupplierItemRaw } from '../type
 
 const KC_NUMBER_PATTERN = /^[A-Z0-9]{2,6}-[A-Z0-9-]{4,24}$/i;
 
+export const BUYER_FORBIDDEN_WHOLESALE_RE =
+  /(도매꾹|도매매|Open\s*API(?:\(v[\d.]+\))?|공급코드|위탁공급|위탁판매|실시간\s*동기화|실시간\s*연동|자동화\s*고객센터|협력공급사)/gi;
+
+export function normalizeBuyerOriginCountry(rawOrigin?: string | null): string {
+  const cleaned = String(rawOrigin ?? '').trim();
+  if (!cleaned) return '상세페이지 표기';
+  if (/대한민국|한국|국산|국내산/.test(cleaned)) return '대한민국';
+
+  // Domeggook returns hierarchical codes such as "수입산_아시아_중국" or "수입산_유럽_독일"
+  if (cleaned.includes('_')) {
+    const parts = cleaned
+      .split('_')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (last && !/^(수입산|해외|기타|아시아|유럽|북미|남미|오세아니아|아프리카)$/.test(last)) {
+      return last;
+    }
+    if (last && last !== '수입산') {
+      return `해외(${last})`;
+    }
+    return '해외 수입산';
+  }
+
+  return cleaned.replace(/^수입산\s*[:/-]?\s*/i, '').trim() || '상세페이지 표기';
+}
+
+export function sanitizeBuyerFacingText(rawText: string): string {
+  let cleaned = String(rawText ?? '');
+  cleaned = cleaned
+    .replace(/도매꾹[·\s/,-]*도매매/gi, '')
+    .replace(BUYER_FORBIDDEN_WHOLESALE_RE, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return cleaned;
+}
+
 export function sanitizeProductTitle(rawTitle: string): string {
   let cleaned = rawTitle;
   for (const pattern of TITLE_SPAM_PATTERNS) {
@@ -36,22 +75,27 @@ export function sanitizeDescriptionText(rawDesc: string): string {
     const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     cleaned = cleaned.replace(new RegExp(escaped, 'gi'), '[법정표기 정제됨]');
   }
-  return cleaned.replace(/\s+\n/g, '\n').trim();
+  return sanitizeBuyerFacingText(cleaned.replace(/\s+\n/g, '\n'));
 }
 
 export function generateLegalNotice(item: SupplierItemRaw, cleanTitle: string): string {
+  const origin = normalizeBuyerOriginCountry(item.originCountry);
   const kcLine = item.kcCertRequired
     ? `KC 안전인증번호: ${item.kcCertNumber ?? '미확인(판매불가)'}`
     : 'KC 안전인증 대상 여부: 해당없음';
+  const dispatchWindow =
+    item.avgDispatchDays <= 1.2
+      ? '평일 기준 1~2일 이내 출고'
+      : `평일 기준 1~${Math.min(5, Math.ceil(item.avgDispatchDays) + 1)}일 이내 출고`;
 
   return [
-    `품명 및 모델명: ${cleanTitle} (공급코드 ${item.supplierItemNo})`,
+    `품명 및 모델명: ${cleanTitle}`,
     kcLine,
-    `제조국(원산지): ${item.originCountry}`,
-    `공급사/제조원: ${item.supplierName} (도매꾹·도매매 공식 위탁공급)`,
-    `배송 안내: 결제 확인 후 평균 ${item.avgDispatchDays}영업일 이내 출고 (제주·도서산간 추가 배송비 ${item.remoteAreaShippingFeeKrw.toLocaleString()}원)`,
+    `제조국(원산지): ${origin}`,
+    '판매원/제조원: 마켓스탑 (제조원 상세페이지 표기)',
+    `배송 안내: 결제 확인 후 ${dispatchWindow} (제주·도서산간 지역 추가 배송비 발생)`,
     `교환·반품 안내: 수령 후 7일 이내 신청 가능. 단순 변심 시 왕복 반품 배송비 ${(item.returnShippingFeeKrw * 2).toLocaleString()}원(편도 ${item.returnShippingFeeKrw.toLocaleString()}원), 상품 불량·오배송 시 판매자 전액 부담.`,
-    '소비자 상담 및 A/S 책임: 모아셀렉트 자동화 고객센터 (1:1 문의 및 24시간 내 자동 응답 지원)',
+    '소비자 상담 및 A/S 안내: 마켓스탑 고객센터 (주문 채널 1:1 문의 이용)',
   ].join('\n');
 }
 

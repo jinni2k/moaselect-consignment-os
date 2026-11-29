@@ -560,7 +560,7 @@ export class DomeggookAdapter {
     return {
       supplierItemNo: itemNo,
       market: 'supply',
-      title: `[도매꾹 직소싱] 프리미엄 생활 수납 멀티 정리 트레이 #${itemNo.slice(-4)}`,
+      title: `프리미엄 생활 수납 멀티 정리 트레이 #${itemNo.slice(-4)}`,
       categoryCode: '02_01_01_00_00',
       categoryName: '수납·정리',
       supplyPriceKrw: supply,
@@ -578,7 +578,7 @@ export class DomeggookAdapter {
       remoteAreaShippingFeeKrw: 3500,
       returnShippingFeeKrw: 3000,
       supplierId: 'sup_direct_sc',
-      supplierName: '도매매 직소싱 공급사',
+      supplierName: '협력 제조사',
       supplierGrade: 'GOLD',
       avgDispatchDays: 1.2,
       supplierReturnRate: 0.018,
@@ -589,12 +589,12 @@ export class DomeggookAdapter {
       imageHeightPx: 1000,
       hasWhiteBackground: true,
       hasImageWatermark: false,
-      detailDescription: `도매꾹 상품번호 ${itemNo} 직접 URL 소싱을 통해 수집된 위탁 전용 상품입니다.`,
+      detailDescription: '실용적인 공간 활용이 가능한 프리미엄 생활 수납 멀티 정리 트레이입니다.',
       options: [
         { optionCode: 'STD-WHT', optionName: '화이트 기본형', priceDeltaKrw: 0, stockQty: 70, active: true },
         { optionCode: 'STD-GRY', optionName: '웜그레이 기본형', priceDeltaKrw: 500, stockQty: 50, active: true },
       ],
-      keywords: ['수납트레이', '정리함', '도매꾹'],
+      keywords: ['수납트레이', '정리함', '생활수납'],
       sourceUrl: `https://www.domeggook.com/${itemNo}`,
       fetchedAt: new Date().toISOString(),
     };

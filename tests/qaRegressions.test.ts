@@ -173,7 +173,8 @@ describe('Pre-Launch QA Security, Compliance, Parity & Marketplace Payload Regre
     expect(cpPayload.outboundShippingPlaceCode).toBe(24490704);
     expect(cpPayload.afterServiceContactNumber).not.toBe('070-0000-0000');
     const cpItem0 = (cpPayload.items as Array<Record<string, unknown>>)[0]!;
-    expect(cpItem0.modelNo).toBe('MS-48832400');
+    expect(cpItem0.modelNo).toBe('NO.001');
+    expect(String(cpItem0.modelNo)).not.toContain('48832400');
     expect(Array.isArray(cpItem0.attributes)).toBe(true);
 
     const nvPayload = buildNaverSmartStorePayload(storeProduct, naverPlan, {

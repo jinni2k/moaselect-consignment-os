@@ -211,6 +211,9 @@ export interface SupplierItemRaw {
   demandScore: number;
   thumbnailUrl: string;
   imageUrls: string[];
+  detailImageUrls?: string[];
+  videoUrls?: string[];
+  rawSpecEntries?: Array<{ label: string; value: string }>;
   imageWidthPx?: number;
   imageHeightPx?: number;
   hasWhiteBackground?: boolean;
@@ -415,6 +418,10 @@ export interface StoreProduct {
   supplierReturnRate: number;
   thumbnailUrl: string;
   imageUrls: string[];
+  detailImageUrls?: string[];
+  videoUrls?: string[];
+  detailHtml?: string;
+  pageBlueprint?: ProductPageBlueprint;
   description: string;
   legalNotice: string;
   options: StoreProductOption[];
@@ -717,4 +724,88 @@ export interface MarketRadarReport {
   matches: ReverseSourcingMatch[];
   naverOpenApiConfigured: boolean;
   scannedAt: string;
+}
+
+export interface ProductPageMediaAsset {
+  type: 'IMAGE' | 'VIDEO_MP4' | 'VIDEO_EMBED';
+  url: string;
+  posterUrl?: string;
+  caption?: string;
+}
+
+export interface ProductPageSpecRow {
+  label: string;
+  value: string;
+}
+
+export interface ProductPageBlueprint {
+  eyebrow: string;
+  headline: string;
+  subheadline: string;
+  keyMetrics: Array<{ label: string; value: string }>;
+  highlights: Array<{ title: string; body: string }>;
+  optionComparisons: Array<{
+    optionName: string;
+    priceKrw: number;
+    priceDeltaKrw: number;
+    available: boolean;
+  }>;
+  specRows: ProductPageSpecRow[];
+  careAndInstallTips: string[];
+  marketBenchmarkSummary: string | null;
+  media: ProductPageMediaAsset[];
+  hasVideo: boolean;
+  detailImageCount: number;
+  generatedAt: string;
+}
+
+export type OrderSimulationStageId =
+  | 'S01_MARKET_ORDER_RECEIVED'
+  | 'S02_PRODUCT_AND_OPTION_MATCH'
+  | 'S03_LIVE_STOCK_AND_MARGIN_GUARD'
+  | 'S04_EMONEY_SUFFICIENCY_CHECK'
+  | 'S05_SUPPLIER_AUTO_DISPATCH'
+  | 'S06_MARKETPLACE_ACKNOWLEDGE'
+  | 'S07_TRACKING_POLL_AND_PUSH'
+  | 'S08_DELIVERY_AND_CONFIRM'
+  | 'S09_VAT_PROFIT_LEDGER_SETTLE'
+  | 'S10_EXCEPTION_ZERO_COST_GUARD';
+
+export interface OrderSimulationStageEvent {
+  stageIndex: number;
+  totalStages: number;
+  stageId: OrderSimulationStageId;
+  title: string;
+  status: 'RUNNING' | 'PASSED' | 'FAILED' | 'SKIPPED';
+  durationMs: number;
+  summary: string;
+  evidence: Record<string, string | number | boolean | null>;
+  timestamp: string;
+}
+
+export interface OrderSimulationReport {
+  simulationId: string;
+  channel: SalesChannel;
+  productId: string;
+  catalogCode: string;
+  productTitle: string;
+  optionCode: string;
+  optionName: string;
+  quantity: number;
+  totalPaidKrw: number;
+  directCostKrw: number;
+  channelFeeKrw: number;
+  vatPayableKrw: number;
+  realizedNetProfitKrw: number;
+  realizedNetMarginRate: number;
+  emoneyBeforeKrw: number;
+  emoneyAfterKrw: number;
+  supplierOrderNo: string | null;
+  courierName: string | null;
+  trackingNumber: string | null;
+  stockoutGuardVerified: boolean;
+  allPassed: boolean;
+  startedAt: string;
+  completedAt: string;
+  stages: OrderSimulationStageEvent[];
 }

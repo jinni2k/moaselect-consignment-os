@@ -1,4 +1,9 @@
-import type { SalesChannel, StoreProductOption, SupplierSource } from '@shared/types';
+import type {
+  ProductPageBlueprint,
+  SalesChannel,
+  StoreProductOption,
+  SupplierSource,
+} from '@shared/types';
 
 export interface PublicProduct {
   id: string;
@@ -18,6 +23,10 @@ export interface PublicProduct {
   avgDispatchDays: number;
   thumbnailUrl: string;
   imageUrls: string[];
+  detailImageUrls?: string[];
+  videoUrls?: string[];
+  detailHtml?: string;
+  pageBlueprint?: ProductPageBlueprint;
   description: string;
   legalNotice: string;
   options: StoreProductOption[];

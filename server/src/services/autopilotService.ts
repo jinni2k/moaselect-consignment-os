@@ -5,6 +5,7 @@ import {
   CURATED_MARKET_BENCHMARKS,
   SUPPLIER_DIRECTORY,
   buildChannelListingPlans,
+  buildProductPageBlueprint,
   calculateMarginBreakdown,
   canTransitionOrder,
   classifyAndDraftCsReply,
@@ -14,10 +15,17 @@ import {
   evaluateSupplierItem,
   fetchMarketDemandSignal,
   isRemotePostalCode,
+  normalizeBuyerOriginCountry,
   parseMarketResearchCsv,
+  renderPremiumProductDetailHtml,
   resolveClaimAutomatically,
+  runRealtimeOrderLifecycleSimulation,
+  sanitizeBuyerFacingText,
   searchDomeggookCrossRankPopularItems,
   solveBestShippingAndPrice,
+  type OrderSimulationReport,
+  type OrderSimulationStageEvent,
+  type ProductHistoricalContext,
   type AutopilotEventRecord,
   type ChannelUploadMode,
   type ClaimReason,
@@ -250,7 +258,7 @@ export class AutopilotService {
         canMergeShipping: raw.canMergeShipping,
         taxInvoiceAvailable: raw.taxInvoiceAvailable,
         kcCertNumber: raw.kcCertNumber,
-        originCountry: raw.originCountry,
+        originCountry: normalizeBuyerOriginCountry(raw.originCountry),
         supplierId: raw.supplierId,
         supplierName: raw.supplierName,
         supplierGrade: raw.supplierGrade,
@@ -258,11 +266,16 @@ export class AutopilotService {
         supplierReturnRate: raw.supplierReturnRate,
         thumbnailUrl: raw.thumbnailUrl,
         imageUrls: raw.imageUrls,
+        detailImageUrls: raw.detailImageUrls ?? existing?.detailImageUrls ?? [],
+        videoUrls:
+          raw.videoUrls && raw.videoUrls.length > 0
+            ? raw.videoUrls
+            : (existing?.videoUrls ?? []),
         description: evaluation.compliance.sanitizedDescription,
         legalNotice: evaluation.compliance.legalNoticeHtml,
         options: raw.options.map((o) => ({
           optionCode: o.optionCode,
-          optionName: o.optionName,
+          optionName: sanitizeBuyerFacingText(o.optionName),
           supplyDeltaKrw: o.priceDeltaKrw,
           sellingDeltaKrw: Math.round((o.priceDeltaKrw * 1.45) / 100) * 100,
           stockQty: o.stockQty,
@@ -277,6 +290,7 @@ export class AutopilotService {
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       };
+      this.applyRichProductDetail(product, raw.rawSpecEntries);
 
       this.db.upsertProduct(product);
     }
@@ -2185,7 +2199,7 @@ export class AutopilotService {
       canMergeShipping: adjustedRaw.canMergeShipping,
       taxInvoiceAvailable: adjustedRaw.taxInvoiceAvailable,
       kcCertNumber: adjustedRaw.kcCertNumber,
-      originCountry: adjustedRaw.originCountry,
+      originCountry: normalizeBuyerOriginCountry(adjustedRaw.originCountry),
       supplierId: adjustedRaw.supplierId,
       supplierName: adjustedRaw.supplierName,
       supplierGrade: adjustedRaw.supplierGrade,
@@ -2193,11 +2207,16 @@ export class AutopilotService {
       supplierReturnRate: adjustedRaw.supplierReturnRate,
       thumbnailUrl: adjustedRaw.thumbnailUrl,
       imageUrls: adjustedRaw.imageUrls,
+      detailImageUrls: adjustedRaw.detailImageUrls ?? existing?.detailImageUrls ?? [],
+      videoUrls:
+        adjustedRaw.videoUrls && adjustedRaw.videoUrls.length > 0
+          ? adjustedRaw.videoUrls
+          : (existing?.videoUrls ?? []),
       description: evaluation.compliance.sanitizedDescription,
       legalNotice: evaluation.compliance.legalNoticeHtml,
       options: adjustedRaw.options.map((o) => ({
         optionCode: o.optionCode,
-        optionName: o.optionName,
+        optionName: sanitizeBuyerFacingText(o.optionName),
         supplyDeltaKrw: o.priceDeltaKrw,
         sellingDeltaKrw: Math.round((o.priceDeltaKrw * 1.45) / 100) * 100,
         stockQty: o.stockQty,
@@ -2212,18 +2231,192 @@ export class AutopilotService {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
+    this.applyRichProductDetail(product, adjustedRaw.rawSpecEntries);
 
     this.db.upsertProduct(product);
     this.emitEvent(
       'P1_SOURCING',
       'SUCCESS',
       `[레이더 역소싱 적재] ${product.catalogCode} ${product.title}`,
-      `${bundleQty === 2 ? '2개입 세트' : '단품'} · 상태 ${finalStatus} · 순이익 ${product.netProfitKrw.toLocaleString()}원 (${(product.netMarginRate * 100).toFixed(1)}%)`,
+      `${bundleQty === 2 ? '2개입 세트' : '단품'} · 상태 ${finalStatus} · 순이익 ${product.netProfitKrw.toLocaleString()}원 (${(product.netMarginRate * 100).toFixed(1)}%) · 상세이미지 ${product.detailImageUrls?.length ?? 0}컷`,
       'PRODUCT',
       product.id,
     );
 
     return { product, evaluation };
+  }
+
+  private buildHistoricalContextForCategory(
+    categoryName: string,
+    marketKeywordHint?: string,
+  ): ProductHistoricalContext {
+    const allProducts = this.db.listProducts();
+    const similar = allProducts.filter((p) => p.categoryName === categoryName);
+    const similarIds = new Set(similar.map((p) => p.id));
+    const orders = this.db.listOrders();
+    const claims = this.db.listClaims();
+
+    const categoryOrders = orders.filter((o) =>
+      o.items.some((it) => similarIds.has(it.productId)),
+    );
+    const orderNos = new Set(categoryOrders.map((o) => o.orderNumber));
+    const categoryClaims = claims.filter((c) => orderNos.has(c.orderNumber));
+    const reasonCounts = new Map<string, number>();
+    for (const c of categoryClaims) {
+      reasonCounts.set(c.reason, (reasonCounts.get(c.reason) ?? 0) + 1);
+    }
+    const commonReturnReasons = Array.from(reasonCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([reason]) => reason);
+
+    const categoryAvgPriceKrw =
+      similar.length > 0
+        ? Math.round(similar.reduce((acc, p) => acc + p.sellingPriceKrw, 0) / similar.length)
+        : null;
+
+    return {
+      categoryOrderCount: categoryOrders.length,
+      categoryReturnCount: categoryClaims.length,
+      commonReturnReasons,
+      similarProductCount: similar.length,
+      categoryAvgPriceKrw,
+      marketKeywordHint,
+    };
+  }
+
+  private applyRichProductDetail(
+    product: StoreProduct,
+    rawSpecEntries?: Array<{ label: string; value: string }>,
+    marketKeywordHint?: string,
+  ): void {
+    const historicalContext = this.buildHistoricalContextForCategory(
+      product.categoryName,
+      marketKeywordHint,
+    );
+    const blueprint = buildProductPageBlueprint({
+      title: product.title,
+      catalogCode: product.catalogCode,
+      categoryName: product.categoryName,
+      originCountry: product.originCountry,
+      avgDispatchDays: product.avgDispatchDays,
+      sellingPriceKrw: product.sellingPriceKrw,
+      marketReferencePriceKrw: product.marketReferencePriceKrw,
+      customerShippingFeeKrw: product.customerShippingFeeKrw,
+      returnShippingFeeKrw: product.returnShippingFeeKrw,
+      kcCertNumber: product.kcCertNumber,
+      thumbnailUrl: product.thumbnailUrl,
+      detailImageUrls: product.detailImageUrls ?? product.imageUrls.slice(1),
+      videoUrls: product.videoUrls ?? [],
+      options: product.options,
+      keywords: product.keywords,
+      rawSpecEntries,
+      historicalContext,
+    });
+    product.originCountry = normalizeBuyerOriginCountry(product.originCountry);
+    product.description = sanitizeBuyerFacingText(blueprint.subheadline);
+    product.legalNotice = sanitizeBuyerFacingText(product.legalNotice);
+    product.pageBlueprint = blueprint;
+    product.detailHtml = renderPremiumProductDetailHtml(blueprint, product.legalNotice, {
+      target: 'STOREFRONT',
+      representativeImageUrl: product.thumbnailUrl,
+    });
+  }
+
+  public async rebuildProductDetailPage(
+    productIdOrNo: string,
+    options?: { videoUrls?: string[]; marketKeywordHint?: string },
+  ): Promise<{ product: StoreProduct }> {
+    const product = this.db.getProductById(productIdOrNo);
+    if (!product) {
+      throw new Error(`상품(${productIdOrNo})을 찾을 수 없습니다.`);
+    }
+
+    // Refresh licensed detail images & videos directly from Domeggook Open API when available
+    const creds = this.getDomeggookCredentials();
+    const liveRaw = await this.domeggook
+      .fetchItemDetail(creds, product.supplierItemNo)
+      .catch(() => null);
+
+    if (liveRaw) {
+      if (liveRaw.detailImageUrls && liveRaw.detailImageUrls.length > 0) {
+        product.detailImageUrls = liveRaw.detailImageUrls;
+        product.imageUrls = [product.thumbnailUrl, ...liveRaw.detailImageUrls.slice(0, 6)];
+      }
+      if (liveRaw.videoUrls && liveRaw.videoUrls.length > 0 && !options?.videoUrls) {
+        product.videoUrls = Array.from(new Set([...(product.videoUrls ?? []), ...liveRaw.videoUrls]));
+      }
+      product.originCountry = normalizeBuyerOriginCountry(liveRaw.originCountry);
+      product.legalNotice = evaluateSupplierItem(liveRaw, this.db.getMarginPolicy(), {
+        coupangOutboundCode: this.db.getIntegrationConfig().coupangOutboundCode,
+        coupangReturnCenterCode: this.db.getIntegrationConfig().coupangReturnCenterCode,
+      }).compliance.legalNoticeHtml;
+    }
+
+    if (options?.videoUrls) {
+      product.videoUrls = options.videoUrls;
+    }
+
+    this.applyRichProductDetail(product, liveRaw?.rawSpecEntries, options?.marketKeywordHint);
+    product.updatedAt = new Date().toISOString();
+    this.db.upsertProduct(product);
+
+    this.emitEvent(
+      'P1_SOURCING',
+      'SUCCESS',
+      `[상세페이지 고도화] ${product.catalogCode} ${product.title}`,
+      `상세이미지 ${product.detailImageUrls?.length ?? 0}컷 · 영상 ${product.videoUrls?.length ?? 0}건 반영 · 도매문구 0건 정제 완료.`,
+      'PRODUCT',
+      product.id,
+    );
+
+    return { product };
+  }
+
+  public async runOrderLifecycleSimulation(
+    params: {
+      productId?: string;
+      channel?: SalesChannel;
+      optionCode?: string;
+      quantity?: number;
+      includeStockoutGuardTest?: boolean;
+      stepDelayMs?: number;
+    },
+    onStage?: (event: OrderSimulationStageEvent) => void | Promise<void>,
+  ): Promise<OrderSimulationReport> {
+    const allProducts = this.db.listProducts();
+    const target =
+      (params.productId ? this.db.getProductById(params.productId) : null) ??
+      allProducts.find((p) => p.catalogCode === 'NO. 035') ??
+      allProducts[0];
+    if (!target) {
+      throw new Error('시뮬레이션 대상 상품을 찾을 수 없습니다.');
+    }
+
+    const policy = this.db.getMarginPolicy();
+    const cfg = this.db.getIntegrationConfig();
+    const report = await runRealtimeOrderLifecycleSimulation({
+      product: target,
+      policy,
+      channel: params.channel ?? 'COUPANG_WING',
+      optionCode: params.optionCode,
+      quantity: params.quantity ?? 1,
+      emoneyBalanceKrw: cfg.emoneyBalanceKrw,
+      includeStockoutGuardTest: params.includeStockoutGuardTest ?? true,
+      stepDelayMs: params.stepDelayMs ?? 150,
+      onStage,
+    });
+
+    this.emitEvent(
+      'P3_AUTO_DISPATCH',
+      report.allPassed ? 'SUCCESS' : 'WARN',
+      `[실시간 매수→발주→정산 시뮬레이션] ${report.catalogCode} (${report.stages.length}단계 ${report.allPassed ? '전부 통과' : '주의'})`,
+      `채널 ${report.channel} · 순이익 ${report.realizedNetProfitKrw.toLocaleString()}원(${(report.realizedNetMarginRate * 100).toFixed(1)}%) · 송장 ${report.trackingNumber ?? '-'} · 품절0원가드 ${report.stockoutGuardVerified ? '검증완료' : '생략'}`,
+      'ORDER',
+      report.simulationId,
+    );
+
+    return report;
   }
 
   // =========================================================================
