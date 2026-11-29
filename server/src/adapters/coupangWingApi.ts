@@ -68,6 +68,15 @@ export interface CoupangSellerProductCreateResult {
   raw?: Record<string, unknown>;
 }
 
+export interface CoupangSellerProductItemSummary {
+  vendorItemId: string;
+  sellerProductItemId?: string;
+  itemName?: string;
+  externalVendorSku?: string;
+  salePrice?: number;
+  maximumBuyCount?: number;
+}
+
 export interface CoupangSellerProductDetailResult {
   ok: boolean;
   status: number;
@@ -77,7 +86,19 @@ export interface CoupangSellerProductDetailResult {
   displayCategoryCode?: number;
   vendorUserId?: string;
   requested?: boolean;
+  vendorItemIds?: string[];
+  items?: CoupangSellerProductItemSummary[];
+  rawData?: Record<string, unknown>;
   message?: string;
+}
+
+export interface CoupangVendorItemControlResult {
+  ok: boolean;
+  status: number;
+  vendorItemId: string;
+  action: 'STOP_SALE' | 'RESUME_SALE' | 'UPDATE_QUANTITY' | 'UPDATE_PRICE';
+  code?: string;
+  message: string;
 }
 
 export interface CoupangOrdersheetItem {
@@ -440,6 +461,22 @@ export async function getCoupangSellerProduct(
       message: String(res.json.message ?? `HTTP ${res.status}`),
     };
   }
+  const rawItems = Array.isArray(data.items) ? (data.items as Record<string, unknown>[]) : [];
+  const items: CoupangSellerProductItemSummary[] = rawItems.map((it) => ({
+    vendorItemId: it.vendorItemId !== undefined && it.vendorItemId !== null ? String(it.vendorItemId) : '',
+    sellerProductItemId:
+      it.sellerProductItemId !== undefined && it.sellerProductItemId !== null
+        ? String(it.sellerProductItemId)
+        : undefined,
+    itemName: it.itemName ? String(it.itemName) : undefined,
+    externalVendorSku: it.externalVendorSku ? String(it.externalVendorSku) : undefined,
+    salePrice: typeof it.salePrice === 'number' ? it.salePrice : undefined,
+    maximumBuyCount: typeof it.maximumBuyCount === 'number' ? it.maximumBuyCount : undefined,
+  }));
+  const vendorItemIds = items
+    .map((it) => it.vendorItemId.trim())
+    .filter((id) => /^\d+$/.test(id) && id !== '0');
+
   return {
     ok: true,
     status: res.status,
@@ -450,6 +487,149 @@ export async function getCoupangSellerProduct(
       typeof data.displayCategoryCode === 'number' ? data.displayCategoryCode : undefined,
     vendorUserId: data.vendorUserId ? String(data.vendorUserId) : undefined,
     requested: typeof data.requested === 'boolean' ? data.requested : undefined,
+    vendorItemIds,
+    items,
+    rawData: data,
+  };
+}
+
+export function buildCoupangSellerProductUpdatePayload(
+  sellerProductId: string,
+  basePayload: Record<string, unknown>,
+  existingItems?: CoupangSellerProductItemSummary[],
+): Record<string, unknown> {
+  const cloned = structuredClone(basePayload);
+  const numericSellerProductId = Number(sellerProductId);
+  cloned.sellerProductId =
+    Number.isFinite(numericSellerProductId) && numericSellerProductId > 0
+      ? numericSellerProductId
+      : sellerProductId;
+
+  if (Array.isArray(cloned.items) && existingItems && existingItems.length > 0) {
+    const bySku = new Map<string, CoupangSellerProductItemSummary>();
+    for (const ex of existingItems) {
+      if (ex.externalVendorSku) {
+        bySku.set(ex.externalVendorSku, ex);
+      }
+    }
+    cloned.items = (cloned.items as Record<string, unknown>[]).map((item, idx) => {
+      const sku = typeof item.externalVendorSku === 'string' ? item.externalVendorSku : '';
+      const matched = (sku ? bySku.get(sku) : undefined) ?? existingItems[idx];
+      if (!matched) return item;
+      const next = { ...item };
+      if (matched.sellerProductItemId && /^\d+$/.test(matched.sellerProductItemId)) {
+        next.sellerProductItemId = Number(matched.sellerProductItemId);
+      }
+      if (matched.vendorItemId && /^\d+$/.test(matched.vendorItemId) && matched.vendorItemId !== '0') {
+        next.vendorItemId = Number(matched.vendorItemId);
+      }
+      return next;
+    });
+  }
+
+  return cloned;
+}
+
+export async function stopCoupangVendorItemSale(
+  creds: CoupangWingAuthInput,
+  vendorItemId: string,
+): Promise<CoupangVendorItemControlResult> {
+  const cleanId = vendorItemId.trim();
+  const res = await coupangRequest(
+    creds,
+    'PUT',
+    `/v2/providers/seller_api/apis/api/v1/marketplace/vendor-items/${encodeURIComponent(cleanId)}/sales/stop`,
+  );
+  const code = String(res.json.code ?? '');
+  const ok = res.ok && code !== 'ERROR';
+  return {
+    ok,
+    status: res.status,
+    vendorItemId: cleanId,
+    action: 'STOP_SALE',
+    code,
+    message: ok
+      ? `쿠팡 옵션(${cleanId}) 판매중지 완료`
+      : `쿠팡 옵션(${cleanId}) 판매중지 실패(${res.status}): ${String(res.json.message ?? '오류')}`,
+  };
+}
+
+export async function resumeCoupangVendorItemSale(
+  creds: CoupangWingAuthInput,
+  vendorItemId: string,
+): Promise<CoupangVendorItemControlResult> {
+  const cleanId = vendorItemId.trim();
+  const res = await coupangRequest(
+    creds,
+    'PUT',
+    `/v2/providers/seller_api/apis/api/v1/marketplace/vendor-items/${encodeURIComponent(cleanId)}/sales/resume`,
+  );
+  const code = String(res.json.code ?? '');
+  const ok = res.ok && code !== 'ERROR';
+  return {
+    ok,
+    status: res.status,
+    vendorItemId: cleanId,
+    action: 'RESUME_SALE',
+    code,
+    message: ok
+      ? `쿠팡 옵션(${cleanId}) 판매재개 완료`
+      : `쿠팡 옵션(${cleanId}) 판매재개 실패(${res.status}): ${String(res.json.message ?? '오류')}`,
+  };
+}
+
+export async function updateCoupangVendorItemQuantity(
+  creds: CoupangWingAuthInput,
+  vendorItemId: string,
+  quantity: number,
+): Promise<CoupangVendorItemControlResult> {
+  const cleanId = vendorItemId.trim();
+  const safeQty = Math.max(0, Math.min(99999, Math.floor(quantity)));
+  const res = await coupangRequest(
+    creds,
+    'PUT',
+    `/v2/providers/seller_api/apis/api/v1/marketplace/vendor-items/${encodeURIComponent(cleanId)}/quantities/${safeQty}`,
+  );
+  const code = String(res.json.code ?? '');
+  const ok = res.ok && code !== 'ERROR';
+  return {
+    ok,
+    status: res.status,
+    vendorItemId: cleanId,
+    action: 'UPDATE_QUANTITY',
+    code,
+    message: ok
+      ? `쿠팡 옵션(${cleanId}) 재고 ${safeQty}개 반영 완료`
+      : `쿠팡 옵션(${cleanId}) 재고 반영 실패(${res.status}): ${String(res.json.message ?? '오류')}`,
+  };
+}
+
+export async function updateCoupangVendorItemPrice(
+  creds: CoupangWingAuthInput,
+  vendorItemId: string,
+  priceKrw: number,
+  forceSalePriceUpdate = true,
+): Promise<CoupangVendorItemControlResult> {
+  const cleanId = vendorItemId.trim();
+  const safePrice = Math.max(100, Math.round(priceKrw / 10) * 10);
+  const query = forceSalePriceUpdate ? 'forceSalePriceUpdate=true' : '';
+  const res = await coupangRequest(
+    creds,
+    'PUT',
+    `/v2/providers/seller_api/apis/api/v1/marketplace/vendor-items/${encodeURIComponent(cleanId)}/prices/${safePrice}`,
+    query,
+  );
+  const code = String(res.json.code ?? '');
+  const ok = res.ok && code !== 'ERROR';
+  return {
+    ok,
+    status: res.status,
+    vendorItemId: cleanId,
+    action: 'UPDATE_PRICE',
+    code,
+    message: ok
+      ? `쿠팡 옵션(${cleanId}) 판매가 ${safePrice.toLocaleString()}원 반영 완료`
+      : `쿠팡 옵션(${cleanId}) 판매가 반영 실패(${res.status}): ${String(res.json.message ?? '오류')}`,
   };
 }
 

@@ -3,6 +3,7 @@ import {
   WINNING_NICHE_PRESETS,
   buildSupplierCsvTemplate,
   summarizeProductMerchandising,
+  type ExportableMarketplaceChannel,
   type MerchandisingGrade,
   type MerchandisingProfile,
   type StoreProduct,
@@ -13,6 +14,7 @@ import {
 import {
   AlertOctagon,
   Code2,
+  Download,
   ExternalLink,
   FileSpreadsheet,
   Film,
@@ -24,7 +26,7 @@ import {
   Upload,
   Zap,
 } from 'lucide-react';
-import { ApiError, apiRequest } from '../../lib/apiClient';
+import { ApiError, apiRequest, downloadAdminCsv } from '../../lib/apiClient';
 import { MarketRadarPanel } from './MarketRadarPanel';
 import {
   formatKrw,
@@ -88,6 +90,7 @@ export function SourcingAndProductsTab({
   const [csvText, setCsvText] = useState('');
   const [importingCsv, setImportingCsv] = useState(false);
   const [showCsvImporter, setShowCsvImporter] = useState(false);
+  const [exportingChannel, setExportingChannel] = useState<ExportableMarketplaceChannel | null>(null);
   const [gradeFilter, setGradeFilter] = useState<'ALL' | 'S' | 'A' | 'B' | 'CD'>('ALL');
   const [running, setRunning] = useState(false);
   const [uploadingProductId, setUploadingProductId] = useState<string | null>(null);
@@ -204,6 +207,32 @@ export function SourcingAndProductsTab({
       }
     };
     reader.readAsText(file, 'UTF-8');
+  };
+
+  const handleExportChannelCsv = async (channel: ExportableMarketplaceChannel, label: string) => {
+    if (!isAuthenticated) {
+      onRequireAuth(`${label} 일괄등록 CSV 내보내기는 어드민 계정 로그인 후 이용할 수 있습니다.`);
+      return;
+    }
+    setExportingChannel(channel);
+    try {
+      const slug = channel.toLowerCase().replace(/_/g, '-');
+      const res = await downloadAdminCsv(
+        `/api/admin/channels/export/${channel}`,
+        `moaselect-${slug}-bulk.csv`,
+      );
+      onNotify(
+        `[${label}] 일괄등록 CSV 다운로드 완료 (${res.rowCount !== null ? `${res.rowCount}개 상품` : res.filename})`,
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onRequireAuth(err.message);
+      } else {
+        onNotify(err instanceof Error ? err.message : `${label} CSV 내보내기 실패`);
+      }
+    } finally {
+      setExportingChannel(null);
+    }
   };
 
   const handleRunSourcing = async (e: React.FormEvent) => {
@@ -620,6 +649,59 @@ export function SourcingAndProductsTab({
             </div>
           </div>
         )}
+      </section>
+
+      {/* 6-Channel Bulk Upload CSV Export Bar (4 Additional Marketplaces + Coupang/Naver Backup) */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-extrabold text-slate-900">
+              추가 4대 마켓 및 쿠팡·네이버 일괄등록 CSV 내보내기
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              채널별 수수료·배송비·순마진 적합 심사를 통과한 진열 상품을 각 마켓 셀러센터 양식(UTF-8 BOM CSV, 도매 문구 0건 정제 상세 HTML 포함)으로 즉시 다운로드합니다.
+            </p>
+          </div>
+          <span className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-600 tabular-nums">
+            진열 기준 {products.filter((p) => p.status === 'PUBLISHED' && p.stockQty > 0).length}종
+          </span>
+        </div>
+        <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-6">
+          {(
+            [
+              { id: 'ELEVEN_ST', label: '11번가 셀러오피스', tag: '추가 4대 마켓' },
+              { id: 'GMARKET_AUCTION', label: 'G마켓·옥션 ESM+', tag: '추가 4대 마켓' },
+              { id: 'KAKAO_TALKSTORE', label: '카카오 톡스토어', tag: '추가 4대 마켓' },
+              { id: 'LOTTE_ON', label: '롯데온 스토어센터', tag: '추가 4대 마켓' },
+              { id: 'COUPANG_WING', label: '쿠팡 윙 백업', tag: 'API 백업' },
+              { id: 'NAVER_SMARTSTORE', label: '스마트스토어 백업', tag: 'API 백업' },
+            ] as const
+          ).map((ch) => {
+            const eligible = products.filter(
+              (p) =>
+                p.status === 'PUBLISHED' &&
+                p.stockQty > 0 &&
+                p.channelPlans.some((cp) => cp.channel === ch.id && cp.status === 'SYNCED'),
+            ).length;
+            const isExporting = exportingChannel === ch.id;
+            return (
+              <button
+                key={ch.id}
+                type="button"
+                disabled={isExporting || eligible === 0}
+                onClick={() => void handleExportChannelCsv(ch.id, ch.label)}
+                className="flex flex-col items-start justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-left transition hover:border-[#0F4C3A] hover:bg-emerald-50/40 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <span className="text-[10px] font-bold text-slate-500">{ch.tag}</span>
+                <span className="mt-1 text-xs font-extrabold text-slate-900">{ch.label}</span>
+                <span className="mt-2 inline-flex items-center gap-1 text-[11px] font-bold text-[#0F4C3A] tabular-nums">
+                  <Download className="h-3 w-3" />
+                  {isExporting ? '생성 중...' : `${eligible}건 CSV 받기`}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       </section>
 
       {/* Live Products + Real-Time Inventory & Margin Shock Test Controls */}

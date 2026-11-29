@@ -30,6 +30,7 @@ import {
   sanitizeBuyerFacingText,
   searchDomeggookCrossRankPopularItems,
   solveBestShippingAndPrice,
+  summarizeProductMerchandising,
   type OrderSimulationReport,
   type OrderSimulationStageEvent,
   type ProductHistoricalContext,
@@ -481,10 +482,13 @@ export class AutopilotService {
     pausedMarginCount: number;
     outOfStockCount: number;
     restockedCount: number;
+    channelPushedCount: number;
   }> {
     const policy = this.db.getMarginPolicy();
     const cfg = this.db.getIntegrationConfig();
     const creds = this.getDomeggookCredentials();
+    const wingCreds = this.getCoupangCredentials();
+    const naverCreds = this.getNaverCredentials();
     const products = this.db.listProducts().filter((p) => p.status !== 'RETIRED');
 
     let checkedCount = 0;
@@ -492,6 +496,44 @@ export class AutopilotService {
     let pausedMarginCount = 0;
     let outOfStockCount = 0;
     let restockedCount = 0;
+    let channelPushedCount = 0;
+
+    const pushGuardToLiveChannels = async (
+      target: StoreProduct,
+      action: 'OUT_OF_STOCK' | 'PAUSE_MARGIN' | 'REPRICE' | 'RESTOCK',
+    ): Promise<void> => {
+      try {
+        const pushRes = await this.channels.pushLiveChannelInventoryGuard({
+          product: target,
+          action,
+          coupangCreds: wingCreds,
+          naverCreds,
+        });
+        if (pushRes.coupang.attempted || pushRes.naver.attempted) {
+          channelPushedCount += 1;
+          const allOk =
+            (!pushRes.coupang.attempted || pushRes.coupang.ok) &&
+            (!pushRes.naver.attempted || pushRes.naver.ok);
+          this.emitEvent(
+            'P2_MARGIN_GUARD',
+            allOk ? 'INFO' : 'WARN',
+            `[실채널 ${action} 역전송] ${target.catalogCode}`,
+            `쿠팡: ${pushRes.coupang.message} / 네이버: ${pushRes.naver.message}`,
+            'PRODUCT',
+            target.id,
+          );
+        }
+      } catch (err) {
+        this.emitEvent(
+          'P2_MARGIN_GUARD',
+          'WARN',
+          `[실채널 ${action} 역전송 예외] ${target.catalogCode}`,
+          err instanceof Error ? err.message : String(err),
+          'PRODUCT',
+          target.id,
+        );
+      }
+    };
 
     const extCreds = this.getExtendedSupplierCredentials();
     for (const product of products) {
@@ -547,6 +589,7 @@ export class AutopilotService {
             'PRODUCT',
             updated.id,
           );
+          await pushGuardToLiveChannels(updated, 'OUT_OF_STOCK');
         }
         this.db.upsertProduct(updated);
         continue;
@@ -605,6 +648,7 @@ export class AutopilotService {
             'PRODUCT',
             updated.id,
           );
+          await pushGuardToLiveChannels(updated, 'REPRICE');
         } else if (policy.autoPauseOnMarginBreach) {
           updated.netProfitKrw = currentMargin.netProfitKrw;
           updated.netMarginRate = currentMargin.netMarginRate;
@@ -624,6 +668,7 @@ export class AutopilotService {
             'PRODUCT',
             updated.id,
           );
+          await pushGuardToLiveChannels(updated, 'PAUSE_MARGIN');
         }
       } else {
         updated.netProfitKrw = currentMargin.netProfitKrw;
@@ -640,6 +685,7 @@ export class AutopilotService {
             'PRODUCT',
             updated.id,
           );
+          await pushGuardToLiveChannels(updated, 'RESTOCK');
         }
       }
 
@@ -652,6 +698,7 @@ export class AutopilotService {
       pausedMarginCount,
       outOfStockCount,
       restockedCount,
+      channelPushedCount,
     };
   }
 
@@ -2608,10 +2655,16 @@ export class AutopilotService {
         product.videoUrls = Array.from(new Set([...(product.videoUrls ?? []), ...liveRaw.videoUrls]));
       }
       product.originCountry = normalizeBuyerOriginCountry(liveRaw.originCountry);
-      product.legalNotice = evaluateSupplierItem(liveRaw, this.db.getMarginPolicy(), {
+      const evaluated = evaluateSupplierItem(liveRaw, this.db.getMarginPolicy(), {
         coupangOutboundCode: this.db.getIntegrationConfig().coupangOutboundCode,
         coupangReturnCenterCode: this.db.getIntegrationConfig().coupangReturnCenterCode,
-      }).compliance.legalNoticeHtml;
+      });
+      product.legalNotice = evaluated.compliance.legalNoticeHtml;
+      product.merchandising = evaluated.merchandising;
+    }
+
+    if (!product.merchandising) {
+      product.merchandising = summarizeProductMerchandising(product);
     }
 
     if (options?.videoUrls) {

@@ -41,7 +41,21 @@ export interface NaverOriginProductDetailResult {
   channelProductDisplayStatusType?: string;
   naverShoppingRegistration?: boolean;
   name?: string;
+  stockQuantity?: number;
+  salePrice?: number;
+  raw?: Record<string, unknown>;
   message?: string;
+}
+
+export interface NaverOriginProductPatchResult {
+  ok: boolean;
+  status: number;
+  originProductNo: string;
+  statusType?: string;
+  channelProductDisplayStatusType?: string;
+  stockQuantity?: number;
+  salePrice?: number;
+  message: string;
 }
 
 export interface NaverProductOrderItem {
@@ -319,6 +333,218 @@ export async function getNaverOriginProduct(
         ? sc.naverShoppingRegistration
         : undefined,
     name: op.name ? String(op.name) : undefined,
+    stockQuantity: typeof op.stockQuantity === 'number' ? op.stockQuantity : undefined,
+    salePrice: typeof op.salePrice === 'number' ? op.salePrice : undefined,
+    raw: json,
+  };
+}
+
+export function buildNaverStatusAndStockPatchBody(
+  currentRaw: Record<string, unknown>,
+  patch: {
+    statusType?: 'SALE' | 'OUTOFSTOCK' | 'SUSPENSION';
+    channelProductDisplayStatusType?: 'ON' | 'SUSPENSION';
+    naverShoppingRegistration?: boolean;
+    stockQuantity?: number;
+    salePrice?: number;
+  },
+): Record<string, unknown> {
+  const originProduct = structuredClone(
+    (currentRaw.originProduct ?? {}) as Record<string, unknown>,
+  );
+  const smartstoreChannelProduct = structuredClone(
+    (currentRaw.smartstoreChannelProduct ?? {}) as Record<string, unknown>,
+  );
+
+  if (patch.statusType) {
+    originProduct.statusType = patch.statusType;
+  }
+  if (typeof patch.stockQuantity === 'number' && Number.isFinite(patch.stockQuantity)) {
+    originProduct.stockQuantity = Math.max(0, Math.min(99999, Math.floor(patch.stockQuantity)));
+  }
+  if (typeof patch.salePrice === 'number' && Number.isFinite(patch.salePrice) && patch.salePrice >= 100) {
+    originProduct.salePrice = Math.max(100, Math.round(patch.salePrice / 10) * 10);
+  }
+  if (patch.channelProductDisplayStatusType) {
+    smartstoreChannelProduct.channelProductDisplayStatusType = patch.channelProductDisplayStatusType;
+  }
+  if (typeof patch.naverShoppingRegistration === 'boolean') {
+    smartstoreChannelProduct.naverShoppingRegistration = patch.naverShoppingRegistration;
+  }
+
+  return { originProduct, smartstoreChannelProduct };
+}
+
+export async function patchNaverOriginProductStatusAndStock(
+  creds: NaverCommerceAuthInput,
+  originProductNo: string,
+  patch: {
+    statusType?: 'SALE' | 'OUTOFSTOCK' | 'SUSPENSION';
+    channelProductDisplayStatusType?: 'ON' | 'SUSPENSION';
+    naverShoppingRegistration?: boolean;
+    stockQuantity?: number;
+    salePrice?: number;
+  },
+): Promise<NaverOriginProductPatchResult> {
+  const current = await getNaverOriginProduct(creds, originProductNo);
+  if (!current.ok || !current.raw) {
+    return {
+      ok: false,
+      status: current.status,
+      originProductNo,
+      message: `네이버 원상품(${originProductNo}) 조회 실패(${current.status}): ${current.message ?? '오류'}`,
+    };
+  }
+
+  const body = buildNaverStatusAndStockPatchBody(current.raw, patch);
+  const { accessToken } = await issueNaverCommerceToken(creds);
+  const putRes = await fetch(
+    `${NAVER_COMMERCE_BASE}/v2/products/origin-products/${encodeURIComponent(originProductNo)}`,
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    },
+  );
+  const putJson = (await putRes.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!putRes.ok) {
+    return {
+      ok: false,
+      status: putRes.status,
+      originProductNo,
+      message: `네이버 원상품(${originProductNo}) 상태·재고 갱신 실패(${putRes.status}): ${String(putJson.message ?? JSON.stringify(putJson).slice(0, 160))}`,
+    };
+  }
+
+  const op = body.originProduct as Record<string, unknown>;
+  const sc = body.smartstoreChannelProduct as Record<string, unknown>;
+  return {
+    ok: true,
+    status: putRes.status,
+    originProductNo,
+    statusType: typeof op.statusType === 'string' ? op.statusType : undefined,
+    channelProductDisplayStatusType:
+      typeof sc.channelProductDisplayStatusType === 'string'
+        ? sc.channelProductDisplayStatusType
+        : undefined,
+    stockQuantity: typeof op.stockQuantity === 'number' ? op.stockQuantity : undefined,
+    salePrice: typeof op.salePrice === 'number' ? op.salePrice : undefined,
+    message: `네이버 원상품(${originProductNo}) 갱신 완료 (상태 ${String(op.statusType ?? '-')} / 전시 ${String(sc.channelProductDisplayStatusType ?? '-')} / 재고 ${String(op.stockQuantity ?? '-')})`,
+  };
+}
+
+export async function updateNaverSmartStoreProductLive(
+  creds: NaverCommerceAuthInput,
+  originProductNo: string,
+  payload: Record<string, unknown>,
+  representativeImageUrl?: string,
+  options?: { privateDraft?: boolean },
+): Promise<{
+  ok: boolean;
+  status: number;
+  originProductNo?: string;
+  smartstoreChannelProductNo?: string;
+  uploadedImageUrl?: string;
+  verifiedStatusType?: string;
+  verifiedDisplayStatus?: string;
+  message: string;
+}> {
+  const existing = await getNaverOriginProduct(creds, originProductNo);
+  if (!existing.ok) {
+    return {
+      ok: false,
+      status: existing.status,
+      message: `네이버 기존 원상품(${originProductNo}) 조회 실패(${existing.status}): ${existing.message ?? '오류'}`,
+    };
+  }
+
+  const { accessToken } = await issueNaverCommerceToken(creds);
+  const bodyPayload = structuredClone(payload);
+  const privateDraft = options?.privateDraft === true;
+  const origin = (bodyPayload.originProduct ?? {}) as Record<string, unknown>;
+  const channel = (bodyPayload.smartstoreChannelProduct ?? {}) as Record<string, unknown>;
+
+  if (privateDraft) {
+    origin.statusType = 'SUSPENSION';
+    channel.channelProductDisplayStatusType = 'SUSPENSION';
+    channel.naverShoppingRegistration = false;
+  } else {
+    origin.statusType = 'SALE';
+    channel.channelProductDisplayStatusType = 'ON';
+    channel.naverShoppingRegistration = true;
+  }
+
+  let uploadedUrl: string | undefined;
+  const existingOrigin = (existing.raw?.originProduct ?? {}) as Record<string, unknown>;
+  const existingImages = existingOrigin.images as Record<string, unknown> | undefined;
+
+  if (representativeImageUrl && representativeImageUrl.startsWith('http')) {
+    const naverImg = await uploadNaverProductImage(accessToken, representativeImageUrl).catch(
+      () => null,
+    );
+    if (naverImg) {
+      uploadedUrl = naverImg;
+      origin.images = { representativeImage: { url: naverImg } };
+      let existingDetail = String(origin.detailContent ?? '');
+      if (existingDetail.includes(representativeImageUrl)) {
+        existingDetail = existingDetail.split(representativeImageUrl).join(naverImg);
+      }
+      origin.detailContent = existingDetail;
+    } else if (existingImages) {
+      origin.images = existingImages;
+    }
+  } else if (existingImages) {
+    origin.images = existingImages;
+  }
+
+  bodyPayload.originProduct = origin;
+  bodyPayload.smartstoreChannelProduct = channel;
+
+  const putRes = await fetch(
+    `${NAVER_COMMERCE_BASE}/v2/products/origin-products/${encodeURIComponent(originProductNo)}`,
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(bodyPayload),
+      signal: AbortSignal.timeout(15000),
+    },
+  );
+  const json = (await putRes.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!putRes.ok) {
+    return {
+      ok: false,
+      status: putRes.status,
+      uploadedImageUrl: uploadedUrl,
+      message: `네이버 기존 상품 수정 오류(${putRes.status}): ${JSON.stringify(json).slice(0, 200)}`,
+    };
+  }
+
+  const check = await getNaverOriginProduct(creds, originProductNo).catch(() => null);
+  const verifiedStatusType = check?.ok ? check.statusType : String(origin.statusType ?? '');
+  const verifiedDisplayStatus = check?.ok
+    ? check.channelProductDisplayStatusType
+    : String(channel.channelProductDisplayStatusType ?? '');
+
+  return {
+    ok: true,
+    status: putRes.status,
+    originProductNo,
+    smartstoreChannelProductNo: json.smartstoreChannelProductNo
+      ? String(json.smartstoreChannelProductNo)
+      : originProductNo,
+    uploadedImageUrl: uploadedUrl,
+    verifiedStatusType,
+    verifiedDisplayStatus,
+    message: privateDraft
+      ? `네이버 기존 원상품(${originProductNo}) 비공개 수정 완료 (중복생성 차단 · 상태 ${verifiedStatusType} / 전시 ${verifiedDisplayStatus})`
+      : `네이버 기존 원상품(${originProductNo}) LIVE 공개 전환·수정 완료 (중복생성 차단 · 상태 ${verifiedStatusType} / 전시 ${verifiedDisplayStatus})`,
   };
 }
 

@@ -11,6 +11,7 @@ import {
   CONSIGNMENT_EXCEPTION_PLAYBOOK,
   SELLER_MANUAL_RULES,
   WINNING_NICHE_PRESETS,
+  buildMarketplaceBulkExportCsv,
   buildPublicChannelBadges,
   calculateMarginBreakdown,
   channelSyncRequestSchema,
@@ -22,6 +23,7 @@ import {
   enrichChannelListingPlanTruth,
   hashAdminPassword,
   integrationConfigUpdateSchema,
+  isExportableMarketplaceChannel,
   issueAdminSessionToken,
   marginPolicyPatchSchema,
   marginSimulateSchema,
@@ -979,6 +981,27 @@ export function createApp(options?: {
     }
     db.upsertProduct(product);
     res.json({ ok: true, id: product.id, status: product.status });
+  });
+
+  app.get('/api/admin/channels/export/:channel', requireAdmin, (req, res) => {
+    const rawChannel = String(req.params.channel ?? '').trim().toUpperCase();
+    if (!isExportableMarketplaceChannel(rawChannel)) {
+      res.status(400).json({
+        error: 'INVALID_CHANNEL',
+        message: '지원하지 않는 판매 채널입니다. (ELEVEN_ST, GMARKET_AUCTION, KAKAO_TALKSTORE, LOTTE_ON, COUPANG_WING, NAVER_SMARTSTORE)',
+      });
+      return;
+    }
+    const includeReviewQueue = req.query.includeReview === 'true' || req.query.includeReview === '1';
+    const exported = buildMarketplaceBulkExportCsv({
+      channel: rawChannel,
+      products: db.listProducts(),
+      includeReviewQueue,
+    });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+    res.setHeader('X-Export-Row-Count', String(exported.rowCount));
+    res.send(exported.csv);
   });
 
   app.post('/api/admin/channels/sync', requireAdmin, async (req, res, next) => {

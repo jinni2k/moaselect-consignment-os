@@ -23,11 +23,16 @@ import {
   isSupplierSourceConfigured,
   preserveRealExternalChannelIds,
   resolveSupplierDirectoryWithConfig,
+  summarizeProductMerchandising,
 } from '../../shared/src/engines/selectionEngine.js';
 import {
   parseSupplierCatalogCsv,
   parseZentradeXmlItems,
 } from '../../shared/src/engines/supplierCsvEngine.js';
+import {
+  buildMarketplaceBulkExportCsv,
+  isExportableMarketplaceChannel,
+} from '../../shared/src/engines/channelExportEngine.js';
 import {
   CURATED_MARKET_BENCHMARKS,
   evaluateReverseSourcingMatch,
@@ -2653,6 +2658,43 @@ export default {
         );
       }
 
+      if (pathname.startsWith('/api/admin/channels/export/') && req.method === 'GET') {
+        const rawChannel = decodeURIComponent(
+          pathname.slice('/api/admin/channels/export/'.length),
+        )
+          .trim()
+          .toUpperCase();
+        if (!isExportableMarketplaceChannel(rawChannel)) {
+          return jsonResp(
+            req,
+            env,
+            {
+              error: 'INVALID_CHANNEL',
+              message:
+                '지원하지 않는 판매 채널입니다. (ELEVEN_ST, GMARKET_AUCTION, KAKAO_TALKSTORE, LOTTE_ON, COUPANG_WING, NAVER_SMARTSTORE)',
+            },
+            400,
+          );
+        }
+        const includeReviewQueue =
+          url.searchParams.get('includeReview') === 'true' ||
+          url.searchParams.get('includeReview') === '1';
+        const products = await listProducts(env.DB);
+        const exported = buildMarketplaceBulkExportCsv({
+          channel: rawChannel,
+          products,
+          includeReviewQueue,
+        });
+        return new Response(exported.csv, {
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="${exported.filename}"`,
+            'X-Export-Row-Count': String(exported.rowCount),
+            ...corsHeaders(req, env),
+          },
+        });
+      }
+
       if (pathname === '/api/admin/channels/sync' && req.method === 'POST') {
         const body = (await req.json().catch(() => ({}))) as {
           productId?: string;
@@ -3289,10 +3331,15 @@ export default {
             existing.videoUrls = Array.from(new Set([...(existing.videoUrls ?? []), ...liveRaw.videoUrls]));
           }
           existing.originCountry = normalizeBuyerOriginCountry(liveRaw.originCountry);
-          existing.legalNotice = evaluateSupplierItem(liveRaw, policy, {
+          const evaluated = evaluateSupplierItem(liveRaw, policy, {
             coupangOutboundCode: cfg.coupangOutboundCode,
             coupangReturnCenterCode: cfg.coupangReturnCenterCode,
-          }).compliance.legalNoticeHtml;
+          });
+          existing.legalNotice = evaluated.compliance.legalNoticeHtml;
+          existing.merchandising = evaluated.merchandising;
+        }
+        if (!existing.merchandising) {
+          existing.merchandising = summarizeProductMerchandising(existing);
         }
         if (customVideos) {
           existing.videoUrls = customVideos;

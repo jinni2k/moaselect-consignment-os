@@ -113,6 +113,46 @@ export async function apiRequest<T>(
   }
 }
 
+export async function downloadAdminCsv(path: string, fallbackFilename: string): Promise<{
+  filename: string;
+  rowCount: number | null;
+}> {
+  const res = await fetch(buildApiUrl(path), {
+    method: 'GET',
+    headers: {
+      Accept: 'text/csv, application/json',
+      ...getAdminAuthHeaders(),
+    },
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    let msg = `CSV 다운로드 실패 (${res.status})`;
+    try {
+      const parsed = JSON.parse(text) as { message?: string };
+      if (parsed.message) msg = parsed.message;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new ApiError(msg, res.status, 'CSV_EXPORT_ERROR');
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get('content-disposition') ?? '';
+  const match = cd.match(/filename="?([^";]+)"?/i);
+  const filename = match?.[1] ?? fallbackFilename;
+  const rowCountHeader = res.headers.get('x-export-row-count');
+  const rowCount = rowCountHeader !== null ? Number(rowCountHeader) : null;
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  return { filename, rowCount: Number.isFinite(rowCount) ? rowCount : null };
+}
+
 export async function ensureAdminKey(): Promise<string> {
   const existingToken = getStoredAdminToken();
   if (existingToken) {

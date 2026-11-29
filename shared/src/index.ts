@@ -7,6 +7,7 @@ export * from './engines/marginEngine.js';
 export * from './engines/complianceEngine.js';
 export * from './engines/selectionEngine.js';
 export * from './engines/supplierCsvEngine.js';
+export * from './engines/channelExportEngine.js';
 export * from './engines/marketRadarEngine.js';
 export * from './engines/productPageBuilder.js';
 export * from './engines/orderStateMachine.js';
