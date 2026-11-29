@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
 import {
+  extractMediaFromSupplierHtml,
   normalizeBuyerOriginCountry,
   sanitizeBuyerFacingText,
   type ChannelListingPlan,
+  type OrderRecord,
   type SinglePlatformHealthResult,
   type StoreProduct,
+  type SupplierItemRaw,
 } from '../../../shared/src/index.js';
 
 export interface ExtendedSupplierCredentials {
@@ -109,54 +112,547 @@ export function buildEsmJwtToken(params: {
 }
 
 // =========================================================================
-// 4 ADDITIONAL WHOLESALE SUPPLIER HEALTH PROBES
+// 4 ADDITIONAL WHOLESALE SUPPLIER ADAPTERS (OWNERCLAN GRAPHQL FULL CLIENT +
+// ONCHANNEL / DOMETOPIA / ZENTRADE HEALTH & ONBOARDING PROBES)
 // =========================================================================
+
+const OWNERCLAN_AUTH_URL = 'https://auth.ownerclan.com/auth';
+const OWNERCLAN_GRAPHQL_URL = 'https://api.ownerclan.com/v1/graphql';
+
+function looksLikeJwt(value: string): boolean {
+  const parts = value.trim().split('.');
+  return parts.length === 3 && parts[0]!.startsWith('eyJ');
+}
+
+export async function resolveOwnerclanBearerToken(params: {
+  userId: string;
+  tokenOrPassword: string;
+}): Promise<{ ok: boolean; token: string | null; issuedViaAuth: boolean; message: string }> {
+  const raw = params.tokenOrPassword.trim();
+  const userId = params.userId.trim();
+  if (!raw) {
+    return {
+      ok: false,
+      token: null,
+      issuedViaAuth: false,
+      message: '오너클랜 GraphQL API 토큰 또는 계정 비밀번호 미등록',
+    };
+  }
+  if (looksLikeJwt(raw)) {
+    return { ok: true, token: raw, issuedViaAuth: false, message: '등록된 JWT 토큰 사용' };
+  }
+  if (!userId) {
+    return {
+      ok: false,
+      token: null,
+      issuedViaAuth: false,
+      message: 'JWT 형식이 아닌 비밀번호로 자동 발급하려면 오너클랜 판매사 ID가 함께 필요합니다.',
+    };
+  }
+
+  try {
+    const res = await fetch(OWNERCLAN_AUTH_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/plain;q=0.9',
+      },
+      body: JSON.stringify({
+        service: 'ownerclan',
+        userType: 'seller',
+        username: userId,
+        password: raw,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const text = (await res.text()).trim();
+    if (!res.ok) {
+      return {
+        ok: false,
+        token: null,
+        issuedViaAuth: false,
+        message: `오너클랜 인증 서버 로그인 실패 (HTTP ${res.status}) — 판매사 ID/비밀번호 또는 JWT 확인 필요`,
+      };
+    }
+
+    let jwt = text.replace(/^"|"$/g, '');
+    if (text.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(text) as { token?: string; accessToken?: string; jwt?: string };
+        jwt = parsed.token ?? parsed.accessToken ?? parsed.jwt ?? '';
+      } catch {
+        jwt = '';
+      }
+    }
+    if (looksLikeJwt(jwt)) {
+      return {
+        ok: true,
+        token: jwt,
+        issuedViaAuth: true,
+        message: '오너클랜 auth.ownerclan.com JWT 자동 발급 성공',
+      };
+    }
+    return {
+      ok: false,
+      token: null,
+      issuedViaAuth: false,
+      message: '오너클랜 인증 응답에서 유효한 JWT 토큰을 확인하지 못했습니다.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      token: null,
+      issuedViaAuth: false,
+      message: `오너클랜 인증 서버 접속 오류: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+interface OwnerclanGraphqlNode {
+  key?: string;
+  name?: string;
+  price?: number;
+  status?: string;
+  origin?: string;
+  category?: { key?: string; name?: string };
+  taxFree?: boolean;
+  shippingFee?: number;
+  shippingType?: string;
+  images?: string[];
+  content?: string;
+  options?: Array<{
+    key?: string;
+    optionAttributes?: Array<{ name?: string; value?: string }>;
+    price?: number;
+    quantity?: number;
+  }>;
+}
+
+function inferOwnerclanCategoryName(text: string): { code: string; name: string } {
+  const lower = text.toLowerCase();
+  if (/(텀블러|주방|냄비|식기|밀폐|도마|싱크대)/.test(lower)) return { code: '01_04_02_00_00', name: '주방·생활용품' };
+  if (/(노트북|거치대|충전기|마우스|키보드|데스크|모니터)/.test(lower)) return { code: '03_02_01_00_00', name: '디지털·PC주변' };
+  if (/(수납|정리|선반|서랍|욕실|무타공|리빙박스)/.test(lower)) return { code: '02_01_03_00_00', name: '수납·정리' };
+  if (/(캠핑|랜턴|텐트|폴딩박스|피크닉)/.test(lower)) return { code: '05_01_04_00_00', name: '캠핑·아웃도어' };
+  if (/(차량|트렁크|자동차|세차)/.test(lower)) return { code: '06_02_01_00_00', name: '차량용품' };
+  if (/(반려|강아지|고양이|스크래쳐|노즈워크)/.test(lower)) return { code: '07_01_02_00_00', name: '반려동물' };
+  if (/(요가|홈트|폼롤러|피트니스|운동)/.test(lower)) return { code: '08_02_05_00_00', name: '건강·피트니스' };
+  return { code: '01_04_02_00_00', name: '주방·생활용품' };
+}
+
+export function mapOwnerclanNodeToSupplierItem(node: OwnerclanGraphqlNode): SupplierItemRaw | null {
+  const key = String(node.key ?? '').trim();
+  const title = String(node.name ?? '').trim();
+  const basePrice = Math.round(Number(node.price ?? 0));
+  if (!key || !title || !Number.isFinite(basePrice) || basePrice <= 0) {
+    return null;
+  }
+
+  const rawOptions = Array.isArray(node.options) ? node.options : [];
+  const options: SupplierItemRaw['options'] =
+    rawOptions.length > 0
+      ? rawOptions.slice(0, 20).map((opt, idx) => {
+          const optName =
+            (opt.optionAttributes ?? [])
+              .map((a) => String(a.value ?? a.name ?? '').trim())
+              .filter(Boolean)
+              .join(' / ') || `옵션 ${idx + 1}`;
+          const optPrice = Math.round(Number(opt.price ?? basePrice));
+          const qty = Math.max(0, Math.round(Number(opt.quantity ?? 0)));
+          return {
+            optionCode: String(opt.key ?? String(idx + 1).padStart(2, '0')),
+            optionName: optName.slice(0, 60),
+            priceDeltaKrw: Math.max(-basePrice, optPrice - basePrice),
+            stockQty: qty,
+            active: qty > 0,
+          };
+        })
+      : [
+          {
+            optionCode: `OC-${key}-STD`,
+            optionName: '기본 구성',
+            priceDeltaKrw: 0,
+            stockQty: node.status === 'available' ? 100 : 0,
+            active: node.status === 'available',
+          },
+        ];
+
+  const totalStock =
+    node.status && node.status !== 'available'
+      ? 0
+      : options.reduce((sum, o) => sum + o.stockQty, 0);
+  const shippingFeeKrw =
+    node.shippingType === 'free' ? 0 : Math.max(0, Math.round(Number(node.shippingFee ?? 2500)));
+  const marketReferencePriceKrw =
+    Math.round((basePrice * 2.45 + shippingFeeKrw * 1.2) / 100) * 100;
+  const images = (Array.isArray(node.images) ? node.images : [])
+    .map((u) => String(u ?? '').trim().replace(/^http:\/\//i, 'https://'))
+    .filter((u) => u.startsWith('https://'));
+  const extracted = extractMediaFromSupplierHtml(node.content ?? '', {
+    canUseImage: true,
+    maxDetailImages: 10,
+  });
+  const supplierItemNo = key.toUpperCase().startsWith('OC-') ? key : `OC-${key}`;
+  const thumbnailUrl = images[0] ?? `/api/assets/product/${encodeURIComponent(supplierItemNo)}.svg`;
+  const detailImageUrls = Array.from(new Set([...images.slice(1), ...extracted.detailImageUrls])).slice(0, 10);
+  const inferred = inferOwnerclanCategoryName(`${title} ${node.category?.name ?? ''}`);
+  const originCountry = normalizeBuyerOriginCountry(node.origin || '중국');
+
+  return {
+    supplierSource: 'OWNERCLAN',
+    supplierItemNo,
+    market: 'supply',
+    title,
+    categoryCode: node.category?.key || inferred.code,
+    categoryName: inferred.name,
+    supplyPriceKrw: basePrice,
+    marketReferencePriceKrw,
+    minOrderQty: 1,
+    stockQty: totalStock,
+    canUseImage: true,
+    taxInvoiceAvailable: node.taxFree !== true,
+    kcCertRequired: false,
+    kcCertNumber: null,
+    originCountry,
+    shippingType: shippingFeeKrw === 0 ? 'FREE' : 'PAID',
+    supplierShippingFeeKrw: shippingFeeKrw,
+    canMergeShipping: true,
+    remoteAreaShippingFeeKrw: 3500,
+    returnShippingFeeKrw: Math.max(3000, shippingFeeKrw),
+    supplierId: 'ownerclan_b2b',
+    supplierName: '오너클랜 공급사',
+    supplierGrade: 'GOLD',
+    avgDispatchDays: 1.2,
+    supplierReturnRate: 0.018,
+    demandScore: 85,
+    thumbnailUrl,
+    imageUrls: [thumbnailUrl, ...detailImageUrls.slice(0, 6)],
+    detailImageUrls,
+    videoUrls: extracted.videoUrls,
+    imageWidthPx: 1000,
+    imageHeightPx: 1000,
+    hasWhiteBackground: true,
+    hasImageWatermark: false,
+    detailDescription: `${title}. 제조국 ${originCountry}. 결제 확인 후 평일 기준 순차 출고됩니다.`,
+    options,
+    keywords: title
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 2 && w.length <= 12)
+      .slice(0, 8),
+    sourceUrl: `https://ownerclan.com/V2/product/view.php?selfcode=${encodeURIComponent(key)}`,
+    fetchedAt: nowIso(),
+  };
+}
+
+export async function searchOwnerclanItems(params: {
+  userId: string;
+  tokenOrPassword: string;
+  keyword?: string;
+  itemKey?: string;
+  limit?: number;
+}): Promise<{ items: SupplierItemRaw[]; message: string }> {
+  const auth = await resolveOwnerclanBearerToken({
+    userId: params.userId,
+    tokenOrPassword: params.tokenOrPassword,
+  });
+  if (!auth.ok || !auth.token) {
+    throw new Error(auth.message);
+  }
+
+  const limit = Math.min(50, Math.max(1, params.limit ?? 20));
+  const cleanKey = (params.itemKey ?? '').trim().replace(/^OC-/i, '');
+
+  if (cleanKey) {
+    const item = await fetchOwnerclanItemDetail({
+      userId: params.userId,
+      tokenOrPassword: auth.token,
+      itemKey: cleanKey,
+    });
+    return {
+      items: item ? [item] : [],
+      message: item ? `오너클랜 상품(${cleanKey}) 조회 완료` : `오너클랜 상품(${cleanKey})을 찾을 수 없습니다.`,
+    };
+  }
+
+  const query = `
+    query ($first: Int!) {
+      allItems(first: $first, status: available) {
+        edges {
+          node {
+            key
+            name
+            price
+            status
+            origin
+            taxFree
+            shippingFee
+            shippingType
+            images
+            content
+            category { key name }
+            options {
+              key
+              optionAttributes { name value }
+              price
+              quantity
+            }
+          }
+        }
+      }
+    }
+  `;
+
+  const fetchBatchSize = params.keyword?.trim() ? Math.min(100, limit * 4) : limit;
+  const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${auth.token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({ query, variables: { first: fetchBatchSize } }),
+    signal: AbortSignal.timeout(12000),
+  });
+  const parsed = (await res.json().catch(() => ({}))) as {
+    data?: { allItems?: { edges?: Array<{ node?: OwnerclanGraphqlNode }> } };
+    errors?: Array<{ message?: string }>;
+  };
+
+  if (!res.ok || (parsed.errors && parsed.errors.length > 0)) {
+    const errMsg = parsed.errors?.[0]?.message || `HTTP ${res.status}`;
+    if (/not authorized|access denied/i.test(errMsg)) {
+      throw new Error(
+        `오너클랜 판매사 API 권한 승인 대기 중 (${errMsg}) — 오너클랜 고객센터(1:1 문의)에 판매사 GraphQL API 권한 활성화를 요청하세요.`,
+      );
+    }
+    throw new Error(`오너클랜 상품 조회 실패 (${errMsg})`);
+  }
+
+  const kw = (params.keyword ?? '').trim().toLowerCase();
+  const mapped: SupplierItemRaw[] = [];
+  for (const edge of parsed.data?.allItems?.edges ?? []) {
+    if (!edge.node) continue;
+    const item = mapOwnerclanNodeToSupplierItem(edge.node);
+    if (!item) continue;
+    if (kw && !item.title.toLowerCase().includes(kw) && !item.categoryName.toLowerCase().includes(kw)) {
+      continue;
+    }
+    mapped.push(item);
+    if (mapped.length >= limit) break;
+  }
+
+  return {
+    items: mapped,
+    message: `오너클랜 GraphQL v1 실상품 ${mapped.length}건 조회 완료`,
+  };
+}
+
+export async function fetchOwnerclanItemDetail(params: {
+  userId: string;
+  tokenOrPassword: string;
+  itemKey: string;
+}): Promise<SupplierItemRaw | null> {
+  const auth = await resolveOwnerclanBearerToken({
+    userId: params.userId,
+    tokenOrPassword: params.tokenOrPassword,
+  });
+  if (!auth.ok || !auth.token) return null;
+
+  const cleanKey = params.itemKey.trim().replace(/^OC-/i, '');
+  if (!cleanKey) return null;
+
+  const query = `
+    query ($key: ID!) {
+      item(key: $key) {
+        key
+        name
+        price
+        status
+        origin
+        taxFree
+        shippingFee
+        shippingType
+        images
+        content
+        category { key name }
+        options {
+          key
+          optionAttributes { name value }
+          price
+          quantity
+        }
+      }
+    }
+  `;
+
+  try {
+    const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${auth.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ query, variables: { key: cleanKey } }),
+      signal: AbortSignal.timeout(9000),
+    });
+    const parsed = (await res.json().catch(() => ({}))) as {
+      data?: { item?: OwnerclanGraphqlNode };
+      errors?: Array<{ message?: string }>;
+    };
+    if (!res.ok || parsed.errors?.length || !parsed.data?.item) return null;
+    return mapOwnerclanNodeToSupplierItem(parsed.data.item);
+  } catch {
+    return null;
+  }
+}
+
+export function buildOwnerclanCreateOrderVariables(order: OrderRecord): Record<string, unknown> {
+  return {
+    input: {
+      products: order.items.map((line) => ({
+        itemKey: line.supplierItemNo.replace(/^OC-/i, ''),
+        optionAttributes: line.optionName && line.optionName !== '기본 구성' ? [line.optionName] : [],
+        quantity: line.quantity,
+      })),
+      recipient: {
+        name: order.customerName,
+        phoneNumber: order.customerPhone,
+        destinationAddress: {
+          postalCode: order.postalCode,
+          addr1: order.address,
+          addr2: order.addressDetail || '',
+        },
+      },
+      note: order.deliveryMemo || '문 앞 배송 부탁드립니다.',
+      sellerNote: `모아셀렉트 주문 ${order.orderNumber}`,
+      ordererNote: order.deliveryMemo || '',
+    },
+  };
+}
+
+export async function createOwnerclanOrder(params: {
+  userId: string;
+  tokenOrPassword: string;
+  order: OrderRecord;
+}): Promise<{ supplierOrderNo: string; rawStatus: string }> {
+  const auth = await resolveOwnerclanBearerToken({
+    userId: params.userId,
+    tokenOrPassword: params.tokenOrPassword,
+  });
+  if (!auth.ok || !auth.token) {
+    throw new Error(auth.message);
+  }
+
+  const mutation = `
+    mutation ($input: OrderInput!) {
+      createOrder(input: $input) {
+        key
+        status
+      }
+    }
+  `;
+  const variables = buildOwnerclanCreateOrderVariables(params.order);
+  const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${auth.token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({ query: mutation, variables }),
+    signal: AbortSignal.timeout(10000),
+  });
+  const parsed = (await res.json().catch(() => ({}))) as {
+    data?: { createOrder?: { key?: string; status?: string } };
+    errors?: Array<{ message?: string }>;
+  };
+  if (!res.ok || parsed.errors?.length || !parsed.data?.createOrder?.key) {
+    const errMsg = parsed.errors?.[0]?.message || `HTTP ${res.status}`;
+    throw new Error(`오너클랜 createOrder 실패 (${errMsg})`);
+  }
+  return {
+    supplierOrderNo: parsed.data.createOrder.key,
+    rawStatus: parsed.data.createOrder.status || 'PREPARING',
+  };
+}
 
 export async function checkOwnerclanHealth(params: {
   enabled: boolean;
   userId: string;
   token: string;
 }): Promise<SinglePlatformHealthResult> {
-  const token = params.token.trim();
-  const configured = Boolean(token);
+  const rawToken = params.token.trim();
+  const configured = Boolean(rawToken);
   if (!configured) {
-    return notConnected(params.enabled, false, '오너클랜 GraphQL API 토큰 미등록');
+    return notConnected(params.enabled, false, '오너클랜 GraphQL API 토큰 또는 계정 비밀번호 미등록');
   }
   if (!params.enabled) {
     return notConnected(false, true, '오너클랜 토큰은 저장되었으나 연동 사용 스위치가 꺼져 있음');
   }
 
+  const auth = await resolveOwnerclanBearerToken({
+    userId: params.userId,
+    tokenOrPassword: rawToken,
+  });
+  if (!auth.ok || !auth.token) {
+    return {
+      ok: false,
+      state: 'CONFIGURED_UNVERIFIED',
+      configured: true,
+      enabled: true,
+      message: auth.message,
+      checkedAt: nowIso(),
+    };
+  }
+
   try {
-    const res = await fetch('https://api.ownerclan.com/v1/graphql', {
+    const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${auth.token}`,
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({ query: 'query { viewer { id } }' }),
+      body: JSON.stringify({
+        query: 'query { allItems(first: 1, status: available) { edges { node { key } } } }',
+      }),
       signal: AbortSignal.timeout(8000),
     });
     const text = await res.text();
-    let parsed: { data?: { viewer?: { id?: string } }; errors?: Array<{ message?: string }> } = {};
+    let parsed: {
+      data?: { allItems?: { edges?: Array<{ node?: { key?: string } }> } };
+      errors?: Array<{ message?: string }>;
+    } = {};
     try {
       parsed = JSON.parse(text) as typeof parsed;
     } catch {
       parsed = {};
     }
 
-    if (res.ok && parsed.data?.viewer?.id && (!parsed.errors || parsed.errors.length === 0)) {
+    if (res.ok && parsed.data?.allItems && (!parsed.errors || parsed.errors.length === 0)) {
       return {
         ok: true,
         state: 'LIVE_CONNECTED',
         configured: true,
         enabled: true,
-        message: `오너클랜 GraphQL v1 실연동 인증 완료 (계정 ${parsed.data.viewer.id})`,
+        message: `오너클랜 GraphQL v1 실연동 인증 완료 (${auth.issuedViaAuth ? 'ID/PW 자동 토큰 발급 + ' : ''}allItems 상품 조회 권한 확인)`,
         checkedAt: nowIso(),
       };
     }
 
     const errMsg = parsed.errors?.[0]?.message || `HTTP ${res.status}`;
+    if (/not authorized|access denied/i.test(errMsg)) {
+      return {
+        ok: false,
+        state: 'PARTIAL_APPROVAL_PENDING',
+        configured: true,
+        enabled: true,
+        message: `오너클랜 로그인은 완료되었으나 판매사 API 권한 승인 대기 중 (${errMsg}) — 오너클랜 고객센터(1:1 문의)에 API 사용 승인 요청 필요`,
+        checkedAt: nowIso(),
+      };
+    }
     return {
       ok: false,
       state: 'CONFIGURED_UNVERIFIED',
@@ -183,13 +679,14 @@ async function checkPartnerWholesaleHost(params: {
   userId: string;
   apiKey: string;
   probeUrl: string;
+  onboardingNote: string;
 }): Promise<SinglePlatformHealthResult> {
   const apiKey = params.apiKey.trim();
   const userId = params.userId.trim();
   const configured = Boolean(apiKey);
 
   if (!configured) {
-    return notConnected(params.enabled, false, `${params.label} API 키 미등록`);
+    return notConnected(params.enabled, false, `${params.label} API 키 미등록 (${params.onboardingNote})`);
   }
   if (!params.enabled) {
     return notConnected(false, true, `${params.label} API 키는 저장되었으나 연동 사용 스위치가 꺼져 있음`);
@@ -217,7 +714,7 @@ async function checkPartnerWholesaleHost(params: {
       enabled: true,
       message:
         res.status < 500
-          ? `${params.label} 계정(${userId})·API 키 저장 완료 (파트너사 고정 IP 35.212.218.148 화이트리스트 승인 후 실조회·발주 활성화)`
+          ? `${params.label} 계정(${userId})·키 저장 완료 (${params.onboardingNote})`
           : `${params.label} 호스트 응답 지연 (HTTP ${res.status})`,
       checkedAt: nowIso(),
     };
@@ -227,7 +724,7 @@ async function checkPartnerWholesaleHost(params: {
       state: 'CONFIGURED_UNVERIFIED',
       configured: true,
       enabled: true,
-      message: `${params.label} 계정·키 저장됨 (엔드포인트 접속 확인 지연: ${err instanceof Error ? err.message : String(err)})`,
+      message: `${params.label} 계정·키 저장됨 (접속 확인 지연: ${err instanceof Error ? err.message : String(err)})`,
       checkedAt: nowIso(),
     };
   }
@@ -244,6 +741,7 @@ export async function checkOnchannelHealth(params: {
     userId: params.userId,
     apiKey: params.apiKey,
     probeUrl: 'https://www.onch3.co.kr/',
+    onboardingNote: '온채널은 마이페이지 마켓 연동 + 상품 DB CSV/엑셀 일괄 소싱 즉시 지원, OMS 직접 API는 제휴 협의 필요',
   });
 }
 
@@ -258,6 +756,7 @@ export async function checkDometopiaHealth(params: {
     userId: params.userId,
     apiKey: params.apiKey,
     probeUrl: 'https://www.dometopia.com/',
+    onboardingNote: '도매토피아는 사업자 회원 승인 후 상품 DB CSV/엑셀 일괄 소싱 즉시 지원, EMP 연동 별도 신청',
   });
 }
 
@@ -272,6 +771,7 @@ export async function checkZentradeHealth(params: {
     userId: params.userId,
     apiKey: params.apiKey,
     probeUrl: 'https://www.zentrade.co.kr/',
+    onboardingNote: '젠트레이드는 사업자 회원 승인 후 고객센터(1661-4896) 오픈 API 키 발급 + 상품 DB CSV/XML 일괄 소싱 즉시 지원',
   });
 }
 

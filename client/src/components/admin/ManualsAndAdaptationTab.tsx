@@ -648,10 +648,10 @@ export function ManualsAndAdaptationTab({
                 group: '도매처',
                 configured: Boolean(config.ownerclanTokenConfigured && config.ownerclanEnabled),
                 ok: Boolean(diagnostics.extended?.suppliers.OWNERCLAN.ok),
-                partial: false,
+                partial: diagnostics.extended?.suppliers.OWNERCLAN.state === 'PARTIAL_APPROVAL_PENDING',
                 message:
                   diagnostics.extended?.suppliers.OWNERCLAN.message ||
-                  (config.ownerclanTokenConfigured ? 'GraphQL 토큰 등록됨 (점검 필요)' : 'API 토큰 미등록'),
+                  (config.ownerclanTokenConfigured ? 'GraphQL 토큰/계정 등록됨 (점검 필요)' : 'API 토큰·계정 미등록'),
               },
               {
                 title: '온채널',
@@ -956,13 +956,17 @@ export function ManualsAndAdaptationTab({
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-bold text-slate-600">
-                    GraphQL JWT 토큰 ({config.ownerclanTokenConfigured ? '등록됨' : '미등록'})
+                    GraphQL JWT 토큰 또는 판매사 비밀번호 ({config.ownerclanTokenConfigured ? '등록됨' : '미등록'})
                   </label>
                   <input
                     type="password"
                     value={apiForm.ownerclanApiToken}
                     onChange={(e) => setApiForm({ ...apiForm, ownerclanApiToken: e.target.value })}
-                    placeholder={config.ownerclanTokenConfigured ? '변경 시에만 입력' : 'Bearer JWT 토큰 입력'}
+                    placeholder={
+                      config.ownerclanTokenConfigured
+                        ? '변경 시에만 입력'
+                        : 'JWT 토큰 또는 오너클랜 비밀번호(자동 토큰 발급)'
+                    }
                     className="h-9 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
                   />
                 </div>

@@ -97,12 +97,27 @@ export const createCsTicketSchema = z.object({
   message: z.string().trim().min(4).max(2000),
 });
 
+export const supplierSourceSchema = z.enum([
+  'DOMEGGOOK',
+  'OWNERCLAN',
+  'ONCHANNEL',
+  'DOMETOPIA',
+  'ZENTRADE',
+]);
+
 export const sourcingRunSchema = z.object({
+  supplierSource: supplierSourceSchema.default('DOMEGGOOK'),
   keyword: z.string().trim().max(100).optional(),
   categoryCode: z.string().trim().max(32).optional(),
   supplierItemUrlOrNo: z.string().trim().max(300).optional(),
   limit: z.number().int().min(1).max(100).default(24),
   initialStatus: z.enum(['PUBLISHED', 'REVIEW_QUEUE']).optional(),
+});
+
+export const sourcingCsvImportSchema = z.object({
+  supplierSource: supplierSourceSchema,
+  csvText: z.string().min(10, '상품 CSV/엑셀 데이터를 입력하세요.').max(500000),
+  initialStatus: z.enum(['PUBLISHED', 'REVIEW_QUEUE']).default('REVIEW_QUEUE'),
 });
 
 export const channelSyncRequestSchema = z.object({

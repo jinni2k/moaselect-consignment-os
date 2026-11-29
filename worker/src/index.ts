@@ -21,8 +21,13 @@ import {
   isRealExternalProductId,
   isSalesChannelApiConnected,
   isSupplierSourceConfigured,
+  preserveRealExternalChannelIds,
   resolveSupplierDirectoryWithConfig,
 } from '../../shared/src/engines/selectionEngine.js';
+import {
+  parseSupplierCatalogCsv,
+  parseZentradeXmlItems,
+} from '../../shared/src/engines/supplierCsvEngine.js';
 import {
   CURATED_MARKET_BENCHMARKS,
   evaluateReverseSourcingMatch,
@@ -631,7 +636,7 @@ async function runLiveDomemeSourcing(
         active: o.active && o.stockQty > 0,
       })),
       keywords: raw.keywords,
-      channelPlans: ev.channelPlans,
+      channelPlans: preserveRealExternalChannelIds(ev.channelPlans, existing?.channelPlans),
       salesCount: existing?.salesCount ?? 0,
       returnCount: existing?.returnCount ?? 0,
       marginBreachCount: existing?.marginBreachCount ?? 0,
@@ -695,6 +700,7 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
 
   const batchLimit = useOpenApi ? 25 : 12;
   for (const product of products.slice(0, batchLimit)) {
+    if (product.supplierSource !== 'DOMEGGOOK') continue;
     checkedCount += 1;
     const live = useOpenApi
       ? (await fetchLiveDomeggookApiItem({
@@ -749,10 +755,13 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
       policy,
     });
 
-    updated.channelPlans = buildChannelListingPlans(live, policy, true, {
-      coupangOutboundCode: cfg.coupangOutboundCode,
-      coupangReturnCenterCode: cfg.coupangReturnCenterCode,
-    });
+    updated.channelPlans = preserveRealExternalChannelIds(
+      buildChannelListingPlans(live, policy, true, {
+        coupangOutboundCode: cfg.coupangOutboundCode,
+        coupangReturnCenterCode: cfg.coupangReturnCenterCode,
+      }),
+      product.channelPlans,
+    );
 
     if (!currentMargin.isAboveHardFloor) {
       const solved = solveBestShippingAndPrice({
@@ -768,7 +777,9 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
         updated.sellingPriceKrw = solved.sellingPriceKrw;
         updated.netProfitKrw = solved.margin.netProfitKrw;
         updated.netMarginRate = solved.margin.netMarginRate;
-        updated.status = 'PUBLISHED';
+        if (product.status !== 'REVIEW_QUEUE') {
+          updated.status = 'PUBLISHED';
+        }
         repricedCount += 1;
       } else if (policy.autoPauseOnMarginBreach) {
         updated.status = 'PAUSED_MARGIN_BREACH';
@@ -1813,10 +1824,142 @@ export default {
 
       if (pathname === '/api/admin/sourcing/run' && req.method === 'POST') {
         const raw = asObj(await req.json().catch(() => ({})));
+        const supplierSource = asStr(raw.supplierSource, 'DOMEGGOOK') as SupplierSource;
         const initSt =
           raw.initialStatus === 'REVIEW_QUEUE' || raw.initialStatus === 'PUBLISHED'
             ? raw.initialStatus
             : undefined;
+        if (supplierSource !== 'DOMEGGOOK') {
+          try {
+            const relayRes = await fetch(`${fixedIpRelay}/api/admin/sourcing/run`, {
+              method: 'POST',
+              headers: {
+                'x-admin-key': configuredAdminKey,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+              },
+              body: JSON.stringify({
+                supplierSource,
+                keyword: asStr(raw.keyword) || undefined,
+                supplierItemUrlOrNo: asStr(raw.supplierItemUrlOrNo) || undefined,
+                limit: Math.min(30, Math.max(1, Math.round(asNum(raw.limit, 15)))),
+                initialStatus: initSt,
+              }),
+              signal: AbortSignal.timeout(25000),
+            });
+            const relayJson = await relayRes.json().catch(() => ({}));
+            if (relayRes.ok && Array.isArray((relayJson as { audits?: unknown[] }).audits)) {
+              const relayRawItems = ((relayJson as { audits: Array<{ rawItem?: SupplierItemRaw }> }).audits)
+                .map((a) => a.rawItem)
+                .filter((x): x is SupplierItemRaw => Boolean(x));
+              if (relayRawItems.length > 0) {
+                const policy = await getPolicy(env.DB);
+                const cfg = await getConfig(env.DB, env);
+                for (const item of relayRawItems) {
+                  const ev = evaluateSupplierItem(item, policy, {
+                    coupangOutboundCode: cfg.coupangOutboundCode,
+                    coupangReturnCenterCode: cfg.coupangReturnCenterCode,
+                  });
+                  if (ev.verdict === 'REJECTED') continue;
+                  const existing = await getProductByIdOrNo(env.DB, item.supplierItemNo);
+                  const now = new Date().toISOString();
+                  const ownPlan = ev.channelPlans.find((c) => c.channel === 'OWN_MALL');
+                  const effSt = initSt === 'REVIEW_QUEUE' ? 'REVIEW_QUEUE' : ev.verdict;
+                  const prd: StoreProduct = {
+                    id: existing?.id ?? uuid('prd'),
+                    catalogCode: existing?.catalogCode ?? (await nextCatalogCode(env.DB)),
+                    supplierSource: item.supplierSource ?? supplierSource,
+                    supplierItemNo: item.supplierItemNo,
+                    market: item.market,
+                    sourceUrl: item.sourceUrl,
+                    originalTitle: item.title,
+                    title: ev.compliance.sanitizedTitle,
+                    categoryCode: item.categoryCode,
+                    categoryName: item.categoryName,
+                    status: effSt,
+                    statusReason: `[${supplierSource} API 소싱] 6단계 통과 (점수 ${ev.totalScore}점)`,
+                    supplyPriceKrw: item.supplyPriceKrw,
+                    supplierShippingFeeKrw: item.supplierShippingFeeKrw,
+                    marketReferencePriceKrw: item.marketReferencePriceKrw,
+                    sellingPriceKrw: ev.recommendedSellingPriceKrw,
+                    customerShippingFeeKrw: ownPlan?.customerShippingFeeKrw ?? policy.customerShippingFeeKrw,
+                    returnShippingFeeKrw: item.returnShippingFeeKrw,
+                    remoteAreaShippingFeeKrw: item.remoteAreaShippingFeeKrw,
+                    netProfitKrw: ev.margin.netProfitKrw,
+                    netMarginRate: ev.margin.netMarginRate,
+                    selectionScore: ev.totalScore,
+                    merchandising: ev.merchandising,
+                    stockQty: item.stockQty,
+                    canMergeShipping: item.canMergeShipping,
+                    taxInvoiceAvailable: item.taxInvoiceAvailable,
+                    kcCertNumber: item.kcCertNumber,
+                    originCountry: normalizeBuyerOriginCountry(item.originCountry),
+                    supplierId: item.supplierId,
+                    supplierName: item.supplierName,
+                    supplierGrade: item.supplierGrade,
+                    avgDispatchDays: item.avgDispatchDays,
+                    supplierReturnRate: item.supplierReturnRate,
+                    thumbnailUrl: item.thumbnailUrl,
+                    imageUrls: item.imageUrls,
+                    detailImageUrls: item.detailImageUrls ?? existing?.detailImageUrls ?? [],
+                    videoUrls: item.videoUrls ?? existing?.videoUrls ?? [],
+                    description: ev.compliance.sanitizedDescription,
+                    legalNotice: ev.compliance.legalNoticeHtml,
+                    options: item.options.map((o) => ({
+                      optionCode: o.optionCode,
+                      optionName: sanitizeBuyerFacingText(o.optionName),
+                      supplyDeltaKrw: o.priceDeltaKrw,
+                      sellingDeltaKrw: Math.round((o.priceDeltaKrw * 1.45) / 100) * 100,
+                      stockQty: o.stockQty,
+                      active: o.active && o.stockQty > 0,
+                    })),
+                    keywords: item.keywords,
+                    channelPlans: preserveRealExternalChannelIds(ev.channelPlans, existing?.channelPlans),
+                    salesCount: existing?.salesCount ?? 0,
+                    returnCount: existing?.returnCount ?? 0,
+                    marginBreachCount: existing?.marginBreachCount ?? 0,
+                    lastSyncedAt: now,
+                    createdAt: existing?.createdAt ?? now,
+                    updatedAt: now,
+                  };
+                  const bp = buildProductPageBlueprint({
+                    title: prd.title,
+                    catalogCode: prd.catalogCode,
+                    categoryName: prd.categoryName,
+                    originCountry: prd.originCountry,
+                    avgDispatchDays: prd.avgDispatchDays,
+                    sellingPriceKrw: prd.sellingPriceKrw,
+                    marketReferencePriceKrw: prd.marketReferencePriceKrw,
+                    customerShippingFeeKrw: prd.customerShippingFeeKrw,
+                    returnShippingFeeKrw: prd.returnShippingFeeKrw,
+                    kcCertNumber: prd.kcCertNumber,
+                    thumbnailUrl: prd.thumbnailUrl,
+                    detailImageUrls: prd.detailImageUrls,
+                    videoUrls: prd.videoUrls,
+                    options: prd.options,
+                    keywords: prd.keywords,
+                    rawSpecEntries: item.rawSpecEntries,
+                  });
+                  prd.pageBlueprint = bp;
+                  prd.description = bp.subheadline;
+                  prd.detailHtml = renderPremiumProductDetailHtml(bp, prd.legalNotice, {
+                    target: 'STOREFRONT',
+                    representativeImageUrl: prd.thumbnailUrl,
+                  });
+                  await upsertProduct(env.DB, prd);
+                }
+              }
+            }
+            return jsonResp(req, env, relayJson, relayRes.status);
+          } catch (err) {
+            return jsonResp(
+              req,
+              env,
+              { error: 'SOURCING_RELAY_ERROR', message: err instanceof Error ? err.message : String(err) },
+              502,
+            );
+          }
+        }
         const result = await runLiveDomemeSourcing(env.DB, env, {
           keyword: asStr(raw.keyword) || undefined,
           supplierItemUrlOrNo: asStr(raw.supplierItemUrlOrNo) || undefined,
@@ -1824,6 +1967,205 @@ export default {
           initialStatus: initSt,
         });
         return jsonResp(req, env, result);
+      }
+
+      if (pathname === '/api/admin/sourcing/import-csv' && req.method === 'POST') {
+        const raw = asObj(await req.json().catch(() => ({})));
+        const validSources: readonly SupplierSource[] = [
+          'DOMEGGOOK',
+          'OWNERCLAN',
+          'ONCHANNEL',
+          'DOMETOPIA',
+          'ZENTRADE',
+        ];
+        const reqSource = asStr(raw.supplierSource, 'ONCHANNEL') as SupplierSource;
+        const supplierSource: SupplierSource = validSources.includes(reqSource) ? reqSource : 'ONCHANNEL';
+        const csvText = typeof raw.csvText === 'string' ? raw.csvText.trim() : '';
+        if (csvText.length < 10) {
+          return jsonResp(req, env, { error: 'VALIDATION_ERROR', message: '상품 CSV/엑셀 또는 XML 데이터를 입력하세요.' }, 400);
+        }
+        const initStatus: 'PUBLISHED' | 'REVIEW_QUEUE' =
+          raw.initialStatus === 'PUBLISHED' ? 'PUBLISHED' : 'REVIEW_QUEUE';
+        const isXml = csvText.startsWith('<') && supplierSource === 'ZENTRADE';
+        const parsed = isXml
+          ? { items: parseZentradeXmlItems(csvText), skippedRows: [] as Array<{ rowNumber: number; reason: string }> }
+          : parseSupplierCatalogCsv(csvText, supplierSource);
+        if (parsed.items.length === 0) {
+          return jsonResp(
+            req,
+            env,
+            {
+              error: 'EMPTY_IMPORT',
+              message: parsed.skippedRows[0]?.reason || '유효한 상품 행을 찾지 못했습니다.',
+            },
+            400,
+          );
+        }
+        const policy = await getPolicy(env.DB);
+        const cfg = await getConfig(env.DB, env);
+        let publishedCount = 0;
+        let reviewQueueCount = 0;
+        let rejectedCount = 0;
+        const audits: SourcingAuditRow[] = [];
+        for (const item of parsed.items) {
+          const ev = evaluateSupplierItem(item, policy, {
+            coupangOutboundCode: cfg.coupangOutboundCode,
+            coupangReturnCenterCode: cfg.coupangReturnCenterCode,
+          });
+          const failedGate = ev.gateResults.find((g) => !g.passed);
+          const summaryReason = failedGate
+            ? `[${failedGate.code}] ${failedGate.message}`
+            : `[${supplierSource} DB 일괄 소싱] 6단계 통과 (점수 ${ev.totalScore}점, 순마진 ${(ev.margin.netMarginRate * 100).toFixed(1)}%)`;
+          const audit: SourcingAuditRow = {
+            id: uuid('aud'),
+            supplierItemNo: item.supplierItemNo,
+            title: ev.compliance.sanitizedTitle,
+            categoryName: item.categoryName,
+            supplyPriceKrw: item.supplyPriceKrw,
+            recommendedSellingPriceKrw: ev.recommendedSellingPriceKrw,
+            netProfitKrw: ev.margin.netProfitKrw,
+            netMarginRate: ev.margin.netMarginRate,
+            totalScore: ev.totalScore,
+            verdict: ev.verdict,
+            summaryReason,
+            evaluation: ev,
+            rawItem: item,
+            evaluatedAt: ev.evaluatedAt,
+          };
+          await env.DB.prepare(
+            'INSERT INTO sourcing_audits (id, supplier_item_no, verdict, total_score, data_json, evaluated_at) VALUES (?, ?, ?, ?, ?, ?)',
+          )
+            .bind(audit.id, audit.supplierItemNo, audit.verdict, audit.totalScore, JSON.stringify(audit), audit.evaluatedAt)
+            .run();
+          audits.push(audit);
+          if (ev.verdict === 'REJECTED') {
+            rejectedCount += 1;
+            continue;
+          }
+          const effSt = initStatus === 'REVIEW_QUEUE' ? 'REVIEW_QUEUE' : ev.verdict;
+          if (effSt === 'PUBLISHED') publishedCount += 1;
+          else reviewQueueCount += 1;
+          const existing = await getProductByIdOrNo(env.DB, item.supplierItemNo);
+          const now = new Date().toISOString();
+          const ownPlan = ev.channelPlans.find((c) => c.channel === 'OWN_MALL');
+          const prd: StoreProduct = {
+            id: existing?.id ?? uuid('prd'),
+            catalogCode: existing?.catalogCode ?? (await nextCatalogCode(env.DB)),
+            supplierSource,
+            supplierItemNo: item.supplierItemNo,
+            market: item.market,
+            sourceUrl: item.sourceUrl,
+            originalTitle: item.title,
+            title: ev.compliance.sanitizedTitle,
+            categoryCode: item.categoryCode,
+            categoryName: item.categoryName,
+            status: effSt,
+            statusReason: initStatus === 'REVIEW_QUEUE' ? `[비공개 검토대기] ${summaryReason}` : summaryReason,
+            supplyPriceKrw: item.supplyPriceKrw,
+            supplierShippingFeeKrw: item.supplierShippingFeeKrw,
+            marketReferencePriceKrw: item.marketReferencePriceKrw,
+            sellingPriceKrw: ev.recommendedSellingPriceKrw,
+            customerShippingFeeKrw: ownPlan?.customerShippingFeeKrw ?? policy.customerShippingFeeKrw,
+            returnShippingFeeKrw: item.returnShippingFeeKrw,
+            remoteAreaShippingFeeKrw: item.remoteAreaShippingFeeKrw,
+            netProfitKrw: ev.margin.netProfitKrw,
+            netMarginRate: ev.margin.netMarginRate,
+            selectionScore: ev.totalScore,
+            merchandising: ev.merchandising,
+            stockQty: item.stockQty,
+            canMergeShipping: item.canMergeShipping,
+            taxInvoiceAvailable: item.taxInvoiceAvailable,
+            kcCertNumber: item.kcCertNumber,
+            originCountry: normalizeBuyerOriginCountry(item.originCountry),
+            supplierId: item.supplierId,
+            supplierName: item.supplierName,
+            supplierGrade: item.supplierGrade,
+            avgDispatchDays: item.avgDispatchDays,
+            supplierReturnRate: item.supplierReturnRate,
+            thumbnailUrl: item.thumbnailUrl,
+            imageUrls: item.imageUrls,
+            detailImageUrls: item.detailImageUrls ?? existing?.detailImageUrls ?? [],
+            videoUrls: item.videoUrls ?? existing?.videoUrls ?? [],
+            description: ev.compliance.sanitizedDescription,
+            legalNotice: ev.compliance.legalNoticeHtml,
+            options: item.options.map((o) => ({
+              optionCode: o.optionCode,
+              optionName: sanitizeBuyerFacingText(o.optionName),
+              supplyDeltaKrw: o.priceDeltaKrw,
+              sellingDeltaKrw: Math.round((o.priceDeltaKrw * 1.45) / 100) * 100,
+              stockQty: o.stockQty,
+              active: o.active && o.stockQty > 0,
+            })),
+            keywords: item.keywords,
+            channelPlans: preserveRealExternalChannelIds(ev.channelPlans, existing?.channelPlans),
+            salesCount: existing?.salesCount ?? 0,
+            returnCount: existing?.returnCount ?? 0,
+            marginBreachCount: existing?.marginBreachCount ?? 0,
+            lastSyncedAt: now,
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+          };
+          const bp = buildProductPageBlueprint({
+            title: prd.title,
+            catalogCode: prd.catalogCode,
+            categoryName: prd.categoryName,
+            originCountry: prd.originCountry,
+            avgDispatchDays: prd.avgDispatchDays,
+            sellingPriceKrw: prd.sellingPriceKrw,
+            marketReferencePriceKrw: prd.marketReferencePriceKrw,
+            customerShippingFeeKrw: prd.customerShippingFeeKrw,
+            returnShippingFeeKrw: prd.returnShippingFeeKrw,
+            kcCertNumber: prd.kcCertNumber,
+            thumbnailUrl: prd.thumbnailUrl,
+            detailImageUrls: prd.detailImageUrls,
+            videoUrls: prd.videoUrls,
+            options: prd.options,
+            keywords: prd.keywords,
+            rawSpecEntries: item.rawSpecEntries,
+          });
+          prd.pageBlueprint = bp;
+          prd.description = bp.subheadline;
+          prd.detailHtml = renderPremiumProductDetailHtml(bp, prd.legalNotice, {
+            target: 'STOREFRONT',
+            representativeImageUrl: prd.thumbnailUrl,
+          });
+          await upsertProduct(env.DB, prd);
+        }
+        // Best-effort mirror to fixed-IP Express server so both DBs stay synchronized
+        if (configuredAdminKey) {
+          await fetch(`${fixedIpRelay}/api/admin/sourcing/import-csv`, {
+            method: 'POST',
+            headers: {
+              'x-admin-key': configuredAdminKey,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({ supplierSource, csvText, initialStatus: initStatus }),
+            signal: AbortSignal.timeout(10000),
+          }).catch(() => null);
+        }
+        await emitEvent(
+          env.DB,
+          'P1_SOURCING',
+          'SUCCESS',
+          `[${supplierSource}] 상품 DB 일괄 소싱 완료 (${parsed.items.length}건)`,
+          `자동진열 ${publishedCount}건 / 검토대기 ${reviewQueueCount}건 / 탈락 ${rejectedCount}건 / 건너뜀 ${parsed.skippedRows.length}건`,
+        );
+        return jsonResp(
+          req,
+          env,
+          {
+            supplierSource,
+            scannedCount: parsed.items.length,
+            publishedCount,
+            reviewQueueCount,
+            rejectedCount,
+            skippedCount: parsed.skippedRows.length,
+            skippedRows: parsed.skippedRows.slice(0, 20),
+            audits,
+          },
+          201,
+        );
       }
 
       if (pathname === '/api/admin/market-radar/presets' && req.method === 'GET') {
@@ -2038,7 +2380,7 @@ export default {
             active: o.active && o.stockQty > 0,
           })),
           keywords: adj.keywords,
-          channelPlans: evaluation.channelPlans,
+          channelPlans: preserveRealExternalChannelIds(evaluation.channelPlans, existing?.channelPlans),
           salesCount: existing?.salesCount ?? 0,
           returnCount: existing?.returnCount ?? 0,
           marginBreachCount: existing?.marginBreachCount ?? 0,

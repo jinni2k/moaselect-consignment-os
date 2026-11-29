@@ -50,6 +50,63 @@ interface SandboxOrderState {
 
 const COURIERS = ['CJ대한통운', '한진택배', '롯데택배', '우체국택배'] as const;
 
+function sanitizePipeField(raw: string | null | undefined): string {
+  return String(raw ?? '')
+    .replace(/\|/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function buildDomeggookSetOrderParams(
+  creds: Pick<DomeggookCredentials, 'apiKey' | 'userId' | 'market'>,
+  sId: string,
+  order: OrderRecord,
+): URLSearchParams {
+  const body = new URLSearchParams();
+  body.set('ver', '4.3');
+  body.set('mode', 'setOrder');
+  body.set('aid', creds.apiKey);
+  body.set('id', creds.userId);
+  body.set('sId', sId);
+  body.set('market', creds.market);
+  body.set('receipt', '1');
+  body.set('ie', 'utf-8');
+  body.set('oe', 'utf-8');
+  body.set('om', 'json');
+
+  // Official Domeggook setOrder v4.3 pipe-delimited deliinfo format:
+  // name|email|zip|addr1|addr2|mobile|phone|memo
+  const phone = sanitizePipeField(order.customerPhone);
+  const memo = sanitizePipeField(order.deliveryMemo);
+  const deliinfo = [
+    sanitizePipeField(order.customerName),
+    sanitizePipeField(order.customerEmail),
+    sanitizePipeField(order.postalCode),
+    sanitizePipeField(order.address),
+    sanitizePipeField(order.addressDetail),
+    phone,
+    phone,
+    memo,
+  ].join('|');
+  body.set('deliinfo', deliinfo);
+
+  // Official Domeggook setOrder v4.3 item[{itemNo}] format:
+  // {market}||{hasOption:P|N}||{optionCode}|{qty}||{sellerMsg}||{deliveryMemo}
+  for (const line of order.items) {
+    const itemNo = line.supplierItemNo.replace(/\D/g, '') || line.supplierItemNo;
+    const rawOpt = sanitizePipeField(line.optionCode);
+    const isStandardNoOpt = !rawOpt || /^DM-\d+-STD$/i.test(rawOpt) || rawOpt === '00';
+    const hasOptFlag = isStandardNoOpt ? 'N' : 'P';
+    const optCode = isStandardNoOpt ? '00' : rawOpt;
+    body.set(
+      `item[${itemNo}]`,
+      `${creds.market}||${hasOptFlag}||${optCode}|${line.quantity}||||${memo}`,
+    );
+  }
+
+  return body;
+}
+
 export function parseDomeggookItemNo(input: string): string | null {
   const trimmed = input.trim();
   if (/^\d{5,12}$/.test(trimmed)) {
@@ -298,36 +355,7 @@ export class DomeggookAdapter {
 
     if (creds.mode === 'LIVE' && creds.apiKey.trim() && creds.userId.trim()) {
       const sId = await this.ensureLiveSession(creds);
-      const body = new URLSearchParams();
-      body.set('ver', '4.3');
-      body.set('mode', 'setOrder');
-      body.set('aid', creds.apiKey);
-      body.set('id', creds.userId);
-      body.set('sId', sId);
-      body.set('om', 'json');
-      body.set('receipt', '1');
-      body.set(
-        'deliinfo',
-        JSON.stringify({
-          name: params.order.customerName,
-          email: params.order.customerEmail,
-          zip: params.order.postalCode,
-          addr1: params.order.address,
-          addr2: params.order.addressDetail,
-          tel: params.order.customerPhone,
-          memo: params.order.deliveryMemo,
-        }),
-      );
-      params.order.items.forEach((line, idx) => {
-        body.set(
-          `item[${idx}]`,
-          JSON.stringify({
-            no: line.supplierItemNo,
-            opt: line.optionCode,
-            qty: line.quantity,
-          }),
-        );
-      });
+      const body = buildDomeggookSetOrderParams(creds, sId, params.order);
 
       const res = await fetch(creds.endpoint, {
         method: 'POST',
@@ -337,11 +365,14 @@ export class DomeggookAdapter {
       });
       const json = (await res.json()) as Record<string, unknown>;
       if ('errors' in json) {
-        throw new Error(`도매꾹 setOrder 실패: ${JSON.stringify(json.errors)}`);
+        const errObj = (json.errors ?? {}) as Record<string, unknown>;
+        const code = String(errObj.dcode ?? errObj.code ?? '');
+        const msg = String(errObj.dmessage ?? errObj.message ?? JSON.stringify(json.errors));
+        throw new Error(`도매꾹 setOrder 실패 (${code}): ${msg}`);
       }
+      const root = (json.domeggook ?? json) as Record<string, unknown>;
       const orderNo = String(
-        (json.domeggook as Record<string, unknown> | undefined)?.orderNo ??
-          `DG-LIVE-${Date.now()}`,
+        root.orderNo ?? root.no ?? root.uid ?? `DG-LIVE-${Date.now()}`,
       );
       return {
         supplierOrderNo: orderNo,
@@ -401,21 +432,31 @@ export class DomeggookAdapter {
     if (creds.mode === 'LIVE' && creds.apiKey.trim() && creds.userId.trim()) {
       const sId = await this.ensureLiveSession(creds);
       const url = new URL(creds.endpoint);
-      url.searchParams.set('ver', '4.3');
+      url.searchParams.set('ver', '4.1');
       url.searchParams.set('mode', 'getOrderView');
       url.searchParams.set('aid', creds.apiKey);
       url.searchParams.set('id', creds.userId);
       url.searchParams.set('sId', sId);
+      url.searchParams.set('for', 'buy');
       url.searchParams.set('no', supplierOrderNo);
       url.searchParams.set('om', 'json');
       const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
       const data = (await res.json()) as Record<string, unknown>;
-      const root = (data.domeggook ?? {}) as Record<string, unknown>;
-      const tracking = typeof root.trackingNo === 'string' && root.trackingNo ? root.trackingNo : null;
-      const courier = typeof root.courierName === 'string' && root.courierName ? root.courierName : null;
-      const rawStatus = String(root.status ?? 'PREPARING');
+      const root = (data.domeggook ?? data) as Record<string, unknown>;
+      const deli = (root.deli ?? {}) as Record<string, unknown>;
+      const tracking =
+        (typeof deli.invoice === 'string' && deli.invoice.trim()) ||
+        (typeof deli.trackingNo === 'string' && deli.trackingNo.trim()) ||
+        (typeof root.trackingNo === 'string' && root.trackingNo.trim()) ||
+        null;
+      const courier =
+        (typeof deli.company === 'string' && deli.company.trim()) ||
+        (typeof deli.courierName === 'string' && deli.courierName.trim()) ||
+        (typeof root.courierName === 'string' && root.courierName.trim()) ||
+        null;
+      const rawStatus = String(root.status ?? deli.status ?? 'PREPARING');
       const status =
-        rawStatus === 'DELIVERED'
+        /DELIVERED|배송완료|구매확정/i.test(rawStatus)
           ? 'DELIVERED'
           : tracking
             ? 'SHIPPED'

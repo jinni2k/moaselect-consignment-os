@@ -20,6 +20,9 @@ import {
   isSalesChannelApiConnected,
   normalizeBuyerOriginCountry,
   parseMarketResearchCsv,
+  parseSupplierCatalogCsv,
+  parseZentradeXmlItems,
+  preserveRealExternalChannelIds,
   renderPremiumProductDetailHtml,
   resolveClaimAutomatically,
   resolveSupplierDirectoryWithConfig,
@@ -61,6 +64,9 @@ import {
 } from '../adapters/domeggookAdapter.js';
 import {
   checkAllExtendedPlatformsHealth,
+  createOwnerclanOrder,
+  fetchOwnerclanItemDetail,
+  searchOwnerclanItems,
   type ExtendedChannelCredentials,
   type ExtendedIntegrationsHealthBundle,
   type ExtendedSupplierCredentials,
@@ -207,29 +213,21 @@ export class AutopilotService {
   // =========================================================================
   // P1: Multi-Supplier Automated Sourcing, 6-Gate Screening & 7-Channel Pricing
   // =========================================================================
-  public async runAutoSourcing(params: {
-    keyword?: string;
-    categoryCode?: string;
-    supplierItemUrlOrNo?: string;
-    limit?: number;
-    initialStatus?: 'PUBLISHED' | 'REVIEW_QUEUE';
-  } = {}): Promise<{
+  private evaluateAndUpsertSupplierItems(
+    rawItems: SupplierItemRaw[],
+    options: {
+      initialStatus?: 'PUBLISHED' | 'REVIEW_QUEUE';
+      sourceLabel: string;
+    },
+  ): {
     scannedCount: number;
     publishedCount: number;
     reviewQueueCount: number;
     rejectedCount: number;
     audits: SourcingAuditRow[];
-  }> {
+  } {
     const policy = this.db.getMarginPolicy();
     const cfg = this.db.getIntegrationConfig();
-    const creds = this.getDomeggookCredentials();
-
-    const rawItems = await this.domeggook.searchItems(creds, {
-      keyword: params.keyword,
-      categoryCode: params.categoryCode,
-      itemNo: params.supplierItemUrlOrNo,
-      limit: params.limit ?? 30,
-    });
 
     let publishedCount = 0;
     let reviewQueueCount = 0;
@@ -272,7 +270,7 @@ export class AutopilotService {
       }
 
       const effectiveStatus =
-        params.initialStatus === 'REVIEW_QUEUE' ? 'REVIEW_QUEUE' : evaluation.verdict;
+        options.initialStatus === 'REVIEW_QUEUE' ? 'REVIEW_QUEUE' : evaluation.verdict;
       if (effectiveStatus === 'PUBLISHED') {
         publishedCount += 1;
       } else {
@@ -296,7 +294,7 @@ export class AutopilotService {
         categoryName: raw.categoryName,
         status: effectiveStatus,
         statusReason:
-          params.initialStatus === 'REVIEW_QUEUE'
+          options.initialStatus === 'REVIEW_QUEUE'
             ? `[비공개 검토대기] ${summaryReason}`
             : summaryReason,
         supplyPriceKrw: raw.supplyPriceKrw,
@@ -338,7 +336,7 @@ export class AutopilotService {
           active: o.active && o.stockQty > 0,
         })),
         keywords: raw.keywords,
-        channelPlans: evaluation.channelPlans,
+        channelPlans: preserveRealExternalChannelIds(evaluation.channelPlans, existing?.channelPlans),
         salesCount: existing?.salesCount ?? 0,
         returnCount: existing?.returnCount ?? 0,
         marginBreachCount: existing?.marginBreachCount ?? 0,
@@ -354,7 +352,7 @@ export class AutopilotService {
     this.emitEvent(
       'P1_SOURCING',
       'SUCCESS',
-      `자동 소싱 및 6단계 심사 완료 (${rawItems.length}건 스캔)`,
+      `[${options.sourceLabel}] 소싱 및 6단계 심사 완료 (${rawItems.length}건 스캔)`,
       `자동 진열 ${publishedCount}건, 검토대기 ${reviewQueueCount}건, 마진·법규 탈락 ${rejectedCount}건 처리 완료.`,
     );
 
@@ -364,6 +362,113 @@ export class AutopilotService {
       reviewQueueCount,
       rejectedCount,
       audits,
+    };
+  }
+
+  public async runAutoSourcing(params: {
+    supplierSource?: SupplierSource;
+    keyword?: string;
+    categoryCode?: string;
+    supplierItemUrlOrNo?: string;
+    limit?: number;
+    initialStatus?: 'PUBLISHED' | 'REVIEW_QUEUE';
+  } = {}): Promise<{
+    scannedCount: number;
+    publishedCount: number;
+    reviewQueueCount: number;
+    rejectedCount: number;
+    audits: SourcingAuditRow[];
+  }> {
+    const source: SupplierSource = params.supplierSource ?? 'DOMEGGOOK';
+    let rawItems: SupplierItemRaw[] = [];
+    let sourceLabel = '도매꾹·도매매';
+
+    if (source === 'DOMEGGOOK') {
+      const creds = this.getDomeggookCredentials();
+      rawItems = await this.domeggook.searchItems(creds, {
+        keyword: params.keyword,
+        categoryCode: params.categoryCode,
+        itemNo: params.supplierItemUrlOrNo,
+        limit: params.limit ?? 30,
+      });
+    } else if (source === 'OWNERCLAN') {
+      sourceLabel = '오너클랜 GraphQL';
+      const ext = this.getExtendedSupplierCredentials();
+      if (!ext.ownerclanEnabled || !ext.ownerclanApiToken.trim()) {
+        throw new Error(
+          '오너클랜 API 토큰(또는 계정 비밀번호)이 등록되지 않았습니다. API 통합 설정에서 오너클랜 키를 저장·활성화하거나 하단 CSV 일괄 소싱을 이용하세요.',
+        );
+      }
+      const res = await searchOwnerclanItems({
+        userId: ext.ownerclanUserId,
+        tokenOrPassword: ext.ownerclanApiToken,
+        keyword: params.keyword,
+        itemKey: params.supplierItemUrlOrNo,
+        limit: params.limit ?? 24,
+      });
+      rawItems = res.items;
+    } else {
+      const labels: Record<Exclude<SupplierSource, 'DOMEGGOOK' | 'OWNERCLAN'>, string> = {
+        ONCHANNEL: '온채널',
+        DOMETOPIA: '도매토피아',
+        ZENTRADE: '젠트레이드',
+      };
+      throw new Error(
+        `${labels[source]}은 직접 Open API 승인 전에도 하단 [추가 소싱처 CSV/엑셀·XML 일괄 소싱] 패널에 상품 DB를 붙여넣어 즉시 6단계 심사·적재할 수 있습니다.`,
+      );
+    }
+
+    return this.evaluateAndUpsertSupplierItems(rawItems, {
+      initialStatus: params.initialStatus,
+      sourceLabel,
+    });
+  }
+
+  public importSupplierCatalogCsv(params: {
+    supplierSource: SupplierSource;
+    csvText: string;
+    initialStatus?: 'PUBLISHED' | 'REVIEW_QUEUE';
+  }): {
+    supplierSource: SupplierSource;
+    scannedCount: number;
+    publishedCount: number;
+    reviewQueueCount: number;
+    rejectedCount: number;
+    skippedCount: number;
+    skippedRows: Array<{ rowNumber: number; reason: string }>;
+    audits: SourcingAuditRow[];
+  } {
+    const trimmed = params.csvText.trim();
+    const isXml = trimmed.startsWith('<') && params.supplierSource === 'ZENTRADE';
+    const parsed = isXml
+      ? { items: parseZentradeXmlItems(trimmed), skippedRows: [] as Array<{ rowNumber: number; reason: string }> }
+      : parseSupplierCatalogCsv(trimmed, params.supplierSource);
+
+    if (parsed.items.length === 0) {
+      throw new Error(
+        parsed.skippedRows[0]?.reason ||
+          '유효한 상품 행을 찾지 못했습니다. 헤더(상품명, 공급가 등)가 포함된 CSV/TSV 또는 XML 데이터를 입력하세요.',
+      );
+    }
+
+    const labelMap: Record<SupplierSource, string> = {
+      DOMEGGOOK: '도매꾹 CSV',
+      OWNERCLAN: '오너클랜 CSV',
+      ONCHANNEL: '온채널 CSV',
+      DOMETOPIA: '도매토피아 CSV',
+      ZENTRADE: isXml ? '젠트레이드 XML' : '젠트레이드 CSV',
+    };
+
+    const result = this.evaluateAndUpsertSupplierItems(parsed.items, {
+      initialStatus: params.initialStatus ?? 'REVIEW_QUEUE',
+      sourceLabel: labelMap[params.supplierSource],
+    });
+
+    return {
+      supplierSource: params.supplierSource,
+      ...result,
+      skippedCount: parsed.skippedRows.length,
+      skippedRows: parsed.skippedRows.slice(0, 20),
     };
   }
 
@@ -388,9 +493,24 @@ export class AutopilotService {
     let outOfStockCount = 0;
     let restockedCount = 0;
 
+    const extCreds = this.getExtendedSupplierCredentials();
     for (const product of products) {
-      checkedCount += 1;
-      const live = await this.domeggook.fetchItemDetail(creds, product.supplierItemNo);
+      let live: SupplierItemRaw | null = null;
+      if (creds.mode === 'SANDBOX' || product.supplierSource === 'DOMEGGOOK') {
+        checkedCount += 1;
+        live = await this.domeggook.fetchItemDetail(creds, product.supplierItemNo);
+      } else if (
+        product.supplierSource === 'OWNERCLAN' &&
+        extCreds.ownerclanEnabled &&
+        extCreds.ownerclanApiToken.trim()
+      ) {
+        checkedCount += 1;
+        live = await fetchOwnerclanItemDetail({
+          userId: extCreds.ownerclanUserId,
+          tokenOrPassword: extCreds.ownerclanApiToken,
+          itemKey: product.supplierItemNo,
+        });
+      }
       if (!live) continue;
 
       const now = new Date().toISOString();
@@ -445,10 +565,13 @@ export class AutopilotService {
         policy,
       });
 
-      const refreshedPlans = buildChannelListingPlans(live, policy, true, {
-        coupangOutboundCode: cfg.coupangOutboundCode,
-        coupangReturnCenterCode: cfg.coupangReturnCenterCode,
-      });
+      const refreshedPlans = preserveRealExternalChannelIds(
+        buildChannelListingPlans(live, policy, true, {
+          coupangOutboundCode: cfg.coupangOutboundCode,
+          coupangReturnCenterCode: cfg.coupangReturnCenterCode,
+        }),
+        product.channelPlans,
+      );
       updated.channelPlans = refreshedPlans;
 
       if (!currentMargin.isAboveHardFloor) {
@@ -469,7 +592,9 @@ export class AutopilotService {
           updated.customerShippingFeeKrw = solved.customerShippingFeeKrw;
           updated.netProfitKrw = solved.margin.netProfitKrw;
           updated.netMarginRate = solved.margin.netMarginRate;
-          updated.status = 'PUBLISHED';
+          if (product.status !== 'REVIEW_QUEUE') {
+            updated.status = 'PUBLISHED';
+          }
           updated.statusReason = `원가 변동 자동 재가격(${oldPrice.toLocaleString()}원 → ${solved.sellingPriceKrw.toLocaleString()}원, 순마진 ${(solved.margin.netMarginRate * 100).toFixed(1)}%)`;
           repricedCount += 1;
           this.emitEvent(
@@ -835,11 +960,91 @@ export class AutopilotService {
       return { order };
     }
 
-    // Execute idempotent supplier dispatch!
-    const dispatchResult = await this.domeggook.placeConsignmentOrder(creds, {
-      idempotencyKey: `dispatch_${order.idempotencyKey}`,
-      order,
-    });
+    // Execute idempotent supplier dispatch (routed by supplierSource)
+    const firstProduct = order.items[0] ? this.db.getProductById(order.items[0].productId) : null;
+    const orderSupplierSource = firstProduct?.supplierSource ?? 'DOMEGGOOK';
+
+    let dispatchResult: {
+      supplierOrderNo: string;
+      chargedEmoneyKrw: number;
+      alreadyDispatched: boolean;
+      rawStatus: string;
+    };
+
+    if (creds.mode === 'LIVE' && orderSupplierSource === 'OWNERCLAN') {
+      const ext = this.getExtendedSupplierCredentials();
+      if (!ext.ownerclanEnabled || !ext.ownerclanApiToken.trim()) {
+        order.notes = '오너클랜 API 토큰 미등록 — 오너클랜 웹사이트에서 수동 발주 필요';
+        order.updatedAt = new Date().toISOString();
+        this.db.saveOrder(order);
+        this.emitEvent(
+          'P3_AUTO_DISPATCH',
+          'WARN',
+          `[오너클랜 수동 발주 대기] ${order.orderNumber}`,
+          order.notes,
+          'ORDER',
+          order.id,
+        );
+        return { order };
+      }
+      try {
+        const oc = await createOwnerclanOrder({
+          userId: ext.ownerclanUserId,
+          tokenOrPassword: ext.ownerclanApiToken,
+          order,
+        });
+        dispatchResult = {
+          supplierOrderNo: oc.supplierOrderNo,
+          chargedEmoneyKrw: requiredEmoney,
+          alreadyDispatched: false,
+          rawStatus: oc.rawStatus,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        order.notes = `오너클랜 자동 발주 보류 (${msg}) — 오너클랜 웹에서 수동 발주 확인 필요`;
+        order.updatedAt = new Date().toISOString();
+        this.db.saveOrder(order);
+        this.emitEvent('P3_AUTO_DISPATCH', 'CRITICAL', `[오너클랜 자동발주 보류] ${order.orderNumber}`, msg, 'ORDER', order.id);
+        return { order };
+      }
+    } else if (creds.mode === 'LIVE' && orderSupplierSource !== 'DOMEGGOOK') {
+      order.notes = `${orderSupplierSource} 공급처 상품 — 파트너 직접 발주 API 승인 전까지 해당 도매 사이트에서 수동 발주 필요`;
+      order.updatedAt = new Date().toISOString();
+      this.db.saveOrder(order);
+      this.emitEvent(
+        'P3_AUTO_DISPATCH',
+        'WARN',
+        `[추가 소싱처 수동 발주 대기] ${order.orderNumber}`,
+        order.notes,
+        'ORDER',
+        order.id,
+      );
+      return { order };
+    } else {
+      try {
+        dispatchResult = await this.domeggook.placeConsignmentOrder(creds, {
+          idempotencyKey: `dispatch_${order.idempotencyKey}`,
+          order,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/403|FORBIDDEN|호출 권한이 없습니다/i.test(msg)) {
+          order.notes = `도매꾹 Private API 승인 대기 (${msg}) — 승인 완료 전까지 도매매 웹사이트에서 수동 발주 필요`;
+          order.updatedAt = new Date().toISOString();
+          this.db.saveOrder(order);
+          this.emitEvent(
+            'P3_AUTO_DISPATCH',
+            'CRITICAL',
+            `[도매꾹 Private API 미승인 — 수동발주 대기] ${order.orderNumber}`,
+            order.notes,
+            'ORDER',
+            order.id,
+          );
+          return { order };
+        }
+        throw err;
+      }
+    }
 
     if (!dispatchResult.alreadyDispatched) {
       cfg.emoneyBalanceKrw = Math.max(0, cfg.emoneyBalanceKrw - dispatchResult.chargedEmoneyKrw);
@@ -2279,7 +2484,7 @@ export class AutopilotService {
         active: o.active && o.stockQty > 0,
       })),
       keywords: adjustedRaw.keywords,
-      channelPlans: evaluation.channelPlans,
+      channelPlans: preserveRealExternalChannelIds(evaluation.channelPlans, existing?.channelPlans),
       salesCount: existing?.salesCount ?? 0,
       returnCount: existing?.returnCount ?? 0,
       marginBreachCount: existing?.marginBreachCount ?? 0,

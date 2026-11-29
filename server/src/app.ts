@@ -34,6 +34,7 @@ import {
   sanitizeConfigForViewer,
   simulatorShockSchema,
   solveBestShippingAndPrice,
+  sourcingCsvImportSchema,
   sourcingRunSchema,
   stripHtmlTags,
   validateAdminPassword,
@@ -693,6 +694,20 @@ export function createApp(options?: {
       }
       const result = await autopilot.runAutoSourcing(parsed.data);
       res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/sourcing/import-csv', requireAdmin, (req, res, next) => {
+    try {
+      const parsed = sourcingCsvImportSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const result = autopilot.importSupplierCatalogCsv(parsed.data);
+      res.status(201).json(result);
     } catch (err) {
       next(err);
     }

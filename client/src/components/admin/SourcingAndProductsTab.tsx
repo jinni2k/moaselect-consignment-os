@@ -1,22 +1,27 @@
 import { useState } from 'react';
 import {
   WINNING_NICHE_PRESETS,
+  buildSupplierCsvTemplate,
   summarizeProductMerchandising,
   type MerchandisingGrade,
   type MerchandisingProfile,
   type StoreProduct,
   type SupplierDirectoryEntry,
+  type SupplierSource,
   type WinningNichePreset,
 } from '@shared/index';
 import {
   AlertOctagon,
   Code2,
+  ExternalLink,
+  FileSpreadsheet,
   Film,
   PackageX,
   RefreshCcw,
   Search,
   Target,
   TrendingUp,
+  Upload,
   Zap,
 } from 'lucide-react';
 import { ApiError, apiRequest } from '../../lib/apiClient';
@@ -75,9 +80,14 @@ export function SourcingAndProductsTab({
   onRefresh,
   onNotify,
 }: Props) {
+  const [selectedSupplier, setSelectedSupplier] = useState<SupplierSource>('DOMEGGOOK');
   const [keyword, setKeyword] = useState('');
   const [itemUrlOrNo, setItemUrlOrNo] = useState('');
   const [privateSourcingOnly, setPrivateSourcingOnly] = useState(true);
+  const [csvSupplier, setCsvSupplier] = useState<SupplierSource>('OWNERCLAN');
+  const [csvText, setCsvText] = useState('');
+  const [importingCsv, setImportingCsv] = useState(false);
+  const [showCsvImporter, setShowCsvImporter] = useState(false);
   const [gradeFilter, setGradeFilter] = useState<'ALL' | 'S' | 'A' | 'B' | 'CD'>('ALL');
   const [running, setRunning] = useState(false);
   const [uploadingProductId, setUploadingProductId] = useState<string | null>(null);
@@ -96,11 +106,16 @@ export function SourcingAndProductsTab({
   const activePresets =
     winningPresets && winningPresets.length > 0 ? winningPresets : WINNING_NICHE_PRESETS;
 
-  const executeSourcing = async (params: { keyword?: string; supplierItemUrlOrNo?: string }) => {
+  const executeSourcing = async (params: {
+    supplierSource?: SupplierSource;
+    keyword?: string;
+    supplierItemUrlOrNo?: string;
+  }) => {
     if (!isAuthenticated) {
       onRequireAuth('신규 상품 자동 소싱·등록은 어드민 계정 로그인 후 실행할 수 있습니다.');
       return;
     }
+    const targetSupplier = params.supplierSource ?? selectedSupplier;
     setRunning(true);
     try {
       const res = await apiRequest<{
@@ -112,6 +127,7 @@ export function SourcingAndProductsTab({
         method: 'POST',
         admin: true,
         body: {
+          supplierSource: targetSupplier,
           keyword: params.keyword?.trim() || undefined,
           supplierItemUrlOrNo: params.supplierItemUrlOrNo?.trim() || undefined,
           limit: 30,
@@ -120,8 +136,8 @@ export function SourcingAndProductsTab({
       });
       onNotify(
         privateSourcingOnly
-          ? `소싱 스캔 ${res.scannedCount}건 완료: 비공개 검토대기 ${res.reviewQueueCount ?? 0}건 / 탈락 ${res.rejectedCount}건`
-          : `소싱 스캔 ${res.scannedCount}건 완료: 자동진열 ${res.publishedCount}건 / 탈락 ${res.rejectedCount}건`,
+          ? `[${SUPPLIER_SOURCE_LABELS[targetSupplier]}] 소싱 스캔 ${res.scannedCount}건 완료 (비공개 검토대기 ${res.reviewQueueCount ?? 0}건 / 탈락 ${res.rejectedCount}건)`
+          : `[${SUPPLIER_SOURCE_LABELS[targetSupplier]}] 소싱 스캔 ${res.scannedCount}건 완료 (자동진열 ${res.publishedCount}건 / 탈락 ${res.rejectedCount}건)`,
       );
       onRefresh();
     } catch (err) {
@@ -133,6 +149,61 @@ export function SourcingAndProductsTab({
     } finally {
       setRunning(false);
     }
+  };
+
+  const handleImportSupplierCsv = async () => {
+    if (!isAuthenticated) {
+      onRequireAuth('추가 소싱처 상품 DB 일괄 소싱은 어드민 로그인 후 실행할 수 있습니다.');
+      return;
+    }
+    if (csvText.trim().length < 10) {
+      onNotify('상품 CSV/엑셀 붙여넣기 또는 XML 데이터를 먼저 입력하세요.');
+      return;
+    }
+    setImportingCsv(true);
+    try {
+      const res = await apiRequest<{
+        supplierSource: SupplierSource;
+        scannedCount: number;
+        publishedCount: number;
+        reviewQueueCount: number;
+        rejectedCount: number;
+        skippedCount: number;
+      }>('/api/admin/sourcing/import-csv', {
+        method: 'POST',
+        admin: true,
+        body: {
+          supplierSource: csvSupplier,
+          csvText,
+          initialStatus: privateSourcingOnly ? 'REVIEW_QUEUE' : 'PUBLISHED',
+        },
+      });
+      onNotify(
+        `[${SUPPLIER_SOURCE_LABELS[res.supplierSource]}] ${res.scannedCount}건 심사 완료 (검토대기 ${res.reviewQueueCount}건 / 자동진열 ${res.publishedCount}건 / 탈락 ${res.rejectedCount}건 / 형식제외 ${res.skippedCount}건)`,
+      );
+      setCsvText('');
+      onRefresh();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onRequireAuth(err.message);
+      } else {
+        onNotify(err instanceof Error ? err.message : 'CSV/XML 일괄 소싱 실패');
+      }
+    } finally {
+      setImportingCsv(false);
+    }
+  };
+
+  const handleCsvFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setCsvText(reader.result);
+      }
+    };
+    reader.readAsText(file, 'UTF-8');
   };
 
   const handleRunSourcing = async (e: React.FormEvent) => {
@@ -320,22 +391,33 @@ export function SourcingAndProductsTab({
                     {sup.connectionMessage}
                   </p>
                 )}
-                <div className="mt-auto pt-2 flex items-center justify-between border-t border-slate-200 mt-2 text-[11px] text-slate-500 tabular-nums">
+                <div className="mt-auto pt-2 flex items-center justify-between gap-2 border-t border-slate-200 mt-2 text-[11px] text-slate-500 tabular-nums">
                   <span>
-                    유령재고 사고{' '}
+                    유령재고{' '}
                     <strong className={sup.phantomStockoutIncidents > 0 ? 'text-rose-700' : 'text-slate-800'}>
                       {sup.phantomStockoutIncidents}건
                     </strong>
                   </span>
-                  {!sup.connected && onOpenIntegrations && (
-                    <button
-                      type="button"
-                      onClick={onOpenIntegrations}
-                      className="text-[10px] font-extrabold text-[#0F4C3A] underline underline-offset-2"
+                  <div className="flex items-center gap-2">
+                    <a
+                      href={sup.apiPortalUrl || sup.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-0.5 text-[10px] font-bold text-slate-600 hover:text-[#0F4C3A]"
                     >
-                      키 등록
-                    </button>
-                  )}
+                      포털
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </a>
+                    {!sup.connected && onOpenIntegrations && (
+                      <button
+                        type="button"
+                        onClick={onOpenIntegrations}
+                        className="text-[10px] font-extrabold text-[#0F4C3A] underline underline-offset-2"
+                      >
+                        키 등록
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             );
@@ -402,24 +484,41 @@ export function SourcingAndProductsTab({
           </div>
         </div>
 
-        {/* Auto-Sourcing Runner */}
+        {/* Auto-Sourcing Runner (Multi-Supplier) */}
         <form
           onSubmit={handleRunSourcing}
           className="mt-4 grid gap-3 border-t border-slate-200 pt-4 md:grid-cols-12"
         >
-          <div className="md:col-span-4">
+          <div className="md:col-span-3">
+            <select
+              value={selectedSupplier}
+              onChange={(e) => setSelectedSupplier(e.target.value as SupplierSource)}
+              className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-800 focus:border-[#0F4C3A] focus:outline-none"
+            >
+              <option value="DOMEGGOOK">도매꾹·도매매 (Open API)</option>
+              <option value="OWNERCLAN">오너클랜 (GraphQL API)</option>
+              <option value="ONCHANNEL">온채널 (CSV/DB 소싱)</option>
+              <option value="DOMETOPIA">도매토피아 (CSV/DB 소싱)</option>
+              <option value="ZENTRADE">젠트레이드 (XML/CSV 소싱)</option>
+            </select>
+          </div>
+          <div className="md:col-span-3">
             <input
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
-              placeholder="키워드 스캔 (비우면 전체 베스트 소싱)"
+              placeholder="키워드 스캔 (비우면 베스트 소싱)"
               className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs focus:border-[#0F4C3A] focus:outline-none"
             />
           </div>
-          <div className="md:col-span-5">
+          <div className="md:col-span-3">
             <input
               value={itemUrlOrNo}
               onChange={(e) => setItemUrlOrNo(e.target.value)}
-              placeholder="도매꾹 URL(https://www.domeggook.com/39012841) 또는 상품번호 직접 소싱"
+              placeholder={
+                selectedSupplier === 'OWNERCLAN'
+                  ? '오너클랜 상품코드(key) 직접 소싱'
+                  : '도매꾹 URL 또는 상품번호 직접 소싱'
+              }
               className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs focus:border-[#0F4C3A] focus:outline-none"
             />
           </div>
@@ -433,18 +532,94 @@ export function SourcingAndProductsTab({
               {running ? '6단계 자동 심사 중...' : '자동 소싱·마진 선별 실행'}
             </button>
           </div>
-          <label className="md:col-span-12 flex items-center gap-2 text-xs text-slate-600">
-            <input
-              type="checkbox"
-              checked={privateSourcingOnly}
-              onChange={(e) => setPrivateSourcingOnly(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-300 accent-[#0F4C3A]"
-            />
-            <span>
-              <strong>비공개(검토대기)로 소싱</strong> — 합격 상품을 자사몰에 즉시 공개하지 않고 운영자 검수 대기 상태로 저장합니다.
-            </span>
-          </label>
+          <div className="md:col-span-12 flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-xs text-slate-600">
+              <input
+                type="checkbox"
+                checked={privateSourcingOnly}
+                onChange={(e) => setPrivateSourcingOnly(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 accent-[#0F4C3A]"
+              />
+              <span>
+                <strong>비공개(검토대기)로 소싱</strong> — 합격 상품을 자사몰에 즉시 공개하지 않고 운영자 검수 대기 상태로 저장합니다.
+              </span>
+            </label>
+            <button
+              type="button"
+              onClick={() => setShowCsvImporter((prev) => !prev)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 text-[11px] font-extrabold text-slate-800 hover:border-[#0F4C3A] hover:text-[#0F4C3A]"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-[#0F4C3A]" />
+              {showCsvImporter ? '추가 소싱처 CSV/XML 일괄 소싱 닫기' : '오너클랜·온채널·도매토피아·젠트레이드 CSV/XML 일괄 소싱'}
+            </button>
+          </div>
         </form>
+
+        {/* Multi-Supplier CSV / TSV / XML Batch Importer */}
+        {showCsvImporter && (
+          <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-extrabold text-slate-900">
+                  추가 4대 소싱처 상품 DB 일괄 소싱 (CSV · 엑셀 탭 붙여넣기 · 젠트레이드 XML)
+                </h4>
+                <p className="mt-0.5 text-[11px] text-slate-600">
+                  오너클랜·온채널·도매토피아·젠트레이드에서 내려받은 상품 DB 파일을 업로드하거나 엑셀 행을 붙여넣으면 6단계 마진·법규 심사와 구매자 정제 상세페이지를 자동 생성합니다.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={csvSupplier}
+                  onChange={(e) => setCsvSupplier(e.target.value as SupplierSource)}
+                  className="h-8 rounded-lg border border-slate-300 bg-white px-2.5 text-[11px] font-bold text-slate-800"
+                >
+                  <option value="OWNERCLAN">오너클랜 (Ownerclan)</option>
+                  <option value="ONCHANNEL">온채널 (Onchannel)</option>
+                  <option value="DOMETOPIA">도매토피아 (Dometopia)</option>
+                  <option value="ZENTRADE">젠트레이드 (Zentrade CSV/XML)</option>
+                  <option value="DOMEGGOOK">도매꾹·도매매 (CSV)</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setCsvText(buildSupplierCsvTemplate(csvSupplier))}
+                  className="h-8 rounded-lg border border-slate-300 bg-white px-2.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  예시 양식 채우기
+                </button>
+                <label className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100">
+                  <Upload className="h-3 w-3" />
+                  <span>파일 불러오기</span>
+                  <input
+                    type="file"
+                    accept=".csv,.tsv,.txt,.xml"
+                    onChange={handleCsvFileChange}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            </div>
+            <textarea
+              value={csvText}
+              onChange={(e) => setCsvText(e.target.value)}
+              rows={5}
+              placeholder="상품코드,상품명,공급가,소비자가,배송비,재고,원산지,카테고리,옵션,대표이미지URL (엑셀 복사·붙여넣기 또는 젠트레이드 XML 지원)"
+              className="w-full rounded-xl border border-slate-300 bg-white p-3 font-mono text-[11px] text-slate-800 focus:border-[#0F4C3A] focus:outline-none"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-500">
+                지원 컬럼 자동 인식: 상품코드, 상품명, 공급가/도매가, 소비자가, 배송비, 재고, 원산지, 카테고리, 옵션, 대표이미지URL, 과세여부, KC인증번호
+              </span>
+              <button
+                type="button"
+                disabled={importingCsv || csvText.trim().length < 10}
+                onClick={() => void handleImportSupplierCsv()}
+                className="btn-press h-9 rounded-xl bg-[#0F4C3A] px-4 text-xs font-extrabold text-white hover:bg-[#0B3B2D] disabled:opacity-50"
+              >
+                {importingCsv ? '6단계 심사·적재 중...' : '6단계 심사 및 일괄 소싱 실행'}
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Live Products + Real-Time Inventory & Margin Shock Test Controls */}

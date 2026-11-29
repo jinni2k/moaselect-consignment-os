@@ -333,6 +333,33 @@ export function isRealExternalProductId(
   return !SYNTHETIC_EXTERNAL_ID_PATTERN.test(trimmed);
 }
 
+export function preserveRealExternalChannelIds(
+  nextPlans: ChannelListingPlan[],
+  previousPlans?: readonly ChannelListingPlan[] | null,
+): ChannelListingPlan[] {
+  if (!previousPlans || previousPlans.length === 0) {
+    return nextPlans;
+  }
+  const prevByChannel = new Map<SalesChannel, ChannelListingPlan>();
+  for (const prev of previousPlans) {
+    prevByChannel.set(prev.channel, prev);
+  }
+  return nextPlans.map((plan) => {
+    if (plan.channel === 'OWN_MALL') return plan;
+    if (isRealExternalProductId(plan.channel, plan.externalProductId)) return plan;
+    const prev = prevByChannel.get(plan.channel);
+    if (prev && isRealExternalProductId(plan.channel, prev.externalProductId)) {
+      return {
+        ...plan,
+        externalProductId: prev.externalProductId,
+        externalProductUrl: prev.externalProductUrl ?? plan.externalProductUrl,
+        liveRegistered: true,
+      };
+    }
+    return plan;
+  });
+}
+
 export function isSalesChannelApiConnected(
   channel: SalesChannel,
   config: PlatformIntegrationConfig,
