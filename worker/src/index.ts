@@ -1831,10 +1831,10 @@ export default {
             : undefined;
         if (supplierSource !== 'DOMEGGOOK') {
           try {
-            const relayRes = await fetch(`${fixedIpRelay}/api/admin/sourcing/run`, {
+            const relayRes = await fetch(`${fixedIpBase}/api/admin/sourcing/run`, {
               method: 'POST',
               headers: {
-                'x-admin-key': configuredAdminKey,
+                'x-admin-key': adminKey,
                 'Content-Type': 'application/json',
                 Accept: 'application/json',
               },
@@ -1861,12 +1861,12 @@ export default {
                     coupangReturnCenterCode: cfg.coupangReturnCenterCode,
                   });
                   if (ev.verdict === 'REJECTED') continue;
-                  const existing = await getProductByIdOrNo(env.DB, item.supplierItemNo);
+                  const existing = await getProduct(env.DB, item.supplierItemNo);
                   const now = new Date().toISOString();
                   const ownPlan = ev.channelPlans.find((c) => c.channel === 'OWN_MALL');
                   const effSt = initSt === 'REVIEW_QUEUE' ? 'REVIEW_QUEUE' : ev.verdict;
                   const prd: StoreProduct = {
-                    id: existing?.id ?? uuid('prd'),
+                    id: existing?.id ?? uid('prd'),
                     catalogCode: existing?.catalogCode ?? (await nextCatalogCode(env.DB)),
                     supplierSource: item.supplierSource ?? supplierSource,
                     supplierItemNo: item.supplierItemNo,
@@ -2006,7 +2006,7 @@ export default {
         let publishedCount = 0;
         let reviewQueueCount = 0;
         let rejectedCount = 0;
-        const audits: SourcingAuditRow[] = [];
+        const audits: unknown[] = [];
         for (const item of parsed.items) {
           const ev = evaluateSupplierItem(item, policy, {
             coupangOutboundCode: cfg.coupangOutboundCode,
@@ -2016,8 +2016,8 @@ export default {
           const summaryReason = failedGate
             ? `[${failedGate.code}] ${failedGate.message}`
             : `[${supplierSource} DB 일괄 소싱] 6단계 통과 (점수 ${ev.totalScore}점, 순마진 ${(ev.margin.netMarginRate * 100).toFixed(1)}%)`;
-          const audit: SourcingAuditRow = {
-            id: uuid('aud'),
+          const audit = {
+            id: uid('aud'),
             supplierItemNo: item.supplierItemNo,
             title: ev.compliance.sanitizedTitle,
             categoryName: item.categoryName,
@@ -2045,11 +2045,11 @@ export default {
           const effSt = initStatus === 'REVIEW_QUEUE' ? 'REVIEW_QUEUE' : ev.verdict;
           if (effSt === 'PUBLISHED') publishedCount += 1;
           else reviewQueueCount += 1;
-          const existing = await getProductByIdOrNo(env.DB, item.supplierItemNo);
+          const existing = await getProduct(env.DB, item.supplierItemNo);
           const now = new Date().toISOString();
           const ownPlan = ev.channelPlans.find((c) => c.channel === 'OWN_MALL');
           const prd: StoreProduct = {
-            id: existing?.id ?? uuid('prd'),
+            id: existing?.id ?? uid('prd'),
             catalogCode: existing?.catalogCode ?? (await nextCatalogCode(env.DB)),
             supplierSource,
             supplierItemNo: item.supplierItemNo,
@@ -2132,11 +2132,11 @@ export default {
           await upsertProduct(env.DB, prd);
         }
         // Best-effort mirror to fixed-IP Express server so both DBs stay synchronized
-        if (configuredAdminKey) {
-          await fetch(`${fixedIpRelay}/api/admin/sourcing/import-csv`, {
+        if (adminKey) {
+          await fetch(`${fixedIpBase}/api/admin/sourcing/import-csv`, {
             method: 'POST',
             headers: {
-              'x-admin-key': configuredAdminKey,
+              'x-admin-key': adminKey,
               'Content-Type': 'application/json',
               Accept: 'application/json',
             },
