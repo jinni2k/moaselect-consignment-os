@@ -11,7 +11,7 @@ import {
   Truck,
 } from 'lucide-react';
 import { apiRequest } from '../lib/apiClient';
-import { formatKrw, SUPPLIER_SOURCE_LABELS } from '../lib/formatters';
+import { formatKrw } from '../lib/formatters';
 import { CartCheckoutDrawer } from '../components/store/CartCheckoutDrawer';
 import { OrderTrackingAndCsModal } from '../components/store/OrderTrackingAndCsModal';
 import { ProductDetailModal } from '../components/store/ProductDetailModal';
@@ -151,7 +151,7 @@ export function StorefrontPage() {
     <div className="min-h-screen bg-[#F6F5F1] text-[#14161A]">
       {/* Top compliance & zero-risk guarantee bar */}
       <div className="bg-[#14161A] px-4 py-2 text-center text-[11px] font-medium text-[#E8E6DE]">
-        실시간 5대 도매처 재고 연동 · 업체 재고오류 및 불량 시 0원 무료반품 보장 · 50,000원 이상 무료배송 · 24시간 자동 CS
+        실시간 출고 재고 검증 · 재고오류 및 초기 불량 시 0원 무료반품 보장 · 50,000원 이상 무료배송 · 24시간 고객 문의 지원
       </div>
 
       {/* Main Header */}
@@ -239,13 +239,13 @@ export function StorefrontPage() {
             <div>
               <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0F4C3A]/10 px-3 py-1 text-xs font-bold text-[#0F4C3A]">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                6단계 자동 검증 · 7대 마켓 멀티채널 연동 스토어
+                6단계 품질·안전 검증 공식 큐레이션 스토어
               </span>
               <h1 className="mt-2.5 text-2xl font-extrabold text-[#14161A] sm:text-3xl">
-                실시간 재고와 안전인증이 검증된 위탁 큐레이션
+                실시간 재고와 안전인증이 검증된 리빙·테크 큐레이션
               </h1>
               <p className="mt-1.5 max-w-2xl text-sm text-[#5C6068]">
-                도매꾹·오너클랜·온채널·도매토피아·젠트레이드 5대 공급처의 재고와 안전인증을 실시간 검증해 선별합니다. 업체측 재고 오류나 초기 불량 발생 시 고객 부담 0원으로 즉시 무료 환불·반품을 자동 보장합니다.
+                출고 가능 재고와 안전인증·법정 고시를 사전 검증해 엄선한 상품만 소개합니다. 재고 오류나 초기 불량 발생 시 고객 부담 0원으로 즉시 무료 환불·반품을 보장합니다.
               </p>
             </div>
             <div className="grid grid-cols-3 gap-3 shrink-0">
@@ -371,7 +371,7 @@ export function StorefrontPage() {
                         {product.categoryName}
                       </span>
                       <span className="text-[11px] text-[#7A7E86]">
-                        {SUPPLIER_SOURCE_LABELS[product.supplierSource] ?? product.supplierSource}
+                        {product.originCountry}
                       </span>
                     </div>
 
@@ -407,7 +407,11 @@ export function StorefrontPage() {
                           : `배송비 ${formatKrw(product.customerShippingFeeKrw)}`}
                       </span>
                       <span>·</span>
-                      <span>{product.channelBadges.length}채널 연동</span>
+                      <span>
+                        {product.channelBadges.length > 1
+                          ? `공식 ${product.channelBadges.length}개 채널 판매`
+                          : '공식 스토어 판매'}
+                      </span>
                     </div>
 
                     <div className="mt-auto flex items-center gap-2 border-t border-[#EFECE4] pt-3.5 mt-4">
@@ -440,10 +444,10 @@ export function StorefrontPage() {
         <div className="mx-auto flex max-w-7xl flex-col justify-between gap-4 sm:flex-row sm:items-center">
           <div className="space-y-1">
             <div className="font-bold text-[#14161A]">
-              모아셀렉트 (MOASELECT) 자율 위탁판매 커머스 플랫폼
+              모아셀렉트 (MOASELECT) 공식 큐레이션 스토어
             </div>
             <div>
-              전자상거래 등에서의 소비자보호에 관한 법률 준수 · 매입 세금계산서 100% 증빙 공급사 선별 · 업체 재고오류 시 0원 무료반품 보장
+              전자상거래 등에서의 소비자보호에 관한 법률 준수 · 안전·품질 사전 검증 상품 선별 · 상품 불량 및 재고 오류 시 0원 무료반품 보장
             </div>
           </div>
           <div className="flex items-center gap-3">

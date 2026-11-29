@@ -134,7 +134,7 @@ export function ProductDetailModal({ product, onClose, onAddToCart, onToast }: P
               {product.channelBadges.length > 0 && (
                 <div className="mt-4 rounded-xl border border-[#E5E3DB] bg-[#F9F8F5] p-3.5">
                   <div className="mb-2 text-xs font-bold text-[#14161A]">
-                    공식 판매 채널 안내 ({product.channelBadges.length}개 채널)
+                    실제 판매 채널 ({product.channelBadges.length}개)
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {product.channelBadges.map((cb) => (

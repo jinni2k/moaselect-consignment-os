@@ -10,15 +10,19 @@ import {
   canTransitionOrder,
   classifyAndDraftCsReply,
   detectImageBinaryFormat,
+  enrichChannelListingPlanTruth,
   escapeCsvCell,
   evaluateReverseSourcingMatch,
   evaluateSupplierItem,
   fetchMarketDemandSignal,
+  isRealExternalProductId,
   isRemotePostalCode,
+  isSalesChannelApiConnected,
   normalizeBuyerOriginCountry,
   parseMarketResearchCsv,
   renderPremiumProductDetailHtml,
   resolveClaimAutomatically,
+  resolveSupplierDirectoryWithConfig,
   runRealtimeOrderLifecycleSimulation,
   sanitizeBuyerFacingText,
   searchDomeggookCrossRankPopularItems,
@@ -55,6 +59,12 @@ import {
   DomeggookAdapter,
   type DomeggookCredentials,
 } from '../adapters/domeggookAdapter.js';
+import {
+  checkAllExtendedPlatformsHealth,
+  type ExtendedChannelCredentials,
+  type ExtendedIntegrationsHealthBundle,
+  type ExtendedSupplierCredentials,
+} from '../adapters/extendedPlatformAdapters.js';
 import { ConsignmentDatabase, type SourcingAuditRow } from '../db/database.js';
 
 function uuid(prefix: string): string {
@@ -111,6 +121,51 @@ export class AutopilotService {
     };
   }
 
+  public getExtendedSupplierCredentials(): ExtendedSupplierCredentials {
+    const cfg = this.db.getIntegrationConfig();
+    const secrets = this.db.getSecrets();
+    return {
+      ownerclanEnabled: Boolean(cfg.ownerclanEnabled),
+      ownerclanUserId: cfg.ownerclanUserId ?? '',
+      ownerclanApiToken: secrets.ownerclanApiToken,
+      onchannelEnabled: Boolean(cfg.onchannelEnabled),
+      onchannelUserId: cfg.onchannelUserId ?? '',
+      onchannelApiKey: secrets.onchannelApiKey,
+      dometopiaEnabled: Boolean(cfg.dometopiaEnabled),
+      dometopiaUserId: cfg.dometopiaUserId ?? '',
+      dometopiaApiKey: secrets.dometopiaApiKey,
+      zentradeEnabled: Boolean(cfg.zentradeEnabled),
+      zentradeUserId: cfg.zentradeUserId ?? '',
+      zentradeApiKey: secrets.zentradeApiKey,
+    };
+  }
+
+  public getExtendedChannelCredentials(): ExtendedChannelCredentials {
+    const cfg = this.db.getIntegrationConfig();
+    const secrets = this.db.getSecrets();
+    return {
+      elevenStEnabled: Boolean(cfg.elevenStEnabled),
+      elevenStApiKey: secrets.elevenStApiKey,
+      gmarketAuctionEnabled: Boolean(cfg.gmarketAuctionEnabled),
+      esmMasterId: cfg.esmMasterId ?? '',
+      esmApiKey: secrets.esmApiKey,
+      esmSecretKey: secrets.esmSecretKey,
+      kakaoTalkStoreEnabled: Boolean(cfg.kakaoTalkStoreEnabled),
+      kakaoSellerId: cfg.kakaoSellerId ?? '',
+      kakaoApiKey: secrets.kakaoApiKey,
+      lotteOnEnabled: Boolean(cfg.lotteOnEnabled),
+      lotteOnSellerId: cfg.lotteOnSellerId ?? '',
+      lotteOnApiKey: secrets.lotteOnApiKey,
+    };
+  }
+
+  public async checkExtendedIntegrationsHealth(): Promise<ExtendedIntegrationsHealthBundle> {
+    return checkAllExtendedPlatformsHealth(
+      this.getExtendedSupplierCredentials(),
+      this.getExtendedChannelCredentials(),
+    );
+  }
+
   public emitEvent(
     procedureCode: AutopilotEventRecord['procedureCode'],
     severity: AutopilotEventRecord['severity'],
@@ -135,10 +190,11 @@ export class AutopilotService {
   }
 
   public getSupplierDirectory(): SupplierDirectoryEntry[] {
-    return SUPPLIER_DIRECTORY.map((entry) => ({
-      ...entry,
-      phantomStockoutIncidents: this.phantomIncidentsBySource.get(entry.source) ?? 0,
-    }));
+    return resolveSupplierDirectoryWithConfig(
+      SUPPLIER_DIRECTORY,
+      this.db.getIntegrationConfig(),
+      this.phantomIncidentsBySource,
+    );
   }
 
   // Bootstrap initial live catalog on fresh DB so storefront & console are immediately populated
@@ -2442,6 +2498,9 @@ export class AutopilotService {
     channelSummary: Array<{
       channel: SalesChannel;
       label: string;
+      apiConnected: boolean;
+      liveRegisteredProducts: number;
+      eligibleProducts: number;
       syncedProducts: number;
       blockedProducts: number;
       avgNetMarginRate: number;
@@ -2481,26 +2540,32 @@ export class AutopilotService {
       ledger.reduce((s, l) => s + l.vatPayableKrw, 0),
     );
 
+    const hasRealOrderData = orders.length > 0;
+    const hasRealCsData = tickets.length > 0;
     const answeredTickets = tickets.filter((t) => t.respondedAt !== null).length;
-    const autoAnsweredCsRate =
-      tickets.length > 0 ? answeredTickets / tickets.length : 1;
+    const autoAnsweredCsRate = hasRealCsData ? answeredTickets / tickets.length : 0;
 
-    // Seller Health Scorecard (Coupang WING 3 KPIs + Manual Rule Compliance)
+    // Seller Health Scorecard (never fabricate 100 points / 100% rates when 0 real orders exist)
     const delayedOrders = orders.filter((o) => o.delayAlertSent).length;
-    const onTimeDispatchRate =
-      orders.length > 0 ? Math.max(0, 1 - delayedOrders / orders.length) : 1;
+    const onTimeDispatchRate = hasRealOrderData
+      ? Math.max(0, 1 - delayedOrders / orders.length)
+      : 0;
     const supplierFaultClaims = claims.filter((c) => c.fault === 'SUPPLIER').length;
-    const orderFulfillmentRate =
-      orders.length > 0 ? Math.max(0, 1 - supplierFaultClaims / orders.length) : 1;
+    const orderFulfillmentRate = hasRealOrderData
+      ? Math.max(0, 1 - supplierFaultClaims / orders.length)
+      : 0;
 
     const allChecks = published.flatMap((p) => p.channelPlans.flatMap((cp) => cp.manualChecks));
     const passedChecks = allChecks.filter((c) => c.passed).length;
     const manualRuleComplianceRate =
       allChecks.length > 0 ? passedChecks / allChecks.length : 1;
 
-    const estimatedWingSellerScore = Math.round(
-      (onTimeDispatchRate * 0.4 + orderFulfillmentRate * 0.35 + autoAnsweredCsRate * 0.25) * 100,
-    );
+    const csScoreComponent = hasRealCsData ? autoAnsweredCsRate : 1;
+    const estimatedWingSellerScore = hasRealOrderData
+      ? Math.round(
+          (onTimeDispatchRate * 0.4 + orderFulfillmentRate * 0.35 + csScoreComponent * 0.25) * 100,
+        )
+      : 0;
 
     const cashflowLockupKrw = ledger
       .filter((l) => !l.settled && l.grossRevenueKrw > 0)
@@ -2522,18 +2587,30 @@ export class AutopilotService {
       riskAlerts.push('실시간 재고 감시로 품절 차단된 상품 존재');
     }
 
-    // Channel summary across all 7 channels
+    // Channel summary across all 7 channels — clearly distinguishing REAL live registrations vs margin eligibility
     const channelKeys = Object.keys(CHANNEL_FEE_PROFILES) as SalesChannel[];
     const channelSummary = channelKeys.map((channel) => {
+      const apiConnected = isSalesChannelApiConnected(channel, cfg);
       const plans = published
         .map((p) => p.channelPlans.find((cp) => cp.channel === channel))
-        .filter((cp): cp is NonNullable<typeof cp> => Boolean(cp));
+        .filter((cp): cp is NonNullable<typeof cp> => Boolean(cp))
+        .map((cp) => enrichChannelListingPlanTruth(cp, cfg, 'PUBLISHED'));
       const synced = plans.filter((cp) => cp.status === 'SYNCED');
       const blocked = plans.filter((cp) => cp.status !== 'SYNCED');
+      const liveRegisteredProducts =
+        channel === 'OWN_MALL'
+          ? synced.length
+          : products.filter((p) => {
+              const cp = p.channelPlans.find((c) => c.channel === channel);
+              return Boolean(cp && isRealExternalProductId(channel, cp.externalProductId));
+            }).length;
       const profile = CHANNEL_FEE_PROFILES[channel];
       return {
         channel,
         label: profile.label,
+        apiConnected,
+        liveRegisteredProducts,
+        eligibleProducts: synced.length,
         syncedProducts: synced.length,
         blockedProducts: blocked.length,
         avgNetMarginRate:
@@ -2582,6 +2659,10 @@ export class AutopilotService {
         outOfStockProducts: products.filter((p) => p.status === 'OUT_OF_STOCK').length,
       },
       scorecard: {
+        hasRealOrderData,
+        realOrderCount: orders.length,
+        hasRealCsData,
+        realCsTicketCount: tickets.length,
         onTimeDispatchRate: Number(onTimeDispatchRate.toFixed(4)),
         orderFulfillmentRate: Number(orderFulfillmentRate.toFixed(4)),
         csWithin24hRate: Number(autoAnsweredCsRate.toFixed(4)),
@@ -2653,6 +2734,7 @@ export class AutopilotService {
       const prev = cfg.emoneyBalanceKrw;
       const liveBalance = asset.emoneyCashKrw > 0 ? asset.emoneyCashKrw : asset.emoneyTotalKrw;
       cfg.emoneyBalanceKrw = liveBalance;
+      cfg.domeggookPrivateApiApproved = true;
       this.db.saveIntegrationConfig(cfg);
 
       let fulfillment: Awaited<ReturnType<AutopilotService['runTrackingAndFulfillmentSync']>> | undefined;
@@ -2667,6 +2749,11 @@ export class AutopilotService {
         `${asset.message}${fulfillment && fulfillment.dispatchedRetried > 0 ? ` 대기 주문 ${fulfillment.dispatchedRetried}건 자동발주 재개.` : ''}`,
       );
       return { config: cfg, asset, fulfillment };
+    }
+
+    if (asset.pendingPrivateApiApproval && cfg.domeggookPrivateApiApproved) {
+      cfg.domeggookPrivateApiApproved = false;
+      this.db.saveIntegrationConfig(cfg);
     }
 
     if (!options.silentIfPending) {

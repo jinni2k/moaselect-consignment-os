@@ -114,7 +114,7 @@ export function AdminConsolePage() {
       supplyPricePaths: string[];
       stockPaths: string[];
       shippingFeePaths: string[];
-      lastDriftStatus: 'HEALTHY' | 'FALLBACK_USED' | 'DRIFT_ALERT';
+      lastDriftStatus: 'HEALTHY' | 'FALLBACK_USED' | 'DRIFT_ALERT' | 'NOT_CONNECTED';
       lastDriftMessage: string;
     }>;
   }>({ supplierMappings: [] });
@@ -390,7 +390,7 @@ export function AdminConsolePage() {
                 마진옵스 관제센터 <span className="text-[#0F4C3A]">MarginOps OS</span>
               </div>
               <div className="text-[11px] text-slate-500">
-                5대 도매소싱처 · 7대 판매채널 · 실시간 재고 · 마진 최우선 완전 자율 운영
+                5대 도매소싱처 · 7대 판매채널 확장 지원 · 실시간 재고 · 마진 최우선 자율 운영
               </div>
             </div>
           </div>
@@ -494,6 +494,7 @@ export function AdminConsolePage() {
                 onSyncChannels={handleSyncChannels}
                 onTopupEmoney={handleTopupEmoney}
                 onSyncEmoney={handleSyncEmoney}
+                onOpenIntegrations={() => setActiveTab('INTEGRATIONS')}
               />
             )}
 
@@ -505,6 +506,7 @@ export function AdminConsolePage() {
                 winningPresets={winningPresets}
                 isAuthenticated={authStatus.authenticated}
                 onRequireAuth={(reason) => openAuthModal(authStatus.accountExists ? 'LOGIN' : 'SETUP', reason)}
+                onOpenIntegrations={() => setActiveTab('INTEGRATIONS')}
                 onRefresh={() => void loadAll()}
                 onNotify={notify}
               />
@@ -554,8 +556,8 @@ export function AdminConsolePage() {
                 />
               ) : (
                 renderProtectedTabGate(
-                  '3대 마켓 API 통합 설정 보호 영역',
-                  '도매꾹·쿠팡 윙·네이버 스마트스토어 API 키와 출고지·반품지 설정은 어드민 계정 로그인 후 조회·수정할 수 있습니다.',
+                  '5대 도매처 · 7대 마켓 API 통합 설정 보호 영역',
+                  '도매꾹·오너클랜·온채널·도매토피아·젠트레이드 및 쿠팡·스마트스토어·11번가·G마켓·톡스토어·롯데온 API 키는 어드민 계정 로그인 후 조회·등록할 수 있습니다.',
                 )
               ))}
 

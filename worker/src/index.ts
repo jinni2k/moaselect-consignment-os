@@ -3,6 +3,7 @@ import {
   COUPANG_DISPLAY_CATEGORY_CODES,
   DEFAULT_MARGIN_POLICY,
   NAVER_LEAF_CATEGORY_IDS,
+  SUPPLIER_DIRECTORY,
   WINNING_NICHE_PRESETS,
   isRemotePostalCode,
 } from '../../shared/src/constants.js';
@@ -14,7 +15,13 @@ import {
 } from '../../shared/src/engines/marginEngine.js';
 import {
   buildChannelListingPlans,
+  buildPublicChannelBadges,
+  enrichChannelListingPlanTruth,
   evaluateSupplierItem,
+  isRealExternalProductId,
+  isSalesChannelApiConnected,
+  isSupplierSourceConfigured,
+  resolveSupplierDirectoryWithConfig,
 } from '../../shared/src/engines/selectionEngine.js';
 import {
   CURATED_MARKET_BENCHMARKS,
@@ -179,7 +186,7 @@ async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
-function toPublicStoreProduct(p: StoreProduct) {
+function toPublicStoreProduct(p: StoreProduct, config: PlatformIntegrationConfig) {
   return {
     id: p.id,
     catalogCode: p.catalogCode,
@@ -213,14 +220,7 @@ function toPublicStoreProduct(p: StoreProduct) {
     })),
     keywords: p.keywords,
     salesCount: p.salesCount,
-    channelBadges: p.channelPlans
-      .filter((cp) => cp.status === 'SYNCED')
-      .map((cp) => ({
-        channel: cp.channel,
-        label: cp.channelLabel,
-        priceKrw: cp.recommendedSellingPriceKrw,
-        url: cp.externalProductUrl,
-      })),
+    channelBadges: buildPublicChannelBadges(p, config),
   };
 }
 
@@ -306,10 +306,34 @@ async function getConfig(db: D1Database, env: WorkerEnv): Promise<PlatformIntegr
   if (stored) {
     return {
       ...stored,
-      apiKeyConfigured: envApiKey,
-      hasPassword: envHasPw,
-      coupangAccessKeyConfigured: envCoupang,
-      naverClientIdConfigured: envNaver,
+      apiKeyConfigured: Boolean(stored.apiKeyConfigured || envApiKey),
+      hasPassword: Boolean(stored.hasPassword || envHasPw),
+      domeggookPrivateApiApproved: Boolean(stored.domeggookPrivateApiApproved),
+      ownerclanEnabled: Boolean(stored.ownerclanEnabled),
+      ownerclanUserId: stored.ownerclanUserId ?? '',
+      ownerclanTokenConfigured: Boolean(stored.ownerclanTokenConfigured),
+      onchannelEnabled: Boolean(stored.onchannelEnabled),
+      onchannelUserId: stored.onchannelUserId ?? '',
+      onchannelApiKeyConfigured: Boolean(stored.onchannelApiKeyConfigured),
+      dometopiaEnabled: Boolean(stored.dometopiaEnabled),
+      dometopiaUserId: stored.dometopiaUserId ?? '',
+      dometopiaApiKeyConfigured: Boolean(stored.dometopiaApiKeyConfigured),
+      zentradeEnabled: Boolean(stored.zentradeEnabled),
+      zentradeUserId: stored.zentradeUserId ?? '',
+      zentradeApiKeyConfigured: Boolean(stored.zentradeApiKeyConfigured),
+      coupangAccessKeyConfigured: Boolean(stored.coupangAccessKeyConfigured || envCoupang),
+      naverClientIdConfigured: Boolean(stored.naverClientIdConfigured || envNaver),
+      elevenStEnabled: Boolean(stored.elevenStEnabled),
+      elevenStApiKeyConfigured: Boolean(stored.elevenStApiKeyConfigured),
+      gmarketAuctionEnabled: Boolean(stored.gmarketAuctionEnabled),
+      esmMasterId: stored.esmMasterId ?? '',
+      esmApiKeyConfigured: Boolean(stored.esmApiKeyConfigured),
+      kakaoTalkStoreEnabled: Boolean(stored.kakaoTalkStoreEnabled),
+      kakaoSellerId: stored.kakaoSellerId ?? '',
+      kakaoApiKeyConfigured: Boolean(stored.kakaoApiKeyConfigured),
+      lotteOnEnabled: Boolean(stored.lotteOnEnabled),
+      lotteOnSellerId: stored.lotteOnSellerId ?? '',
+      lotteOnApiKeyConfigured: Boolean(stored.lotteOnApiKeyConfigured),
       userId: stored.userId || env.DOMEGGOOK_USER_ID || 'jinni2k',
       coupangVendorId: stored.coupangVendorId || env.COUPANG_VENDOR_ID || '',
       coupangOutboundCode: stored.coupangOutboundCode || env.COUPANG_OUTBOUND_CODE || '',
@@ -324,7 +348,20 @@ async function getConfig(db: D1Database, env: WorkerEnv): Promise<PlatformIntegr
     apiKeyConfigured: envApiKey,
     userId: env.DOMEGGOOK_USER_ID || 'jinni2k',
     hasPassword: envHasPw,
+    domeggookPrivateApiApproved: false,
     emoneyBalanceKrw: 0,
+    ownerclanEnabled: false,
+    ownerclanUserId: '',
+    ownerclanTokenConfigured: false,
+    onchannelEnabled: false,
+    onchannelUserId: '',
+    onchannelApiKeyConfigured: false,
+    dometopiaEnabled: false,
+    dometopiaUserId: '',
+    dometopiaApiKeyConfigured: false,
+    zentradeEnabled: false,
+    zentradeUserId: '',
+    zentradeApiKeyConfigured: false,
     coupangWingEnabled: true,
     coupangVendorId: env.COUPANG_VENDOR_ID || '',
     coupangAccessKeyConfigured: envCoupang,
@@ -332,6 +369,17 @@ async function getConfig(db: D1Database, env: WorkerEnv): Promise<PlatformIntegr
     coupangReturnCenterCode: '',
     naverSmartStoreEnabled: true,
     naverClientIdConfigured: envNaver,
+    elevenStEnabled: false,
+    elevenStApiKeyConfigured: false,
+    gmarketAuctionEnabled: false,
+    esmMasterId: '',
+    esmApiKeyConfigured: false,
+    kakaoTalkStoreEnabled: false,
+    kakaoSellerId: '',
+    kakaoApiKeyConfigured: false,
+    lotteOnEnabled: false,
+    lotteOnSellerId: '',
+    lotteOnApiKeyConfigured: false,
     autopilotEnabled: true,
     autopilotIntervalSec: 1800,
     lastHealthCheckAt: now,
@@ -748,21 +796,83 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
   return { checkedCount, repricedCount, pausedMarginCount, outOfStockCount, restockedCount };
 }
 
-function getDefaultAdaptation(suppliers: SupplierDirectoryEntry[]) {
+function resolveBaseSuppliers(bundle: StaticManualsBundle): readonly SupplierDirectoryEntry[] {
+  return bundle.suppliers && bundle.suppliers.length > 0 ? bundle.suppliers : SUPPLIER_DIRECTORY;
+}
+
+interface WorkerSupplierMapping {
+  source: SupplierSource;
+  version: string;
+  updatedAt: string;
+  titlePaths: string[];
+  supplyPricePaths: string[];
+  stockPaths: string[];
+  shippingFeePaths: string[];
+  lastDriftStatus: 'HEALTHY' | 'FALLBACK_USED' | 'DRIFT_ALERT' | 'NOT_CONNECTED';
+  lastDriftMessage: string;
+}
+
+interface WorkerAdaptationState {
+  supplierMappings: WorkerSupplierMapping[];
+  channelOverrides: unknown[];
+}
+
+function getDefaultAdaptation(
+  suppliers: readonly SupplierDirectoryEntry[],
+  cfg: PlatformIntegrationConfig,
+): WorkerAdaptationState {
   const now = new Date().toISOString();
   return {
-    supplierMappings: suppliers.map((s) => ({
-      source: s.source,
-      version: s.source === 'DOMEGGOOK' ? '2026.11-live-domeme' : '2026.11-v1',
-      updatedAt: now,
-      titlePaths: ['lInfoItemTitle', 'domeggook.basis.title', 'title'],
-      supplyPricePaths: ['lItemPrice', 'domeggook.price.supply', 'price.supply'],
-      stockPaths: ['lInfoQty', 'domeggook.qty.inventory', 'stockQty'],
-      shippingFeePaths: ['lInfoDeli', 'domeggook.deli.fee', 'shippingFee'],
-      lastDriftStatus: 'HEALTHY' as 'HEALTHY' | 'FALLBACK_USED' | 'DRIFT_ALERT',
-      lastDriftMessage: `${s.name} 라이브 스키마 정상 일치`,
-    })),
+    supplierMappings: suppliers.map((s) => {
+      const configured = isSupplierSourceConfigured(s.source, cfg);
+      return {
+        source: s.source,
+        version: s.source === 'DOMEGGOOK' ? '2026.11-live-domeme' : '2026.11-v1',
+        updatedAt: now,
+        titlePaths: ['lInfoItemTitle', 'domeggook.basis.title', 'title'],
+        supplyPricePaths: ['lItemPrice', 'domeggook.price.supply', 'price.supply'],
+        stockPaths: ['lInfoQty', 'domeggook.qty.inventory', 'stockQty'],
+        shippingFeePaths: ['lInfoDeli', 'domeggook.deli.fee', 'shippingFee'],
+        lastDriftStatus: configured ? 'HEALTHY' : 'NOT_CONNECTED',
+        lastDriftMessage: configured
+          ? `${s.name} 라이브 스키마 정상 일치`
+          : 'API 계정·키 미등록 (API 통합 설정에서 등록 시 스키마 감시 활성화)',
+      };
+    }),
     channelOverrides: [],
+  };
+}
+
+function syncAdaptationWithConfig(
+  state: WorkerAdaptationState,
+  cfg: PlatformIntegrationConfig,
+): WorkerAdaptationState {
+  return {
+    ...state,
+    supplierMappings: state.supplierMappings.map((m) => {
+      const configured = isSupplierSourceConfigured(m.source, cfg);
+      if (!configured) {
+        if (m.lastDriftStatus === 'HEALTHY' || m.lastDriftStatus === 'NOT_CONNECTED') {
+          return {
+            ...m,
+            lastDriftStatus: 'NOT_CONNECTED',
+            lastDriftMessage: 'API 계정·키 미등록 (API 통합 설정에서 등록 시 스키마 감시 활성화)',
+          };
+        }
+        return m;
+      }
+      if (m.lastDriftStatus === 'NOT_CONNECTED') {
+        return {
+          ...m,
+          lastDriftStatus: 'HEALTHY',
+          lastDriftMessage:
+            m.source === 'DOMEGGOOK'
+              ? '도매꾹·도매매 라이브 스키마 정상 일치'
+              : `${m.source} API 키 등록됨 · 기본 스키마 매핑 활성화`,
+        };
+      }
+      return m;
+    }),
   };
 }
 
@@ -1099,8 +1209,9 @@ export default {
           return true;
         });
         const policy = await getPolicy(env.DB);
+        const cfg = await getConfig(env.DB, env);
         return jsonResp(req, env, {
-          products: products.map((p) => toPublicStoreProduct(p)),
+          products: products.map((p) => toPublicStoreProduct(p, cfg)),
           categories: Array.from(new Set(allPublished.map((p) => p.categoryName))),
           shippingPolicy: {
             baseShippingFeeKrw: policy.customerShippingFeeKrw,
@@ -1116,8 +1227,9 @@ export default {
         if (!p || p.status !== 'PUBLISHED') {
           return jsonResp(req, env, { error: 'NOT_FOUND', message: '상품을 찾을 수 없거나 판매 중지 상태입니다.' }, 404);
         }
+        const cfg = await getConfig(env.DB, env);
         return jsonResp(req, env, {
-          product: toPublicStoreProduct(p),
+          product: toPublicStoreProduct(p, cfg),
         });
       }
 
@@ -1550,12 +1662,26 @@ export default {
 
         const channelKeys = Object.keys(CHANNEL_FEE_PROFILES) as SalesChannel[];
         const channelSummary = channelKeys.map((channel) => {
-          const plans = published.map((p) => p.channelPlans.find((cp) => cp.channel === channel)).filter((cp): cp is NonNullable<typeof cp> => Boolean(cp));
+          const apiConnected = isSalesChannelApiConnected(channel, rawConfig);
+          const plans = published
+            .map((p) => p.channelPlans.find((cp) => cp.channel === channel))
+            .filter((cp): cp is NonNullable<typeof cp> => Boolean(cp))
+            .map((cp) => enrichChannelListingPlanTruth(cp, rawConfig, 'PUBLISHED'));
           const synced = plans.filter((cp) => cp.status === 'SYNCED');
+          const liveRegisteredProducts =
+            channel === 'OWN_MALL'
+              ? synced.length
+              : products.filter((p) => {
+                  const cp = p.channelPlans.find((c) => c.channel === channel);
+                  return Boolean(cp && isRealExternalProductId(channel, cp.externalProductId));
+                }).length;
           const profile = CHANNEL_FEE_PROFILES[channel];
           return {
             channel,
             label: profile.label,
+            apiConnected,
+            liveRegisteredProducts,
+            eligibleProducts: synced.length,
             syncedProducts: synced.length,
             blockedProducts: plans.length - synced.length,
             avgNetMarginRate: synced.length > 0 ? synced.reduce((s, c) => s + c.estimatedNetMarginRate, 0) / synced.length : 0,
@@ -1582,6 +1708,30 @@ export default {
         const allChecks = published.flatMap((p) => p.channelPlans.flatMap((cp) => cp.manualChecks));
         const complianceRate = allChecks.length > 0 ? allChecks.filter((c) => c.passed).length / allChecks.length : 1;
 
+        const hasRealOrderData = orders.length > 0;
+        const hasRealCsData = tickets.length > 0;
+        const answeredTickets = tickets.filter((t) => t.respondedAt).length;
+        const autoAnsweredCsRate = hasRealCsData ? answeredTickets / tickets.length : 0;
+        const delayedOrders = orders.filter((o) => o.delayAlertSent).length;
+        const onTimeDispatchRate = hasRealOrderData
+          ? Math.max(0, 1 - delayedOrders / orders.length)
+          : 0;
+        const orderFulfillmentRate = hasRealOrderData
+          ? Math.max(0, 1 - claims.filter((c) => c.fault === 'SUPPLIER').length / orders.length)
+          : 0;
+        const csScoreComponent = hasRealCsData ? autoAnsweredCsRate : 1;
+        const estimatedWingSellerScore = hasRealOrderData
+          ? Math.round(
+              (onTimeDispatchRate * 0.4 + orderFulfillmentRate * 0.35 + csScoreComponent * 0.25) * 100,
+            )
+          : 0;
+
+        const staticBundle = await getStaticBundle(req, env);
+        const liveSuppliers = resolveSupplierDirectoryWithConfig(
+          resolveBaseSuppliers(staticBundle),
+          rawConfig,
+        );
+
         return jsonResp(req, env, {
           kpi: {
             publishedProducts: published.length,
@@ -1594,23 +1744,27 @@ export default {
             estimatedVatPayableKrw: estVat,
             emoneyBalanceKrw: config.emoneyBalanceKrw,
             openClaimsCount: claims.filter((c) => c.status !== 'COMPLETED').length,
-            autoAnsweredCsRate: tickets.length > 0 ? tickets.filter((t) => t.respondedAt).length / tickets.length : 1,
+            autoAnsweredCsRate: Number(autoAnsweredCsRate.toFixed(4)),
             blockedMarginProducts: products.filter((p) => p.status === 'PAUSED_MARGIN_BREACH').length,
             outOfStockProducts: products.filter((p) => p.status === 'OUT_OF_STOCK').length,
           },
           scorecard: {
-            onTimeDispatchRate: 1,
-            orderFulfillmentRate: orders.length > 0 ? Math.max(0, 1 - claims.filter((c) => c.fault === 'SUPPLIER').length / orders.length) : 1,
-            csWithin24hRate: 1,
+            hasRealOrderData,
+            realOrderCount: orders.length,
+            hasRealCsData,
+            realCsTicketCount: tickets.length,
+            onTimeDispatchRate: Number(onTimeDispatchRate.toFixed(4)),
+            orderFulfillmentRate: Number(orderFulfillmentRate.toFixed(4)),
+            csWithin24hRate: Number(autoAnsweredCsRate.toFixed(4)),
             manualRuleComplianceRate: Number(complianceRate.toFixed(4)),
-            estimatedWingSellerScore: 100,
+            estimatedWingSellerScore,
             cashflowLockupKrw: ledger.filter((l) => !l.settled && l.grossRevenueKrw > 0).reduce((s, l) => s + l.supplyCostKrw, 0),
             emoneyCoverageRatio: Number((config.emoneyBalanceKrw / Math.max(1, policy.minEmoneyBalanceKrw)).toFixed(2)),
             riskAlerts: products.some((p) => p.status === 'OUT_OF_STOCK') ? ['실시간 재고 감시로 품절 차단된 상품 존재'] : [],
           },
           channelSummary,
           categoryProfitability,
-          suppliers: (await getStaticBundle(req, env)).suppliers,
+          suppliers: liveSuppliers,
           policy,
           config,
           recentEvents,
@@ -1620,7 +1774,14 @@ export default {
       }
 
       if (pathname === '/api/admin/products' && req.method === 'GET') {
-        return jsonResp(req, env, { products: await listProducts(env.DB) });
+        const rawConfig = await getConfig(env.DB, env);
+        const list = await listProducts(env.DB);
+        return jsonResp(req, env, {
+          products: list.map((p) => ({
+            ...p,
+            channelPlans: p.channelPlans.map((cp) => enrichChannelListingPlanTruth(cp, rawConfig, p.status)),
+          })),
+        });
       }
 
       if (pathname.startsWith('/api/admin/products/') && pathname.endsWith('/status') && req.method === 'PATCH') {
@@ -1642,9 +1803,10 @@ export default {
       if (pathname === '/api/admin/sourcing/audits' && req.method === 'GET') {
         const audits = (await env.DB.prepare('SELECT data_json FROM sourcing_audits ORDER BY evaluated_at DESC LIMIT 80').all<{ data_json: string }>()).results.map((r) => JSON.parse(r.data_json));
         const bundle = await getStaticBundle(req, env);
+        const rawConfig = await getConfig(env.DB, env);
         return jsonResp(req, env, {
           audits,
-          suppliers: bundle.suppliers,
+          suppliers: resolveSupplierDirectoryWithConfig(resolveBaseSuppliers(bundle), rawConfig),
           winningPresets: WINNING_NICHE_PRESETS,
         });
       }
@@ -2077,7 +2239,13 @@ export default {
             liveStats: { checked, passed, failed: checked - passed, complianceRate: checked > 0 ? passed / checked : 1 },
           };
         });
-        const adaptation = (await getKv(env.DB, 'resilient_adaptation')) ?? getDefaultAdaptation(bundle.suppliers);
+        const rawConfig = await getConfig(env.DB, env);
+        const baseSuppliers = resolveBaseSuppliers(bundle);
+        const storedAdapt = await getKv<WorkerAdaptationState>(env.DB, 'resilient_adaptation');
+        const adaptation = syncAdaptationWithConfig(
+          storedAdapt ?? getDefaultAdaptation(baseSuppliers, rawConfig),
+          rawConfig,
+        );
         return jsonResp(req, env, {
           rules,
           exceptions: bundle.exceptions,
@@ -2399,6 +2567,7 @@ export default {
 
       if (pathname === '/api/admin/integrations' && req.method === 'GET') {
         const bundle = await getStaticBundle(req, env);
+        const baseSuppliers = resolveBaseSuppliers(bundle);
         try {
           const relayRes = await fetch(`${fixedIpBase}/api/admin/integrations`, {
             headers: { 'x-admin-key': adminKey, Accept: 'application/json' },
@@ -2409,13 +2578,44 @@ export default {
             const relayCfg = asObj(relayed.config);
             if (Object.keys(relayCfg).length > 0) {
               const cur = await getConfig(env.DB, env);
-              await setKv(env.DB, 'integration_config', {
+              const merged: PlatformIntegrationConfig = {
                 ...cur,
                 mode: relayCfg.mode === 'SANDBOX' || relayCfg.mode === 'LIVE' ? relayCfg.mode : cur.mode,
                 market: relayCfg.market === 'dome' || relayCfg.market === 'supply' ? relayCfg.market : cur.market,
                 userId: asStr(relayCfg.userId) || cur.userId,
                 apiKeyConfigured: Boolean(relayCfg.apiKeyConfigured ?? cur.apiKeyConfigured),
                 hasPassword: Boolean(relayCfg.hasPassword ?? cur.hasPassword),
+                domeggookPrivateApiApproved: Boolean(
+                  relayCfg.domeggookPrivateApiApproved ?? cur.domeggookPrivateApiApproved,
+                ),
+                ownerclanEnabled:
+                  typeof relayCfg.ownerclanEnabled === 'boolean' ? relayCfg.ownerclanEnabled : cur.ownerclanEnabled,
+                ownerclanUserId:
+                  relayCfg.ownerclanUserId !== undefined ? asStr(relayCfg.ownerclanUserId) : cur.ownerclanUserId,
+                ownerclanTokenConfigured: Boolean(
+                  relayCfg.ownerclanTokenConfigured ?? cur.ownerclanTokenConfigured,
+                ),
+                onchannelEnabled:
+                  typeof relayCfg.onchannelEnabled === 'boolean' ? relayCfg.onchannelEnabled : cur.onchannelEnabled,
+                onchannelUserId:
+                  relayCfg.onchannelUserId !== undefined ? asStr(relayCfg.onchannelUserId) : cur.onchannelUserId,
+                onchannelApiKeyConfigured: Boolean(
+                  relayCfg.onchannelApiKeyConfigured ?? cur.onchannelApiKeyConfigured,
+                ),
+                dometopiaEnabled:
+                  typeof relayCfg.dometopiaEnabled === 'boolean' ? relayCfg.dometopiaEnabled : cur.dometopiaEnabled,
+                dometopiaUserId:
+                  relayCfg.dometopiaUserId !== undefined ? asStr(relayCfg.dometopiaUserId) : cur.dometopiaUserId,
+                dometopiaApiKeyConfigured: Boolean(
+                  relayCfg.dometopiaApiKeyConfigured ?? cur.dometopiaApiKeyConfigured,
+                ),
+                zentradeEnabled:
+                  typeof relayCfg.zentradeEnabled === 'boolean' ? relayCfg.zentradeEnabled : cur.zentradeEnabled,
+                zentradeUserId:
+                  relayCfg.zentradeUserId !== undefined ? asStr(relayCfg.zentradeUserId) : cur.zentradeUserId,
+                zentradeApiKeyConfigured: Boolean(
+                  relayCfg.zentradeApiKeyConfigured ?? cur.zentradeApiKeyConfigured,
+                ),
                 coupangWingEnabled: typeof relayCfg.coupangWingEnabled === 'boolean' ? relayCfg.coupangWingEnabled : cur.coupangWingEnabled,
                 coupangVendorId: asStr(relayCfg.coupangVendorId) || cur.coupangVendorId,
                 coupangAccessKeyConfigured: Boolean(relayCfg.coupangAccessKeyConfigured ?? cur.coupangAccessKeyConfigured),
@@ -2423,13 +2623,48 @@ export default {
                 coupangReturnCenterCode: asStr(relayCfg.coupangReturnCenterCode) || cur.coupangReturnCenterCode,
                 naverSmartStoreEnabled: typeof relayCfg.naverSmartStoreEnabled === 'boolean' ? relayCfg.naverSmartStoreEnabled : cur.naverSmartStoreEnabled,
                 naverClientIdConfigured: Boolean(relayCfg.naverClientIdConfigured ?? cur.naverClientIdConfigured),
+                elevenStEnabled:
+                  typeof relayCfg.elevenStEnabled === 'boolean' ? relayCfg.elevenStEnabled : cur.elevenStEnabled,
+                elevenStApiKeyConfigured: Boolean(
+                  relayCfg.elevenStApiKeyConfigured ?? cur.elevenStApiKeyConfigured,
+                ),
+                gmarketAuctionEnabled:
+                  typeof relayCfg.gmarketAuctionEnabled === 'boolean'
+                    ? relayCfg.gmarketAuctionEnabled
+                    : cur.gmarketAuctionEnabled,
+                esmMasterId: relayCfg.esmMasterId !== undefined ? asStr(relayCfg.esmMasterId) : cur.esmMasterId,
+                esmApiKeyConfigured: Boolean(relayCfg.esmApiKeyConfigured ?? cur.esmApiKeyConfigured),
+                kakaoTalkStoreEnabled:
+                  typeof relayCfg.kakaoTalkStoreEnabled === 'boolean'
+                    ? relayCfg.kakaoTalkStoreEnabled
+                    : cur.kakaoTalkStoreEnabled,
+                kakaoSellerId:
+                  relayCfg.kakaoSellerId !== undefined ? asStr(relayCfg.kakaoSellerId) : cur.kakaoSellerId,
+                kakaoApiKeyConfigured: Boolean(relayCfg.kakaoApiKeyConfigured ?? cur.kakaoApiKeyConfigured),
+                lotteOnEnabled:
+                  typeof relayCfg.lotteOnEnabled === 'boolean' ? relayCfg.lotteOnEnabled : cur.lotteOnEnabled,
+                lotteOnSellerId:
+                  relayCfg.lotteOnSellerId !== undefined ? asStr(relayCfg.lotteOnSellerId) : cur.lotteOnSellerId,
+                lotteOnApiKeyConfigured: Boolean(
+                  relayCfg.lotteOnApiKeyConfigured ?? cur.lotteOnApiKeyConfigured,
+                ),
                 autopilotEnabled: typeof relayCfg.autopilotEnabled === 'boolean' ? relayCfg.autopilotEnabled : cur.autopilotEnabled,
                 autopilotIntervalSec: asNum(relayCfg.autopilotIntervalSec, cur.autopilotIntervalSec),
                 lastHealthCheckAt: new Date().toISOString(),
                 lastHealthStatus: 'OK',
+              };
+              await setKv(env.DB, 'integration_config', merged);
+              return jsonResp(req, env, {
+                ...relayed,
+                config: merged,
+                suppliers: resolveSupplierDirectoryWithConfig(baseSuppliers, merged),
               });
             }
-            return jsonResp(req, env, { ...relayed, suppliers: bundle.suppliers });
+            const cur = await getConfig(env.DB, env);
+            return jsonResp(req, env, {
+              ...relayed,
+              suppliers: resolveSupplierDirectoryWithConfig(baseSuppliers, cur),
+            });
           }
         } catch {
           // Graceful fallback to D1 + Domeggook Open API if fixed-IP relay is unreachable
@@ -2441,7 +2676,7 @@ export default {
               endpoint: cfg.endpoint,
               market: cfg.market,
             })
-          : { ok: true, message: 'Cloudflare Workers + D1 도매매 공개페이지 라이브 연동 (Open API 키 미등록)' };
+          : { ok: false, message: '도매꾹 Open API 키 미등록' };
         return jsonResp(req, env, {
           config: cfg,
           health,
@@ -2453,11 +2688,13 @@ export default {
             ok: false,
             message: '고정 IP 릴레이 서버 일시 응답 지연 (잠시 후 다시 점검하세요)',
           },
-          suppliers: bundle.suppliers,
+          suppliers: resolveSupplierDirectoryWithConfig(baseSuppliers, cfg),
         });
       }
 
       if (pathname === '/api/admin/integrations/test' && req.method === 'POST') {
+        const bundle = await getStaticBundle(req, env);
+        const baseSuppliers = resolveBaseSuppliers(bundle);
         try {
           const relayRes = await fetch(`${fixedIpBase}/api/admin/integrations/test`, {
             method: 'POST',
@@ -2489,12 +2726,15 @@ export default {
           health,
           coupangHealth: { ok: false, message: '고정 IP 릴레이 서버 응답 지연' },
           naverHealth: { ok: false, message: '고정 IP 릴레이 서버 응답 지연' },
+          suppliers: resolveSupplierDirectoryWithConfig(baseSuppliers, cfg),
         });
       }
 
       if (pathname === '/api/admin/integrations' && req.method === 'PUT') {
         const rawPatch = asObj(await req.json().catch(() => ({})));
         const current = await getConfig(env.DB, env);
+        const bundle = await getStaticBundle(req, env);
+        const baseSuppliers = resolveBaseSuppliers(bundle);
         // Never persist raw API keys or passwords into D1 kv_settings; forward full payload securely over HTTPS to GCP fixed-IP server.
         let relayedResult: Record<string, unknown> | null = null;
         try {
@@ -2524,6 +2764,39 @@ export default {
           userId: rawPatch.userId !== undefined ? asStr(rawPatch.userId) : current.userId,
           apiKeyConfigured: Boolean(relayCfg.apiKeyConfigured ?? current.apiKeyConfigured),
           hasPassword: Boolean(relayCfg.hasPassword ?? current.hasPassword),
+          domeggookPrivateApiApproved: Boolean(
+            relayCfg.domeggookPrivateApiApproved ?? current.domeggookPrivateApiApproved,
+          ),
+          // Additional 4 wholesale suppliers (non-secret flags & IDs only)
+          ownerclanEnabled:
+            typeof rawPatch.ownerclanEnabled === 'boolean' ? rawPatch.ownerclanEnabled : current.ownerclanEnabled,
+          ownerclanUserId:
+            rawPatch.ownerclanUserId !== undefined ? asStr(rawPatch.ownerclanUserId) : current.ownerclanUserId,
+          ownerclanTokenConfigured: Boolean(
+            relayCfg.ownerclanTokenConfigured ?? current.ownerclanTokenConfigured,
+          ),
+          onchannelEnabled:
+            typeof rawPatch.onchannelEnabled === 'boolean' ? rawPatch.onchannelEnabled : current.onchannelEnabled,
+          onchannelUserId:
+            rawPatch.onchannelUserId !== undefined ? asStr(rawPatch.onchannelUserId) : current.onchannelUserId,
+          onchannelApiKeyConfigured: Boolean(
+            relayCfg.onchannelApiKeyConfigured ?? current.onchannelApiKeyConfigured,
+          ),
+          dometopiaEnabled:
+            typeof rawPatch.dometopiaEnabled === 'boolean' ? rawPatch.dometopiaEnabled : current.dometopiaEnabled,
+          dometopiaUserId:
+            rawPatch.dometopiaUserId !== undefined ? asStr(rawPatch.dometopiaUserId) : current.dometopiaUserId,
+          dometopiaApiKeyConfigured: Boolean(
+            relayCfg.dometopiaApiKeyConfigured ?? current.dometopiaApiKeyConfigured,
+          ),
+          zentradeEnabled:
+            typeof rawPatch.zentradeEnabled === 'boolean' ? rawPatch.zentradeEnabled : current.zentradeEnabled,
+          zentradeUserId:
+            rawPatch.zentradeUserId !== undefined ? asStr(rawPatch.zentradeUserId) : current.zentradeUserId,
+          zentradeApiKeyConfigured: Boolean(
+            relayCfg.zentradeApiKeyConfigured ?? current.zentradeApiKeyConfigured,
+          ),
+          // Primary 2 sales channels
           coupangWingEnabled:
             typeof rawPatch.coupangWingEnabled === 'boolean' ? rawPatch.coupangWingEnabled : current.coupangWingEnabled,
           coupangVendorId:
@@ -2542,6 +2815,32 @@ export default {
               ? rawPatch.naverSmartStoreEnabled
               : current.naverSmartStoreEnabled,
           naverClientIdConfigured: Boolean(relayCfg.naverClientIdConfigured ?? current.naverClientIdConfigured),
+          // Additional 4 sales channels (non-secret flags & IDs only)
+          elevenStEnabled:
+            typeof rawPatch.elevenStEnabled === 'boolean' ? rawPatch.elevenStEnabled : current.elevenStEnabled,
+          elevenStApiKeyConfigured: Boolean(
+            relayCfg.elevenStApiKeyConfigured ?? current.elevenStApiKeyConfigured,
+          ),
+          gmarketAuctionEnabled:
+            typeof rawPatch.gmarketAuctionEnabled === 'boolean'
+              ? rawPatch.gmarketAuctionEnabled
+              : current.gmarketAuctionEnabled,
+          esmMasterId: rawPatch.esmMasterId !== undefined ? asStr(rawPatch.esmMasterId) : current.esmMasterId,
+          esmApiKeyConfigured: Boolean(relayCfg.esmApiKeyConfigured ?? current.esmApiKeyConfigured),
+          kakaoTalkStoreEnabled:
+            typeof rawPatch.kakaoTalkStoreEnabled === 'boolean'
+              ? rawPatch.kakaoTalkStoreEnabled
+              : current.kakaoTalkStoreEnabled,
+          kakaoSellerId:
+            rawPatch.kakaoSellerId !== undefined ? asStr(rawPatch.kakaoSellerId) : current.kakaoSellerId,
+          kakaoApiKeyConfigured: Boolean(relayCfg.kakaoApiKeyConfigured ?? current.kakaoApiKeyConfigured),
+          lotteOnEnabled:
+            typeof rawPatch.lotteOnEnabled === 'boolean' ? rawPatch.lotteOnEnabled : current.lotteOnEnabled,
+          lotteOnSellerId:
+            rawPatch.lotteOnSellerId !== undefined ? asStr(rawPatch.lotteOnSellerId) : current.lotteOnSellerId,
+          lotteOnApiKeyConfigured: Boolean(
+            relayCfg.lotteOnApiKeyConfigured ?? current.lotteOnApiKeyConfigured,
+          ),
           autopilotEnabled:
             typeof rawPatch.autopilotEnabled === 'boolean' ? rawPatch.autopilotEnabled : current.autopilotEnabled,
           autopilotIntervalSec:
@@ -2557,7 +2856,7 @@ export default {
                 endpoint: safeCfg.endpoint,
                 market: safeCfg.market,
               })
-            : { ok: true, message: 'Cloudflare Workers + D1 설정 저장 완료' };
+            : { ok: false, message: '도매꾹 Open API 키 미등록' };
         safeCfg.lastHealthCheckAt = new Date().toISOString();
         safeCfg.lastHealthStatus = health.ok ? 'OK' : 'DEGRADED';
         await setKv(env.DB, 'integration_config', safeCfg);
@@ -2566,19 +2865,33 @@ export default {
           health,
           coupangHealth: relayedResult?.coupangHealth,
           naverHealth: relayedResult?.naverHealth,
+          extendedHealth: relayedResult?.extendedHealth,
+          suppliers: resolveSupplierDirectoryWithConfig(baseSuppliers, safeCfg),
         });
       }
 
       if (pathname === '/api/admin/adaptation' && req.method === 'GET') {
         const bundle = await getStaticBundle(req, env);
-        const adaptation = (await getKv(env.DB, 'resilient_adaptation')) ?? getDefaultAdaptation(bundle.suppliers);
+        const cfg = await getConfig(env.DB, env);
+        const baseSuppliers = resolveBaseSuppliers(bundle);
+        const storedAdapt = await getKv<WorkerAdaptationState>(env.DB, 'resilient_adaptation');
+        const adaptation = syncAdaptationWithConfig(
+          storedAdapt ?? getDefaultAdaptation(baseSuppliers, cfg),
+          cfg,
+        );
         return jsonResp(req, env, { adaptation });
       }
 
       if (pathname.startsWith('/api/admin/adaptation/drift-test/') && req.method === 'POST') {
         const source = pathname.split('/').pop() as SupplierSource;
         const bundle = await getStaticBundle(req, env);
-        const adaptation = ((await getKv(env.DB, 'resilient_adaptation')) ?? getDefaultAdaptation(bundle.suppliers)) as ReturnType<typeof getDefaultAdaptation>;
+        const cfg = await getConfig(env.DB, env);
+        const baseSuppliers = resolveBaseSuppliers(bundle);
+        const storedAdapt = await getKv<WorkerAdaptationState>(env.DB, 'resilient_adaptation');
+        const adaptation = syncAdaptationWithConfig(
+          storedAdapt ?? getDefaultAdaptation(baseSuppliers, cfg),
+          cfg,
+        );
         adaptation.supplierMappings = adaptation.supplierMappings.map((m) =>
           m.source === source
             ? { ...m, lastDriftStatus: 'FALLBACK_USED' as const, lastDriftMessage: '외부 사이트 구조 변경 감지 → 폴백 경로 무중단 복구 성공' }

@@ -11,6 +11,7 @@ import {
   CONSIGNMENT_EXCEPTION_PLAYBOOK,
   SELLER_MANUAL_RULES,
   WINNING_NICHE_PRESETS,
+  buildPublicChannelBadges,
   calculateMarginBreakdown,
   channelSyncRequestSchema,
   compareMultiChannelMargins,
@@ -18,6 +19,7 @@ import {
   createCsTicketSchema,
   createOrderSchema,
   emoneyTopupSchema,
+  enrichChannelListingPlanTruth,
   hashAdminPassword,
   integrationConfigUpdateSchema,
   issueAdminSessionToken,
@@ -261,6 +263,7 @@ export function createApp(options?: {
     const search = typeof req.query.q === 'string' ? req.query.q : undefined;
     const products = db.listProducts({ status: 'PUBLISHED', category, search });
     const policy = db.getMarginPolicy();
+    const cfg = db.getIntegrationConfig();
     const categories = Array.from(
       new Set(db.listProducts({ status: 'PUBLISHED' }).map((p) => p.categoryName)),
     );
@@ -293,14 +296,7 @@ export function createApp(options?: {
         options: p.options,
         keywords: p.keywords,
         salesCount: p.salesCount,
-        channelBadges: p.channelPlans
-          .filter((cp) => cp.status === 'SYNCED')
-          .map((cp) => ({
-            channel: cp.channel,
-            label: cp.channelLabel,
-            priceKrw: cp.recommendedSellingPriceKrw,
-            url: cp.externalProductUrl,
-          })),
+        channelBadges: buildPublicChannelBadges(p, cfg),
       })),
       categories,
       shippingPolicy: {
@@ -317,6 +313,7 @@ export function createApp(options?: {
       res.status(404).json({ error: 'NOT_FOUND', message: '상품을 찾을 수 없거나 판매 중지 상태입니다.' });
       return;
     }
+    const cfg = db.getIntegrationConfig();
     res.json({
       product: {
         id: product.id,
@@ -345,14 +342,7 @@ export function createApp(options?: {
         options: product.options,
         keywords: product.keywords,
         salesCount: product.salesCount,
-        channelBadges: product.channelPlans
-          .filter((cp) => cp.status === 'SYNCED')
-          .map((cp) => ({
-            channel: cp.channel,
-            label: cp.channelLabel,
-            priceKrw: cp.recommendedSellingPriceKrw,
-            url: cp.externalProductUrl,
-          })),
+        channelBadges: buildPublicChannelBadges(product, cfg),
       },
     });
   });
@@ -671,8 +661,12 @@ export function createApp(options?: {
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
     const category = typeof req.query.category === 'string' ? req.query.category : undefined;
     const search = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const cfg = db.getIntegrationConfig();
     res.json({
-      products: db.listProducts({ status, category, search }),
+      products: db.listProducts({ status, category, search }).map((p) => ({
+        ...p,
+        channelPlans: p.channelPlans.map((cp) => enrichChannelListingPlanTruth(cp, cfg, p.status)),
+      })),
     });
   });
 
@@ -1143,16 +1137,18 @@ export function createApp(options?: {
 
   app.get('/api/admin/integrations', requireAdmin, async (_req, res) => {
     const config = db.getIntegrationConfig();
-    const [health, coupangHealth, naverHealth] = await Promise.all([
+    const [health, coupangHealth, naverHealth, extendedHealth] = await Promise.all([
       domeggook.healthCheck(autopilot.getDomeggookCredentials()),
       channels.checkCoupangHealth(autopilot.getCoupangCredentials()),
       channels.checkNaverHealth(autopilot.getNaverCredentials()),
+      autopilot.checkExtendedIntegrationsHealth(),
     ]);
     res.json({
       config,
       health,
       coupangHealth,
       naverHealth,
+      extendedHealth,
       suppliers: autopilot.getSupplierDirectory(),
     });
   });
@@ -1160,10 +1156,11 @@ export function createApp(options?: {
   app.post('/api/admin/integrations/test', requireAdmin, async (_req, res, next) => {
     try {
       const cfg = db.getIntegrationConfig();
-      const [health, coupangHealth, naverHealth] = await Promise.all([
+      const [health, coupangHealth, naverHealth, extendedHealth] = await Promise.all([
         domeggook.healthCheck(autopilot.getDomeggookCredentials()),
         channels.checkCoupangHealth(autopilot.getCoupangCredentials()),
         channels.checkNaverHealth(autopilot.getNaverCredentials()),
+        autopilot.checkExtendedIntegrationsHealth(),
       ]);
       // Auto-populate real Coupang outbound/return codes if still blank or placeholder
       if (coupangHealth.ok) {
@@ -1186,7 +1183,14 @@ export function createApp(options?: {
           db.saveIntegrationConfig(cfg);
         }
       }
-      res.json({ config: cfg, health, coupangHealth, naverHealth });
+      res.json({
+        config: cfg,
+        health,
+        coupangHealth,
+        naverHealth,
+        extendedHealth,
+        suppliers: autopilot.getSupplierDirectory(),
+      });
     } catch (err) {
       next(err);
     }
@@ -1207,14 +1211,37 @@ export function createApp(options?: {
       if (d.endpoint !== undefined) cfg.endpoint = d.endpoint;
       if (d.market !== undefined) cfg.market = d.market;
       if (d.userId !== undefined) cfg.userId = d.userId;
+
+      // Additional 4 Wholesale Suppliers
+      if (d.ownerclanEnabled !== undefined) cfg.ownerclanEnabled = d.ownerclanEnabled;
+      if (d.ownerclanUserId !== undefined) cfg.ownerclanUserId = d.ownerclanUserId;
+      if (d.onchannelEnabled !== undefined) cfg.onchannelEnabled = d.onchannelEnabled;
+      if (d.onchannelUserId !== undefined) cfg.onchannelUserId = d.onchannelUserId;
+      if (d.dometopiaEnabled !== undefined) cfg.dometopiaEnabled = d.dometopiaEnabled;
+      if (d.dometopiaUserId !== undefined) cfg.dometopiaUserId = d.dometopiaUserId;
+      if (d.zentradeEnabled !== undefined) cfg.zentradeEnabled = d.zentradeEnabled;
+      if (d.zentradeUserId !== undefined) cfg.zentradeUserId = d.zentradeUserId;
+
+      // Primary 2 External Sales Channels
       if (d.coupangWingEnabled !== undefined) cfg.coupangWingEnabled = d.coupangWingEnabled;
       if (d.coupangVendorId !== undefined) cfg.coupangVendorId = d.coupangVendorId;
       if (d.coupangOutboundCode !== undefined) cfg.coupangOutboundCode = d.coupangOutboundCode;
       if (d.coupangReturnCenterCode !== undefined) cfg.coupangReturnCenterCode = d.coupangReturnCenterCode;
       if (d.naverSmartStoreEnabled !== undefined) cfg.naverSmartStoreEnabled = d.naverSmartStoreEnabled;
+
+      // Additional 4 External Sales Channels
+      if (d.elevenStEnabled !== undefined) cfg.elevenStEnabled = d.elevenStEnabled;
+      if (d.gmarketAuctionEnabled !== undefined) cfg.gmarketAuctionEnabled = d.gmarketAuctionEnabled;
+      if (d.esmMasterId !== undefined) cfg.esmMasterId = d.esmMasterId;
+      if (d.kakaoTalkStoreEnabled !== undefined) cfg.kakaoTalkStoreEnabled = d.kakaoTalkStoreEnabled;
+      if (d.kakaoSellerId !== undefined) cfg.kakaoSellerId = d.kakaoSellerId;
+      if (d.lotteOnEnabled !== undefined) cfg.lotteOnEnabled = d.lotteOnEnabled;
+      if (d.lotteOnSellerId !== undefined) cfg.lotteOnSellerId = d.lotteOnSellerId;
+
       if (d.autopilotEnabled !== undefined) cfg.autopilotEnabled = d.autopilotEnabled;
       if (d.autopilotIntervalSec !== undefined) cfg.autopilotIntervalSec = d.autopilotIntervalSec;
 
+      // Persist secret tokens/keys only into StoredSecrets (never returned by GET)
       if (d.apiKey !== undefined && d.apiKey.trim()) {
         secrets.domeggookApiKey = d.apiKey.trim();
         cfg.apiKeyConfigured = true;
@@ -1222,6 +1249,22 @@ export function createApp(options?: {
       if (d.userPw !== undefined && d.userPw.trim()) {
         secrets.domeggookUserPw = d.userPw.trim();
         cfg.hasPassword = true;
+      }
+      if (d.ownerclanApiToken !== undefined && d.ownerclanApiToken.trim()) {
+        secrets.ownerclanApiToken = d.ownerclanApiToken.trim();
+        cfg.ownerclanTokenConfigured = true;
+      }
+      if (d.onchannelApiKey !== undefined && d.onchannelApiKey.trim()) {
+        secrets.onchannelApiKey = d.onchannelApiKey.trim();
+        cfg.onchannelApiKeyConfigured = true;
+      }
+      if (d.dometopiaApiKey !== undefined && d.dometopiaApiKey.trim()) {
+        secrets.dometopiaApiKey = d.dometopiaApiKey.trim();
+        cfg.dometopiaApiKeyConfigured = true;
+      }
+      if (d.zentradeApiKey !== undefined && d.zentradeApiKey.trim()) {
+        secrets.zentradeApiKey = d.zentradeApiKey.trim();
+        cfg.zentradeApiKeyConfigured = true;
       }
       if (d.coupangAccessKey !== undefined && d.coupangAccessKey.trim()) {
         secrets.coupangAccessKey = d.coupangAccessKey.trim();
@@ -1237,14 +1280,36 @@ export function createApp(options?: {
       if (d.naverClientSecret !== undefined && d.naverClientSecret.trim()) {
         secrets.naverClientSecret = d.naverClientSecret.trim();
       }
+      if (d.elevenStApiKey !== undefined && d.elevenStApiKey.trim()) {
+        secrets.elevenStApiKey = d.elevenStApiKey.trim();
+        cfg.elevenStApiKeyConfigured = true;
+      }
+      if (d.esmApiKey !== undefined && d.esmApiKey.trim()) {
+        secrets.esmApiKey = d.esmApiKey.trim();
+      }
+      if (d.esmSecretKey !== undefined && d.esmSecretKey.trim()) {
+        secrets.esmSecretKey = d.esmSecretKey.trim();
+      }
+      if (secrets.esmApiKey.trim() && secrets.esmSecretKey.trim()) {
+        cfg.esmApiKeyConfigured = true;
+      }
+      if (d.kakaoApiKey !== undefined && d.kakaoApiKey.trim()) {
+        secrets.kakaoApiKey = d.kakaoApiKey.trim();
+        cfg.kakaoApiKeyConfigured = true;
+      }
+      if (d.lotteOnApiKey !== undefined && d.lotteOnApiKey.trim()) {
+        secrets.lotteOnApiKey = d.lotteOnApiKey.trim();
+        cfg.lotteOnApiKeyConfigured = true;
+      }
 
       db.saveSecrets(secrets);
       db.saveIntegrationConfig(cfg);
 
-      const [health, coupangHealth, naverHealth] = await Promise.all([
+      const [health, coupangHealth, naverHealth, extendedHealth] = await Promise.all([
         domeggook.healthCheck(autopilot.getDomeggookCredentials()),
         channels.checkCoupangHealth(autopilot.getCoupangCredentials()),
         channels.checkNaverHealth(autopilot.getNaverCredentials()),
+        autopilot.checkExtendedIntegrationsHealth(),
       ]);
 
       if (coupangHealth.ok) {
@@ -1272,7 +1337,14 @@ export function createApp(options?: {
         autopilot.stopScheduler();
       }
 
-      res.json({ config: cfg, health, coupangHealth, naverHealth });
+      res.json({
+        config: cfg,
+        health,
+        coupangHealth,
+        naverHealth,
+        extendedHealth,
+        suppliers: autopilot.getSupplierDirectory(),
+      });
     } catch (err) {
       next(err);
     }

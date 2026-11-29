@@ -20,10 +20,19 @@ import {
 export interface StoredSecrets {
   domeggookApiKey: string;
   domeggookUserPw: string;
+  ownerclanApiToken: string;
+  onchannelApiKey: string;
+  dometopiaApiKey: string;
+  zentradeApiKey: string;
   coupangAccessKey: string;
   coupangSecretKey: string;
   naverClientId: string;
   naverClientSecret: string;
+  elevenStApiKey: string;
+  esmApiKey: string;
+  esmSecretKey: string;
+  kakaoApiKey: string;
+  lotteOnApiKey: string;
 }
 
 export interface SourcingAuditRow {
@@ -170,7 +179,20 @@ export class ConsignmentDatabase {
         apiKeyConfigured: Boolean(process.env.DOMEGGOOK_API_KEY),
         userId: process.env.DOMEGGOOK_USER_ID || '',
         hasPassword: Boolean(process.env.DOMEGGOOK_USER_PW),
+        domeggookPrivateApiApproved: false,
         emoneyBalanceKrw: isLiveMode ? 0 : 1200000,
+        ownerclanEnabled: Boolean(process.env.OWNERCLAN_API_TOKEN),
+        ownerclanUserId: process.env.OWNERCLAN_USER_ID || '',
+        ownerclanTokenConfigured: Boolean(process.env.OWNERCLAN_API_TOKEN),
+        onchannelEnabled: Boolean(process.env.ONCHANNEL_API_KEY),
+        onchannelUserId: process.env.ONCHANNEL_USER_ID || '',
+        onchannelApiKeyConfigured: Boolean(process.env.ONCHANNEL_API_KEY),
+        dometopiaEnabled: Boolean(process.env.DOMETOPIA_API_KEY),
+        dometopiaUserId: process.env.DOMETOPIA_USER_ID || '',
+        dometopiaApiKeyConfigured: Boolean(process.env.DOMETOPIA_API_KEY),
+        zentradeEnabled: Boolean(process.env.ZENTRADE_API_KEY),
+        zentradeUserId: process.env.ZENTRADE_USER_ID || '',
+        zentradeApiKeyConfigured: Boolean(process.env.ZENTRADE_API_KEY),
         coupangWingEnabled: true,
         coupangVendorId: process.env.COUPANG_VENDOR_ID || (isLiveMode ? '' : 'A00881234'),
         coupangAccessKeyConfigured: Boolean(process.env.COUPANG_ACCESS_KEY),
@@ -178,6 +200,17 @@ export class ConsignmentDatabase {
         coupangReturnCenterCode: process.env.COUPANG_RETURN_CENTER_CODE || (isLiveMode ? '' : 'RET-KR-SEOUL-01'),
         naverSmartStoreEnabled: true,
         naverClientIdConfigured: Boolean(process.env.NAVER_CLIENT_ID),
+        elevenStEnabled: Boolean(process.env.ELEVEN_ST_API_KEY),
+        elevenStApiKeyConfigured: Boolean(process.env.ELEVEN_ST_API_KEY),
+        gmarketAuctionEnabled: Boolean(process.env.ESM_API_KEY && process.env.ESM_SECRET_KEY),
+        esmMasterId: process.env.ESM_MASTER_ID || '',
+        esmApiKeyConfigured: Boolean(process.env.ESM_API_KEY && process.env.ESM_SECRET_KEY),
+        kakaoTalkStoreEnabled: Boolean(process.env.KAKAO_STORE_API_KEY),
+        kakaoSellerId: process.env.KAKAO_SELLER_ID || '',
+        kakaoApiKeyConfigured: Boolean(process.env.KAKAO_STORE_API_KEY),
+        lotteOnEnabled: Boolean(process.env.LOTTE_ON_API_KEY),
+        lotteOnSellerId: process.env.LOTTE_ON_SELLER_ID || '',
+        lotteOnApiKeyConfigured: Boolean(process.env.LOTTE_ON_API_KEY),
         autopilotEnabled: process.env.AUTOPILOT_ENABLED !== 'false',
         autopilotIntervalSec: Math.max(10, Math.round(Number(process.env.AUTOPILOT_TICK_MS || defaultTickMs) / 1000)),
         lastHealthCheckAt: now,
@@ -191,18 +224,27 @@ export class ConsignmentDatabase {
         {
           domeggookApiKey: process.env.DOMEGGOOK_API_KEY || '',
           domeggookUserPw: process.env.DOMEGGOOK_USER_PW || '',
+          ownerclanApiToken: process.env.OWNERCLAN_API_TOKEN || '',
+          onchannelApiKey: process.env.ONCHANNEL_API_KEY || '',
+          dometopiaApiKey: process.env.DOMETOPIA_API_KEY || '',
+          zentradeApiKey: process.env.ZENTRADE_API_KEY || '',
           coupangAccessKey: process.env.COUPANG_ACCESS_KEY || '',
           coupangSecretKey: process.env.COUPANG_SECRET_KEY || '',
           naverClientId: process.env.NAVER_CLIENT_ID || '',
           naverClientSecret: process.env.NAVER_CLIENT_SECRET || '',
+          elevenStApiKey: process.env.ELEVEN_ST_API_KEY || '',
+          esmApiKey: process.env.ESM_API_KEY || '',
+          esmSecretKey: process.env.ESM_SECRET_KEY || '',
+          kakaoApiKey: process.env.KAKAO_STORE_API_KEY || '',
+          lotteOnApiKey: process.env.LOTTE_ON_API_KEY || '',
         },
         now,
       );
     }
 
     // Sync newly supplied .env secrets into existing DB without clobbering manual overrides
-    const existingCfg = this.getKv<PlatformIntegrationConfig>('integration_config');
-    const existingSecrets = this.getKv<StoredSecrets>('integration_secrets');
+    const existingCfg = this.getIntegrationConfig();
+    const existingSecrets = this.getSecrets();
     if (existingCfg && existingSecrets) {
       let changed = false;
       if (process.env.DOMEGGOOK_API_KEY && !existingSecrets.domeggookApiKey) {
@@ -218,6 +260,30 @@ export class ConsignmentDatabase {
       if (process.env.DOMEGGOOK_USER_PW && !existingSecrets.domeggookUserPw) {
         existingSecrets.domeggookUserPw = process.env.DOMEGGOOK_USER_PW.trim();
         existingCfg.hasPassword = true;
+        changed = true;
+      }
+      if (process.env.OWNERCLAN_API_TOKEN && !existingSecrets.ownerclanApiToken) {
+        existingSecrets.ownerclanApiToken = process.env.OWNERCLAN_API_TOKEN.trim();
+        existingCfg.ownerclanTokenConfigured = true;
+        existingCfg.ownerclanEnabled = true;
+        changed = true;
+      }
+      if (process.env.ONCHANNEL_API_KEY && !existingSecrets.onchannelApiKey) {
+        existingSecrets.onchannelApiKey = process.env.ONCHANNEL_API_KEY.trim();
+        existingCfg.onchannelApiKeyConfigured = true;
+        existingCfg.onchannelEnabled = true;
+        changed = true;
+      }
+      if (process.env.DOMETOPIA_API_KEY && !existingSecrets.dometopiaApiKey) {
+        existingSecrets.dometopiaApiKey = process.env.DOMETOPIA_API_KEY.trim();
+        existingCfg.dometopiaApiKeyConfigured = true;
+        existingCfg.dometopiaEnabled = true;
+        changed = true;
+      }
+      if (process.env.ZENTRADE_API_KEY && !existingSecrets.zentradeApiKey) {
+        existingSecrets.zentradeApiKey = process.env.ZENTRADE_API_KEY.trim();
+        existingCfg.zentradeApiKeyConfigured = true;
+        existingCfg.zentradeEnabled = true;
         changed = true;
       }
       if (process.env.COUPANG_VENDOR_ID && (!existingCfg.coupangVendorId || existingCfg.coupangVendorId === 'A00881234')) {
@@ -248,6 +314,36 @@ export class ConsignmentDatabase {
       }
       if (process.env.NAVER_CLIENT_SECRET && !existingSecrets.naverClientSecret) {
         existingSecrets.naverClientSecret = process.env.NAVER_CLIENT_SECRET.trim();
+        changed = true;
+      }
+      if (process.env.ELEVEN_ST_API_KEY && !existingSecrets.elevenStApiKey) {
+        existingSecrets.elevenStApiKey = process.env.ELEVEN_ST_API_KEY.trim();
+        existingCfg.elevenStApiKeyConfigured = true;
+        existingCfg.elevenStEnabled = true;
+        changed = true;
+      }
+      if (process.env.ESM_API_KEY && !existingSecrets.esmApiKey) {
+        existingSecrets.esmApiKey = process.env.ESM_API_KEY.trim();
+        changed = true;
+      }
+      if (process.env.ESM_SECRET_KEY && !existingSecrets.esmSecretKey) {
+        existingSecrets.esmSecretKey = process.env.ESM_SECRET_KEY.trim();
+        changed = true;
+      }
+      if (existingSecrets.esmApiKey && existingSecrets.esmSecretKey && !existingCfg.esmApiKeyConfigured) {
+        existingCfg.esmApiKeyConfigured = true;
+        changed = true;
+      }
+      if (process.env.KAKAO_STORE_API_KEY && !existingSecrets.kakaoApiKey) {
+        existingSecrets.kakaoApiKey = process.env.KAKAO_STORE_API_KEY.trim();
+        existingCfg.kakaoApiKeyConfigured = true;
+        existingCfg.kakaoTalkStoreEnabled = true;
+        changed = true;
+      }
+      if (process.env.LOTTE_ON_API_KEY && !existingSecrets.lotteOnApiKey) {
+        existingSecrets.lotteOnApiKey = process.env.LOTTE_ON_API_KEY.trim();
+        existingCfg.lotteOnApiKeyConfigured = true;
+        existingCfg.lotteOnEnabled = true;
         changed = true;
       }
       if (changed) {
@@ -287,7 +383,34 @@ export class ConsignmentDatabase {
   }
 
   public getIntegrationConfig(): PlatformIntegrationConfig {
-    return this.getKv<PlatformIntegrationConfig>('integration_config')!;
+    const raw = this.getKv<PlatformIntegrationConfig>('integration_config')!;
+    return {
+      ...raw,
+      domeggookPrivateApiApproved: Boolean(raw.domeggookPrivateApiApproved),
+      ownerclanEnabled: Boolean(raw.ownerclanEnabled),
+      ownerclanUserId: raw.ownerclanUserId ?? '',
+      ownerclanTokenConfigured: Boolean(raw.ownerclanTokenConfigured),
+      onchannelEnabled: Boolean(raw.onchannelEnabled),
+      onchannelUserId: raw.onchannelUserId ?? '',
+      onchannelApiKeyConfigured: Boolean(raw.onchannelApiKeyConfigured),
+      dometopiaEnabled: Boolean(raw.dometopiaEnabled),
+      dometopiaUserId: raw.dometopiaUserId ?? '',
+      dometopiaApiKeyConfigured: Boolean(raw.dometopiaApiKeyConfigured),
+      zentradeEnabled: Boolean(raw.zentradeEnabled),
+      zentradeUserId: raw.zentradeUserId ?? '',
+      zentradeApiKeyConfigured: Boolean(raw.zentradeApiKeyConfigured),
+      elevenStEnabled: Boolean(raw.elevenStEnabled),
+      elevenStApiKeyConfigured: Boolean(raw.elevenStApiKeyConfigured),
+      gmarketAuctionEnabled: Boolean(raw.gmarketAuctionEnabled),
+      esmMasterId: raw.esmMasterId ?? '',
+      esmApiKeyConfigured: Boolean(raw.esmApiKeyConfigured),
+      kakaoTalkStoreEnabled: Boolean(raw.kakaoTalkStoreEnabled),
+      kakaoSellerId: raw.kakaoSellerId ?? '',
+      kakaoApiKeyConfigured: Boolean(raw.kakaoApiKeyConfigured),
+      lotteOnEnabled: Boolean(raw.lotteOnEnabled),
+      lotteOnSellerId: raw.lotteOnSellerId ?? '',
+      lotteOnApiKeyConfigured: Boolean(raw.lotteOnApiKeyConfigured),
+    };
   }
 
   public saveIntegrationConfig(config: PlatformIntegrationConfig): PlatformIntegrationConfig {
@@ -296,7 +419,24 @@ export class ConsignmentDatabase {
   }
 
   public getSecrets(): StoredSecrets {
-    return this.getKv<StoredSecrets>('integration_secrets')!;
+    const raw = this.getKv<Partial<StoredSecrets>>('integration_secrets') ?? {};
+    return {
+      domeggookApiKey: raw.domeggookApiKey ?? '',
+      domeggookUserPw: raw.domeggookUserPw ?? '',
+      ownerclanApiToken: raw.ownerclanApiToken ?? '',
+      onchannelApiKey: raw.onchannelApiKey ?? '',
+      dometopiaApiKey: raw.dometopiaApiKey ?? '',
+      zentradeApiKey: raw.zentradeApiKey ?? '',
+      coupangAccessKey: raw.coupangAccessKey ?? '',
+      coupangSecretKey: raw.coupangSecretKey ?? '',
+      naverClientId: raw.naverClientId ?? '',
+      naverClientSecret: raw.naverClientSecret ?? '',
+      elevenStApiKey: raw.elevenStApiKey ?? '',
+      esmApiKey: raw.esmApiKey ?? '',
+      esmSecretKey: raw.esmSecretKey ?? '',
+      kakaoApiKey: raw.kakaoApiKey ?? '',
+      lotteOnApiKey: raw.lotteOnApiKey ?? '',
+    };
   }
 
   public saveSecrets(secrets: StoredSecrets): void {

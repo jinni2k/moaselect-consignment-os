@@ -231,8 +231,15 @@ export function sanitizeConfigForViewer(config: PlatformIntegrationConfig): Plat
   return {
     ...config,
     userId: '',
+    ownerclanUserId: '',
+    onchannelUserId: '',
+    dometopiaUserId: '',
+    zentradeUserId: '',
     coupangVendorId: '',
     coupangOutboundCode: '',
     coupangReturnCenterCode: '',
+    esmMasterId: '',
+    kakaoSellerId: '',
+    lotteOnSellerId: '',
   };
 }

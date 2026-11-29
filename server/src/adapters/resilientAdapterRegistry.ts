@@ -1,5 +1,12 @@
-import type { SalesChannel, SupplierSource } from '../../../shared/src/index.js';
+import {
+  isSupplierSourceConfigured,
+  type PlatformIntegrationConfig,
+  type SalesChannel,
+  type SupplierSource,
+} from '../../../shared/src/index.js';
 import type { ConsignmentDatabase } from '../db/database.js';
+
+export type DriftStatus = 'HEALTHY' | 'FALLBACK_USED' | 'DRIFT_ALERT' | 'NOT_CONNECTED';
 
 export interface SupplierFieldMappingProfile {
   source: SupplierSource;
@@ -15,7 +22,7 @@ export interface SupplierFieldMappingProfile {
     stock: string;
     soldOutBadge: string;
   };
-  lastDriftStatus: 'HEALTHY' | 'FALLBACK_USED' | 'DRIFT_ALERT';
+  lastDriftStatus: DriftStatus;
   lastDriftMessage: string;
 }
 
@@ -51,8 +58,8 @@ export function createDefaultAdaptationState(): ResilientAdaptationState {
           stock: '#lInfoQty, .stock_count',
           soldOutBadge: '.lSoldOut, .soldout_badge',
         },
-        lastDriftStatus: 'HEALTHY',
-        lastDriftMessage: '도매꾹 API v4.6 기본 스키마 정상 일치',
+        lastDriftStatus: 'NOT_CONNECTED',
+        lastDriftMessage: '도매꾹 API 키 상태 확인 전',
       },
       {
         source: 'OWNERCLAN',
@@ -68,8 +75,8 @@ export function createDefaultAdaptationState(): ResilientAdaptationState {
           stock: '.option_stock, .qty_remain',
           soldOutBadge: '.btn_soldout, .soldout',
         },
-        lastDriftStatus: 'HEALTHY',
-        lastDriftMessage: '오너클랜 GraphQL v1 스키마 정상 일치',
+        lastDriftStatus: 'NOT_CONNECTED',
+        lastDriftMessage: 'API 계정·토큰 미등록 (API 통합 설정에서 등록 시 스키마 감시 활성화)',
       },
       {
         source: 'ONCHANNEL',
@@ -85,8 +92,8 @@ export function createDefaultAdaptationState(): ResilientAdaptationState {
           stock: '.prd_stock_cnt',
           soldOutBadge: '.status_soldout',
         },
-        lastDriftStatus: 'HEALTHY',
-        lastDriftMessage: '온채널 REST v2 스키마 정상 일치',
+        lastDriftStatus: 'NOT_CONNECTED',
+        lastDriftMessage: 'API 계정·키 미등록 (API 통합 설정에서 등록 시 스키마 감시 활성화)',
       },
       {
         source: 'DOMETOPIA',
@@ -102,8 +109,8 @@ export function createDefaultAdaptationState(): ResilientAdaptationState {
           stock: '.ea_stock',
           soldOutBadge: '.soldout_flag',
         },
-        lastDriftStatus: 'HEALTHY',
-        lastDriftMessage: '도매토피아 B2B 피드 정상 일치',
+        lastDriftStatus: 'NOT_CONNECTED',
+        lastDriftMessage: 'API 계정·키 미등록 (API 통합 설정에서 등록 시 스키마 감시 활성화)',
       },
       {
         source: 'ZENTRADE',
@@ -119,8 +126,8 @@ export function createDefaultAdaptationState(): ResilientAdaptationState {
           stock: '.stock_val',
           soldOutBadge: '.badge_soldout',
         },
-        lastDriftStatus: 'HEALTHY',
-        lastDriftMessage: '젠트레이드 XML/JSON 피드 정상 일치',
+        lastDriftStatus: 'NOT_CONNECTED',
+        lastDriftMessage: 'API 계정·키 미등록 (API 통합 설정에서 등록 시 스키마 감시 활성화)',
       },
     ],
     channelOverrides: [],
@@ -154,14 +161,42 @@ export function extractWithFallbackPaths(
 export class ResilientAdapterRegistry {
   constructor(private readonly db: ConsignmentDatabase) {}
 
-  public getState(): ResilientAdaptationState {
+  public getState(configOverride?: PlatformIntegrationConfig): ResilientAdaptationState {
     const stored = this.db.getKv<ResilientAdaptationState>('resilient_adaptation');
-    if (stored) {
-      return stored;
+    const base = stored ?? createDefaultAdaptationState();
+    if (!stored) {
+      this.db.setKv('resilient_adaptation', base);
     }
-    const defaults = createDefaultAdaptationState();
-    this.db.setKv('resilient_adaptation', defaults);
-    return defaults;
+
+    const cfg = configOverride ?? this.db.getIntegrationConfig();
+    return {
+      ...base,
+      supplierMappings: base.supplierMappings.map((m) => {
+        const configured = isSupplierSourceConfigured(m.source, cfg);
+        if (!configured) {
+          // Never fabricate HEALTHY status for a supplier with no registered API credentials.
+          if (m.lastDriftStatus === 'HEALTHY' || m.lastDriftStatus === 'NOT_CONNECTED') {
+            return {
+              ...m,
+              lastDriftStatus: 'NOT_CONNECTED' as const,
+              lastDriftMessage: 'API 계정·키 미등록 (API 통합 설정에서 등록 시 스키마 감시 활성화)',
+            };
+          }
+          return m;
+        }
+        if (m.lastDriftStatus === 'NOT_CONNECTED') {
+          return {
+            ...m,
+            lastDriftStatus: 'HEALTHY' as const,
+            lastDriftMessage:
+              m.source === 'DOMEGGOOK'
+                ? '도매꾹 API v4.6 기본 스키마 정상 일치'
+                : `${m.source} API 키 등록됨 · 기본 스키마 매핑 활성화`,
+          };
+        }
+        return m;
+      }),
+    };
   }
 
   public updateSupplierMapping(

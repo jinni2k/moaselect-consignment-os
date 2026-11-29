@@ -11,15 +11,20 @@ import {
 import { auditItemAgainstChannelManual } from '../manuals/sellerManuals.js';
 import type {
   ChannelListingPlan,
+  ChannelRegistrationState,
   GateCheckResult,
   MarginPolicy,
   MerchandisingGrade,
   MerchandisingProfile,
+  PlatformIntegrationConfig,
+  ProductStatus,
   SalesChannel,
   ScoreBreakdown,
   SelectionEvaluation,
   StoreProduct,
+  SupplierDirectoryEntry,
   SupplierItemRaw,
+  SupplierSource,
 } from '../types.js';
 import { screenCompliance } from './complianceEngine.js';
 import { solveBestShippingAndPrice } from './marginEngine.js';
@@ -283,33 +288,23 @@ export function buildChannelListingPlans(
           ? (NAVER_LEAF_CATEGORY_IDS[item.categoryName] ?? '50004540')
           : item.categoryCode;
 
-    const prefixMap: Record<SalesChannel, string> = {
-      OWN_MALL: 'OWN',
-      COUPANG_WING: 'CPW',
-      NAVER_SMARTSTORE: 'NVS',
-      ELEVEN_ST: '11S',
-      GMARKET_AUCTION: 'ESM',
-      KAKAO_TALKSTORE: 'KKO',
-      LOTTE_ON: 'LON',
-    };
-
-    const urlMap: Record<SalesChannel, string> = {
-      OWN_MALL: `/product/${item.supplierItemNo}`,
-      COUPANG_WING: `https://wing.coupang.com/tenants/seller-web/vendor-inventory/modify?productId=${item.supplierItemNo}`,
-      NAVER_SMARTSTORE: `https://sell.smartstore.naver.com/#/products/origin-list?q=${item.supplierItemNo}`,
-      ELEVEN_ST: `https://soffice.11st.co.kr/product/ProductList.tmall?prdNo=${item.supplierItemNo}`,
-      GMARKET_AUCTION: `https://www.esmplus.com/Home/Home?itemNo=${item.supplierItemNo}`,
-      KAKAO_TALKSTORE: `https://store-sell.kakao.com/products?q=${item.supplierItemNo}`,
-      LOTTE_ON: `https://store.lotteon.com/cm/main/index_SO.wsp?itemNo=${item.supplierItemNo}`,
-    };
+    const isOwnMall = channel === 'OWN_MALL';
 
     return {
       channel,
       channelLabel: profile.label,
       status,
-      externalProductId:
-        status === 'SYNCED' ? `${prefixMap[channel]}-${item.supplierItemNo}` : null,
-      externalProductUrl: status === 'SYNCED' ? urlMap[channel] : null,
+      // Never fabricate synthetic external marketplace IDs or URLs before an actual live upload succeeds.
+      externalProductId: isOwnMall && status === 'SYNCED' ? `OWN-${item.supplierItemNo}` : null,
+      externalProductUrl: isOwnMall && status === 'SYNCED' ? `/product/${item.supplierItemNo}` : null,
+      apiConnected: isOwnMall,
+      liveRegistered: false,
+      registrationState:
+        status !== 'SYNCED'
+          ? 'BLOCKED'
+          : isOwnMall
+            ? 'ELIGIBLE_NOT_UPLOADED'
+            : 'CHANNEL_NOT_CONNECTED',
       displayCategoryCode,
       recommendedSellingPriceKrw: solved.sellingPriceKrw,
       customerShippingFeeKrw: solved.customerShippingFeeKrw,
@@ -323,6 +318,219 @@ export function buildChannelListingPlans(
       blockedReasons,
     };
   });
+}
+
+const SYNTHETIC_EXTERNAL_ID_PATTERN = /^(CPW|NVS|11S|ESM|KKO|LON)-/i;
+
+export function isRealExternalProductId(
+  channel: SalesChannel,
+  externalProductId: string | null | undefined,
+): boolean {
+  const trimmed = (externalProductId ?? '').trim();
+  if (!trimmed) return false;
+  if (channel === 'OWN_MALL') return true;
+  if (trimmed === 'DRY_RUN') return false;
+  return !SYNTHETIC_EXTERNAL_ID_PATTERN.test(trimmed);
+}
+
+export function isSalesChannelApiConnected(
+  channel: SalesChannel,
+  config: PlatformIntegrationConfig,
+): boolean {
+  switch (channel) {
+    case 'OWN_MALL':
+      return true;
+    case 'COUPANG_WING':
+      return Boolean(
+        config.coupangWingEnabled &&
+          config.coupangAccessKeyConfigured &&
+          config.coupangVendorId?.trim(),
+      );
+    case 'NAVER_SMARTSTORE':
+      return Boolean(config.naverSmartStoreEnabled && config.naverClientIdConfigured);
+    case 'ELEVEN_ST':
+      return Boolean(config.elevenStEnabled && config.elevenStApiKeyConfigured);
+    case 'GMARKET_AUCTION':
+      return Boolean(
+        config.gmarketAuctionEnabled && config.esmApiKeyConfigured && config.esmMasterId?.trim(),
+      );
+    case 'KAKAO_TALKSTORE':
+      return Boolean(
+        config.kakaoTalkStoreEnabled &&
+          config.kakaoApiKeyConfigured &&
+          config.kakaoSellerId?.trim(),
+      );
+    case 'LOTTE_ON':
+      return Boolean(
+        config.lotteOnEnabled && config.lotteOnApiKeyConfigured && config.lotteOnSellerId?.trim(),
+      );
+    default:
+      return false;
+  }
+}
+
+export function isSupplierSourceConfigured(
+  source: SupplierSource,
+  config: PlatformIntegrationConfig,
+): boolean {
+  switch (source) {
+    case 'DOMEGGOOK':
+      return Boolean(config.apiKeyConfigured);
+    case 'OWNERCLAN':
+      return Boolean(config.ownerclanEnabled && config.ownerclanTokenConfigured);
+    case 'ONCHANNEL':
+      return Boolean(config.onchannelEnabled && config.onchannelApiKeyConfigured);
+    case 'DOMETOPIA':
+      return Boolean(config.dometopiaEnabled && config.dometopiaApiKeyConfigured);
+    case 'ZENTRADE':
+      return Boolean(config.zentradeEnabled && config.zentradeApiKeyConfigured);
+    default:
+      return false;
+  }
+}
+
+export function resolveSupplierDirectoryWithConfig(
+  baseSuppliers: readonly SupplierDirectoryEntry[],
+  config: PlatformIntegrationConfig,
+  phantomIncidents?: ReadonlyMap<SupplierSource, number>,
+): SupplierDirectoryEntry[] {
+  return baseSuppliers.map((entry) => {
+    const incidents = phantomIncidents?.get(entry.source) ?? entry.phantomStockoutIncidents ?? 0;
+
+    if (entry.source === 'DOMEGGOOK') {
+      if (!config.apiKeyConfigured) {
+        return {
+          ...entry,
+          connected: false,
+          connectionState: 'NOT_CONNECTED',
+          connectionMessage: '도매꾹 Open API 키 미등록 (API 통합 설정에서 키 등록 필요)',
+          phantomStockoutIncidents: incidents,
+        };
+      }
+      if (config.domeggookPrivateApiApproved) {
+        return {
+          ...entry,
+          connected: true,
+          connectionState: 'LIVE_CONNECTED',
+          connectionMessage: 'Open API 상품조회 + Private API 자동발주·이머니 실연동 완료',
+          phantomStockoutIncidents: incidents,
+        };
+      }
+      return {
+        ...entry,
+        connected: true,
+        connectionState: 'PARTIAL_APPROVAL_PENDING',
+        connectionMessage:
+          'Open API 상품·재고 실연동 완료 (Private API 자동발주·이머니 조회는 도매꾹 승인 대기)',
+        phantomStockoutIncidents: incidents,
+      };
+    }
+
+    const enabledMap: Record<Exclude<SupplierSource, 'DOMEGGOOK'>, boolean> = {
+      OWNERCLAN: Boolean(config.ownerclanEnabled),
+      ONCHANNEL: Boolean(config.onchannelEnabled),
+      DOMETOPIA: Boolean(config.dometopiaEnabled),
+      ZENTRADE: Boolean(config.zentradeEnabled),
+    };
+    const keyConfiguredMap: Record<Exclude<SupplierSource, 'DOMEGGOOK'>, boolean> = {
+      OWNERCLAN: Boolean(config.ownerclanTokenConfigured),
+      ONCHANNEL: Boolean(config.onchannelApiKeyConfigured),
+      DOMETOPIA: Boolean(config.dometopiaApiKeyConfigured),
+      ZENTRADE: Boolean(config.zentradeApiKeyConfigured),
+    };
+
+    const isEnabled = enabledMap[entry.source];
+    const hasKey = keyConfiguredMap[entry.source];
+
+    if (isEnabled && hasKey) {
+      return {
+        ...entry,
+        connected: true,
+        connectionState: 'CONFIGURED_UNVERIFIED',
+        connectionMessage: 'API 키 등록·활성화됨 (API 통합 설정에서 실시간 연결 점검 가능)',
+        phantomStockoutIncidents: incidents,
+      };
+    }
+
+    if (hasKey && !isEnabled) {
+      return {
+        ...entry,
+        connected: false,
+        connectionState: 'NOT_CONNECTED',
+        connectionMessage: 'API 키는 저장되었으나 연동 사용 스위치가 꺼져 있음',
+        phantomStockoutIncidents: incidents,
+      };
+    }
+
+    return {
+      ...entry,
+      connected: false,
+      connectionState: 'NOT_CONNECTED',
+      connectionMessage: 'API 계정·키 미등록 (API 통합 설정 탭에서 직접 등록 가능)',
+      phantomStockoutIncidents: incidents,
+    };
+  });
+}
+
+export function enrichChannelListingPlanTruth(
+  plan: ChannelListingPlan,
+  config: PlatformIntegrationConfig,
+  productStatus: ProductStatus,
+): ChannelListingPlan {
+  const apiConnected = isSalesChannelApiConnected(plan.channel, config);
+  const isOwnMall = plan.channel === 'OWN_MALL';
+  const hasRealId = isRealExternalProductId(plan.channel, plan.externalProductId);
+  const liveRegistered = isOwnMall
+    ? productStatus === 'PUBLISHED' && plan.status === 'SYNCED'
+    : hasRealId;
+
+  let registrationState: ChannelRegistrationState;
+  if (plan.status !== 'SYNCED') {
+    registrationState = 'BLOCKED';
+  } else if (isOwnMall) {
+    registrationState = productStatus === 'PUBLISHED' ? 'LIVE_PUBLISHED' : 'LIVE_PRIVATE_DRAFT';
+  } else if (liveRegistered) {
+    registrationState = productStatus === 'PUBLISHED' ? 'LIVE_PUBLISHED' : 'LIVE_PRIVATE_DRAFT';
+  } else if (apiConnected) {
+    registrationState = 'ELIGIBLE_NOT_UPLOADED';
+  } else {
+    registrationState = 'CHANNEL_NOT_CONNECTED';
+  }
+
+  return {
+    ...plan,
+    externalProductId: isOwnMall || hasRealId ? plan.externalProductId : null,
+    externalProductUrl: isOwnMall || hasRealId ? plan.externalProductUrl : null,
+    apiConnected,
+    liveRegistered,
+    registrationState,
+  };
+}
+
+export function buildPublicChannelBadges(
+  product: StoreProduct,
+  config: PlatformIntegrationConfig,
+): Array<{
+  channel: SalesChannel;
+  label: string;
+  priceKrw: number;
+  url: string | null;
+}> {
+  if (product.status !== 'PUBLISHED') {
+    return [];
+  }
+  return product.channelPlans
+    .map((cp) => enrichChannelListingPlanTruth(cp, config, product.status))
+    .filter((cp) => {
+      if (cp.channel === 'OWN_MALL') return cp.status === 'SYNCED';
+      return cp.liveRegistered === true && cp.apiConnected === true && cp.status === 'SYNCED';
+    })
+    .map((cp) => ({
+      channel: cp.channel,
+      label: cp.channelLabel,
+      priceKrw: cp.recommendedSellingPriceKrw,
+      url: cp.externalProductUrl,
+    }));
 }
 
 export function evaluateSupplierItem(

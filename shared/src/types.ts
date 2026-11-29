@@ -44,6 +44,28 @@ export type ChannelListingStatus =
   | 'PAUSED'
   | 'OUT_OF_STOCK';
 
+export type IntegrationConnectionState =
+  | 'LIVE_CONNECTED'
+  | 'PARTIAL_APPROVAL_PENDING'
+  | 'CONFIGURED_UNVERIFIED'
+  | 'NOT_CONNECTED';
+
+export type ChannelRegistrationState =
+  | 'LIVE_PUBLISHED'
+  | 'LIVE_PRIVATE_DRAFT'
+  | 'ELIGIBLE_NOT_UPLOADED'
+  | 'CHANNEL_NOT_CONNECTED'
+  | 'BLOCKED';
+
+export interface SinglePlatformHealthResult {
+  ok: boolean;
+  state: IntegrationConnectionState;
+  configured: boolean;
+  enabled: boolean;
+  message: string;
+  checkedAt: string;
+}
+
 export type OrderStatus =
   | 'PAID'
   | 'MARGIN_HOLD'
@@ -161,6 +183,9 @@ export interface ChannelListingPlan {
   status: ChannelListingStatus;
   externalProductId: string | null;
   externalProductUrl: string | null;
+  apiConnected?: boolean;
+  liveRegistered?: boolean;
+  registrationState?: ChannelRegistrationState;
   displayCategoryCode: string;
   recommendedSellingPriceKrw: number;
   customerShippingFeeKrw: number;
@@ -584,7 +609,22 @@ export interface PlatformIntegrationConfig {
   apiKeyConfigured: boolean;
   userId: string;
   hasPassword: boolean;
+  domeggookPrivateApiApproved?: boolean;
   emoneyBalanceKrw: number;
+  // Additional 4 Wholesale Suppliers
+  ownerclanEnabled?: boolean;
+  ownerclanUserId?: string;
+  ownerclanTokenConfigured?: boolean;
+  onchannelEnabled?: boolean;
+  onchannelUserId?: string;
+  onchannelApiKeyConfigured?: boolean;
+  dometopiaEnabled?: boolean;
+  dometopiaUserId?: string;
+  dometopiaApiKeyConfigured?: boolean;
+  zentradeEnabled?: boolean;
+  zentradeUserId?: string;
+  zentradeApiKeyConfigured?: boolean;
+  // Primary 2 External Sales Channels
   coupangWingEnabled: boolean;
   coupangVendorId: string;
   coupangAccessKeyConfigured: boolean;
@@ -592,6 +632,19 @@ export interface PlatformIntegrationConfig {
   coupangReturnCenterCode: string;
   naverSmartStoreEnabled: boolean;
   naverClientIdConfigured: boolean;
+  // Additional 4 External Sales Channels
+  elevenStEnabled?: boolean;
+  elevenStApiKeyConfigured?: boolean;
+  gmarketAuctionEnabled?: boolean;
+  esmMasterId?: string;
+  esmApiKeyConfigured?: boolean;
+  kakaoTalkStoreEnabled?: boolean;
+  kakaoSellerId?: string;
+  kakaoApiKeyConfigured?: boolean;
+  lotteOnEnabled?: boolean;
+  lotteOnSellerId?: string;
+  lotteOnApiKeyConfigured?: boolean;
+  // Autopilot
   autopilotEnabled: boolean;
   autopilotIntervalSec: number;
   lastHealthCheckAt: string | null;
@@ -602,6 +655,7 @@ export interface SupplierDirectoryEntry {
   source: SupplierSource;
   name: string;
   url: string;
+  apiPortalUrl?: string;
   apiProtocol: string;
   stockSyncSupport: 'REALTIME_API' | 'POLLING_API' | 'WEBHOOK_AND_API';
   strengths: string;
@@ -609,10 +663,17 @@ export interface SupplierDirectoryEntry {
   defaultShippingFeeKrw: number;
   taxInvoiceSupported: boolean;
   connected: boolean;
+  connectionState?: IntegrationConnectionState;
+  connectionMessage?: string;
+  requiredCredentialFields?: string[];
   phantomStockoutIncidents: number;
 }
 
 export interface SellerHealthScorecard {
+  hasRealOrderData?: boolean;
+  realOrderCount?: number;
+  hasRealCsData?: boolean;
+  realCsTicketCount?: number;
   onTimeDispatchRate: number;
   orderFulfillmentRate: number;
   csWithin24hRate: number;

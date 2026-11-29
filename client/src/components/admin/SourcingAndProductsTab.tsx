@@ -51,6 +51,7 @@ interface Props {
   winningPresets?: WinningNichePreset[];
   isAuthenticated: boolean;
   onRequireAuth: (reason: string) => void;
+  onOpenIntegrations?: () => void;
   onRefresh: () => void;
   onNotify: (msg: string) => void;
 }
@@ -70,6 +71,7 @@ export function SourcingAndProductsTab({
   winningPresets,
   isAuthenticated,
   onRequireAuth,
+  onOpenIntegrations,
   onRefresh,
   onNotify,
 }: Props) {
@@ -264,30 +266,80 @@ export function SourcingAndProductsTab({
 
       {/* 5 Wholesale Suppliers Directory */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <h3 className="text-sm font-extrabold text-slate-900">
-          국내 5대 위탁 소싱처 통합 허브 및 실시간 재고 안정성 현황
-        </h3>
-        <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-5">
-          {suppliers.map((sup) => (
-            <div
-              key={sup.source}
-              className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs"
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-extrabold text-slate-900">
+              국내 5대 위탁 소싱처 실제 연동 현황 (실연동 {suppliers.filter((s) => s.connected).length}/{suppliers.length}곳)
+            </h3>
+            <p className="mt-0.5 text-[11px] text-slate-500">
+              API 키가 등록되고 검증된 공급처만 실연동으로 표시됩니다. 미연동 공급처는 API 통합 설정에서 키를 등록해 즉시 확장할 수 있습니다.
+            </p>
+          </div>
+          {onOpenIntegrations && (
+            <button
+              type="button"
+              onClick={onOpenIntegrations}
+              className="btn-press h-8 rounded-lg border border-[#0F4C3A] bg-[#0F4C3A]/8 px-3 text-[11px] font-extrabold text-[#0F4C3A] hover:bg-[#0F4C3A] hover:text-white"
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-extrabold text-slate-900">{sup.name.split(' ')[0]}</span>
-                <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
-                  연동중
-                </span>
+              공급처 API 키 등록 · 관리
+            </button>
+          )}
+        </div>
+        <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-5">
+          {suppliers.map((sup) => {
+            const state = sup.connectionState ?? (sup.connected ? 'LIVE_CONNECTED' : 'NOT_CONNECTED');
+            const badge =
+              state === 'LIVE_CONNECTED'
+                ? { label: '실연동', cls: 'bg-emerald-100 text-emerald-800' }
+                : state === 'PARTIAL_APPROVAL_PENDING'
+                  ? { label: '조회연동 · 승인대기', cls: 'bg-amber-100 text-amber-900' }
+                  : state === 'CONFIGURED_UNVERIFIED'
+                    ? { label: '키등록 · 점검필요', cls: 'bg-sky-100 text-sky-900' }
+                    : { label: '미연동', cls: 'bg-slate-200 text-slate-600' };
+            return (
+              <div
+                key={sup.source}
+                className={`flex flex-col rounded-xl border p-3.5 text-xs ${
+                  sup.connected
+                    ? 'border-slate-200 bg-slate-50/70'
+                    : 'border-dashed border-slate-300 bg-slate-50/40'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-extrabold text-slate-900">{sup.name.split(' ')[0]}</span>
+                  <span className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>
+                    {badge.label}
+                  </span>
+                </div>
+                <div className="mt-1 text-[11px] font-semibold text-[#0F4C3A]">
+                  {sup.stockSyncSupport}
+                </div>
+                <p className="mt-1.5 text-[11px] leading-snug text-slate-600">{sup.strengths}</p>
+                {sup.connectionMessage && (
+                  <p className="mt-1.5 rounded-lg bg-white px-2 py-1.5 text-[10px] leading-snug text-slate-600 border border-slate-200/80">
+                    {sup.connectionMessage}
+                  </p>
+                )}
+                <div className="mt-auto pt-2 flex items-center justify-between border-t border-slate-200 mt-2 text-[11px] text-slate-500 tabular-nums">
+                  <span>
+                    유령재고 사고{' '}
+                    <strong className={sup.phantomStockoutIncidents > 0 ? 'text-rose-700' : 'text-slate-800'}>
+                      {sup.phantomStockoutIncidents}건
+                    </strong>
+                  </span>
+                  {!sup.connected && onOpenIntegrations && (
+                    <button
+                      type="button"
+                      onClick={onOpenIntegrations}
+                      className="text-[10px] font-extrabold text-[#0F4C3A] underline underline-offset-2"
+                    >
+                      키 등록
+                    </button>
+                  )}
+                </div>
               </div>
-              <div className="mt-1 text-[11px] font-semibold text-[#0F4C3A]">
-                {sup.stockSyncSupport}
-              </div>
-              <p className="mt-1.5 text-[11px] leading-snug text-slate-600">{sup.strengths}</p>
-              <div className="mt-2 border-t border-slate-200 pt-2 text-[11px] text-slate-500 tabular-nums">
-                유령재고 사고: <strong className={sup.phantomStockoutIncidents > 0 ? 'text-rose-700' : 'text-slate-800'}>{sup.phantomStockoutIncidents}건</strong>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {/* Pro MD 8 Winning Niche Presets */}
@@ -400,10 +452,10 @@ export function SourcingAndProductsTab({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-extrabold text-slate-900">
-              등록 상품 · MD 등급 · 실시간 재고 · 7대 채널 동기화 ({filteredProducts.length}/{products.length}건)
+              등록 상품 · MD 등급 · 실시간 재고 · 실등록/마진적합 ({filteredProducts.length}/{products.length}건)
             </h3>
             <p className="text-xs text-slate-500">
-              객단가 스위트스팟·파손·사이즈·인증·옵션차 50% 초과 여부를 자동 판정해 S~D MD 등급을 부여합니다.
+              객단가 스위트스팟·파손·사이즈·인증·옵션차 50% 초과 여부를 자동 판정해 S~D MD 등급을 부여하며, 실제 마켓 업로드 건수와 마진 적합 채널 수를 분리 표시합니다.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -442,7 +494,7 @@ export function SourcingAndProductsTab({
                 <th className="px-3 py-2.5 text-right font-bold">판매가</th>
                 <th className="px-3 py-2.5 text-right font-bold">실질순이익(마진율)</th>
                 <th className="px-3 py-2.5 text-right font-bold">실시간재고</th>
-                <th className="px-4 py-2.5 font-bold">7채널 연동</th>
+                <th className="px-4 py-2.5 font-bold">실등록 / 적합</th>
                 <th className="py-2.5 pl-3 text-right font-bold">실시간 방어 테스트 · API</th>
               </tr>
             </thead>
@@ -452,7 +504,8 @@ export function SourcingAndProductsTab({
                   label: p.status,
                   tone: 'bg-slate-100 text-slate-700',
                 };
-                const syncedChCount = p.channelPlans.filter((cp) => cp.status === 'SYNCED').length;
+                const eligibleChCount = p.channelPlans.filter((cp) => cp.status === 'SYNCED').length;
+                const liveRegCount = p.channelPlans.filter((cp) => cp.liveRegistered === true).length;
                 return (
                   <tr key={p.id} className="hover:bg-slate-50/60">
                     <td className="py-3 pr-4">
@@ -507,9 +560,20 @@ export function SourcingAndProductsTab({
                     </td>
                     <td className="whitespace-nowrap px-3 py-3 text-right font-bold text-slate-800">{p.stockQty.toLocaleString()}개</td>
                     <td className="whitespace-nowrap px-4 py-3">
-                      <span className="inline-block whitespace-nowrap rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-800">
-                        {syncedChCount}/7 채널
-                      </span>
+                      <div className="flex flex-col gap-0.5">
+                        <span
+                          className={`inline-block w-fit whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                            liveRegCount > 0
+                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                              : 'bg-slate-100 text-slate-700'
+                          }`}
+                        >
+                          실등록 {liveRegCount}곳
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          마진적합 {eligibleChCount}/7
+                        </span>
+                      </div>
                     </td>
                     <td className="py-3 pl-3 text-right">
                       <div className="inline-flex flex-wrap justify-end gap-1">

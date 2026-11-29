@@ -48,6 +48,9 @@ export interface DashboardPayload {
   channelSummary: Array<{
     channel: SalesChannel;
     label: string;
+    apiConnected?: boolean;
+    liveRegisteredProducts?: number;
+    eligibleProducts?: number;
     syncedProducts: number;
     blockedProducts: number;
     avgNetMarginRate: number;
@@ -73,6 +76,7 @@ interface Props {
   onSyncChannels: () => void;
   onTopupEmoney: () => void;
   onSyncEmoney: () => void;
+  onOpenIntegrations?: () => void;
 }
 
 export function OverviewTab({
@@ -83,8 +87,15 @@ export function OverviewTab({
   onSyncChannels,
   onTopupEmoney,
   onSyncEmoney,
+  onOpenIntegrations,
 }: Props) {
   const { kpi, scorecard } = data;
+  const connectedSupplierCount = data.suppliers.filter((s) => s.connected).length;
+  const connectedChannelCount = data.channelSummary.filter(
+    (c) => c.apiConnected ?? c.channel === 'OWN_MALL',
+  ).length;
+  const hasRealOrders = scorecard.hasRealOrderData ?? kpi.totalOrders > 0;
+  const hasRealCs = scorecard.hasRealCsData ?? false;
 
   const channelChartData = data.channelSummary.map((c) => ({
     name: c.label.split(' ')[0] ?? c.label,
@@ -101,8 +112,19 @@ export function OverviewTab({
             자율 위탁 운영 엔진 실시간 관제
           </h2>
           <p className="text-xs text-slate-500">
-            연동 모드: <strong className="text-slate-800">{data.config.mode}</strong> · 오토파일럿 주기{' '}
-            <strong className="tabular-nums text-slate-800">{data.config.autopilotIntervalSec}초</strong> · 5대 소싱처 / 7대 판매채널 연동 중
+            연동 모드 <strong className="text-slate-800">{data.config.mode}</strong> · 오토파일럿 주기{' '}
+            <strong className="tabular-nums text-slate-800">{data.config.autopilotIntervalSec}초</strong> ·{' '}
+            실연동 소싱처 <strong className="tabular-nums text-slate-800">{connectedSupplierCount}/{data.suppliers.length}</strong> ·{' '}
+            실연동 판매채널 <strong className="tabular-nums text-slate-800">{connectedChannelCount}/{data.channelSummary.length}</strong>
+            {onOpenIntegrations && (
+              <button
+                type="button"
+                onClick={onOpenIntegrations}
+                className="ml-2 font-bold text-[#0F4C3A] underline underline-offset-2"
+              >
+                사이트별 연동 등록
+              </button>
+            )}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -275,13 +297,32 @@ export function OverviewTab({
         <div className="rounded-2xl border border-slate-200 bg-white p-5">
           <div className="text-xs font-bold text-slate-500">쿠팡 윙 예상 셀러점수 (3대 SLA)</div>
           <div className="mt-2 flex items-baseline justify-between">
-            <span className="text-3xl font-extrabold text-slate-900 tabular-nums">
-              {scorecard.estimatedWingSellerScore}점
-            </span>
-            <span className="text-xs font-semibold text-emerald-700">페널티 안전권</span>
+            {hasRealOrders ? (
+              <>
+                <span className="text-3xl font-extrabold text-slate-900 tabular-nums">
+                  {scorecard.estimatedWingSellerScore}점
+                </span>
+                <span
+                  className={`text-xs font-semibold ${
+                    scorecard.estimatedWingSellerScore >= 90 ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {scorecard.estimatedWingSellerScore >= 90 ? '페널티 안전권' : '주의 구간'}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="text-2xl font-extrabold text-slate-400">집계 대기</span>
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-600 tabular-nums">
+                  실주문 0건
+                </span>
+              </>
+            )}
           </div>
           <div className="mt-2 text-[11px] text-slate-500 tabular-nums">
-            정시출고 {formatPercent(scorecard.onTimeDispatchRate, 0)} · 주문이행 {formatPercent(scorecard.orderFulfillmentRate, 0)} · 24h CS {formatPercent(scorecard.csWithin24hRate, 0)}
+            {hasRealOrders
+              ? `정시출고 ${formatPercent(scorecard.onTimeDispatchRate, 0)} · 주문이행 ${formatPercent(scorecard.orderFulfillmentRate, 0)} · 24h CS ${hasRealCs ? formatPercent(scorecard.csWithin24hRate, 0) : '문의 0건'}`
+              : '첫 실주문 발생 시 정시출고·주문이행·24h CS 실측 점수가 자동 산출됩니다.'}
           </div>
         </div>
 
@@ -291,7 +332,7 @@ export function OverviewTab({
             <span className="text-3xl font-extrabold text-[#0F4C3A] tabular-nums">
               {formatPercent(scorecard.manualRuleComplianceRate)}
             </span>
-            <span className="text-xs font-semibold text-slate-500">7대 마켓 규칙 실시간 감사</span>
+            <span className="text-xs font-semibold text-slate-500">7대 마켓 규칙 사전 감사</span>
           </div>
           <div className="mt-2 text-[11px] text-slate-500">
             이미지·고시정보·출고지/반품지·옵션차·세금계산서 자동 검증
@@ -301,15 +342,19 @@ export function OverviewTab({
         <div className="rounded-2xl border border-slate-200 bg-white p-5">
           <div className="text-xs font-bold text-slate-500">클레임 및 CS 자동 처리율</div>
           <div className="mt-2 flex items-baseline justify-between">
-            <span className="text-3xl font-extrabold text-slate-900 tabular-nums">
-              {formatPercent(kpi.autoAnsweredCsRate, 0)}
-            </span>
+            {hasRealCs ? (
+              <span className="text-3xl font-extrabold text-slate-900 tabular-nums">
+                {formatPercent(kpi.autoAnsweredCsRate, 0)}
+              </span>
+            ) : (
+              <span className="text-2xl font-extrabold text-slate-400">문의 0건</span>
+            )}
             <span className="text-xs font-semibold text-slate-500 tabular-nums">
               진행 클레임 {kpi.openClaimsCount}건
             </span>
           </div>
           <div className="mt-2 text-[11px] text-slate-500">
-            업체 재고오류 시 0원 무료반품·전액환불 자동 집행 활성화
+            업체 재고오류 시 0원 무료반품·전액환불 자동 집행 규칙 활성화
           </div>
         </div>
       </div>
@@ -318,10 +363,10 @@ export function OverviewTab({
       <div className="grid gap-6 lg:grid-cols-12">
         <div className="rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-7">
           <h3 className="text-sm font-extrabold text-slate-900">
-            7대 판매 채널별 평균 순이익 비교 (원)
+            7대 판매 채널별 예상 평균 순이익 비교 (원)
           </h3>
           <p className="mt-0.5 text-xs text-slate-500">
-            각 채널의 카테고리 수수료, 배송비 수수료(3.3%), 부가세를 모두 차감한 건당 실질 순이익
+            각 채널의 카테고리 수수료, 배송비 수수료(3.3%), 부가세를 모두 차감한 건당 예상 순이익
           </p>
           <div className="mt-4 h-64 w-full">
             <ResponsiveContainer width="100%" height="100%">
@@ -337,37 +382,72 @@ export function OverviewTab({
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-5">
-          <h3 className="text-sm font-extrabold text-slate-900">7대 채널 동기화·정산 잠김 현황</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-extrabold text-slate-900">
+              7대 채널 실연동 · 실등록 · 마진적합 현황
+            </h3>
+            {onOpenIntegrations && (
+              <button
+                type="button"
+                onClick={onOpenIntegrations}
+                className="text-[11px] font-bold text-[#0F4C3A] underline underline-offset-2"
+              >
+                채널 키 등록
+              </button>
+            )}
+          </div>
           <div className="mt-3 overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 text-[11px] text-slate-500">
                   <th className="py-2 font-bold">판매 채널</th>
-                  <th className="py-2 text-right font-bold">동기화</th>
+                  <th className="py-2 text-center font-bold">연동</th>
+                  <th className="py-2 text-right font-bold">실등록 / 적합</th>
                   <th className="py-2 text-right font-bold">순마진</th>
                   <th className="py-2 text-right font-bold">정산잠김</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 tabular-nums">
-                {data.channelSummary.map((ch) => (
-                  <tr key={ch.channel}>
-                    <td className="py-2.5 font-semibold text-slate-800">{ch.label}</td>
-                    <td className="py-2.5 text-right">
-                      <span className="font-bold text-emerald-700">{ch.syncedProducts}</span>
-                      {ch.blockedProducts > 0 && (
-                        <span className="ml-1 text-[11px] text-rose-600">
-                          (차단 {ch.blockedProducts})
+                {data.channelSummary.map((ch) => {
+                  const connected = ch.apiConnected ?? ch.channel === 'OWN_MALL';
+                  const liveCount = ch.liveRegisteredProducts ?? (ch.channel === 'OWN_MALL' ? ch.syncedProducts : 0);
+                  const eligibleCount = ch.eligibleProducts ?? ch.syncedProducts;
+                  return (
+                    <tr key={ch.channel}>
+                      <td className="py-2.5 font-semibold text-slate-800">{ch.label}</td>
+                      <td className="py-2.5 text-center">
+                        <span
+                          className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold whitespace-nowrap ${
+                            connected
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-slate-200 text-slate-600'
+                          }`}
+                        >
+                          {connected ? '실연동' : '미연동'}
                         </span>
-                      )}
-                    </td>
-                    <td className="py-2.5 text-right font-bold text-[#0F4C3A]">
-                      {formatPercent(ch.avgNetMarginRate)}
-                    </td>
-                    <td className="py-2.5 text-right text-slate-600">
-                      D+{ch.settlementLockupDays}일
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="py-2.5 text-right whitespace-nowrap">
+                        <span className={`font-extrabold ${liveCount > 0 ? 'text-emerald-700' : 'text-slate-500'}`}>
+                          {liveCount}건
+                        </span>
+                        <span className="ml-1 text-[10px] text-slate-400">
+                          / 적합 {eligibleCount}
+                        </span>
+                        {ch.blockedProducts > 0 && (
+                          <span className="ml-1 text-[10px] text-rose-600">
+                            (차단 {ch.blockedProducts})
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 text-right font-bold text-[#0F4C3A]">
+                        {formatPercent(ch.avgNetMarginRate)}
+                      </td>
+                      <td className="py-2.5 text-right text-slate-600">
+                        D+{ch.settlementLockupDays}일
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
