@@ -118,10 +118,32 @@ export function buildEsmJwtToken(params: {
 
 const OWNERCLAN_AUTH_URL = 'https://auth.ownerclan.com/auth';
 const OWNERCLAN_GRAPHQL_URL = 'https://api.ownerclan.com/v1/graphql';
+const OWNERCLAN_30D_MS = 30 * 24 * 60 * 60 * 1000;
+
+interface CachedOwnerclanJwt {
+  token: string;
+  expMs: number;
+}
+
+const ownerclanJwtCache = new Map<string, CachedOwnerclanJwt>();
 
 function looksLikeJwt(value: string): boolean {
   const parts = value.trim().split('.');
   return parts.length === 3 && parts[0]!.startsWith('eyJ');
+}
+
+function decodeJwtExpMs(jwt: string): number {
+  try {
+    const parts = jwt.split('.');
+    if (parts.length !== 3) return Date.now() + 23 * 60 * 60 * 1000;
+    const payload = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as { exp?: number };
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      return payload.exp * 1000;
+    }
+  } catch {
+    // Fallback to conservative 23h cache window
+  }
+  return Date.now() + 23 * 60 * 60 * 1000;
 }
 
 export async function resolveOwnerclanBearerToken(params: {
@@ -147,6 +169,17 @@ export async function resolveOwnerclanBearerToken(params: {
       token: null,
       issuedViaAuth: false,
       message: 'JWT 형식이 아닌 비밀번호로 자동 발급하려면 오너클랜 판매사 ID가 함께 필요합니다.',
+    };
+  }
+
+  const cacheKey = `${userId}:${crypto.createHash('sha256').update(raw).digest('hex').slice(0, 12)}`;
+  const cached = ownerclanJwtCache.get(cacheKey);
+  if (cached && cached.expMs - Date.now() > 60 * 60 * 1000) {
+    return {
+      ok: true,
+      token: cached.token,
+      issuedViaAuth: true,
+      message: '오너클랜 캐시 JWT 토큰 사용',
     };
   }
 
@@ -185,6 +218,10 @@ export async function resolveOwnerclanBearerToken(params: {
       }
     }
     if (looksLikeJwt(jwt)) {
+      ownerclanJwtCache.set(cacheKey, {
+        token: jwt,
+        expMs: decodeJwtExpMs(jwt),
+      });
       return {
         ok: true,
         token: jwt,
@@ -233,9 +270,33 @@ interface OwnerclanGraphqlNode {
   }>;
 }
 
+const OWNERCLAN_ITEM_FIELDS = `
+  key
+  name
+  price
+  fixedPrice
+  status
+  origin
+  taxFree
+  adultOnly
+  returnable
+  openmarketSellable
+  guaranteedShippingPeriod
+  shippingFee
+  shippingType
+  images(size: large)
+  content
+  category { key name fullName }
+  options {
+    optionAttributes { name value }
+    price
+    quantity
+  }
+`;
+
 export const OWNERCLAN_HEALTH_QUERY = `
-  query {
-    allItems(first: 1) {
+  query ($dateFrom: Timestamp, $dateTo: Timestamp) {
+    allItems(first: 1, status: available, openmarketSellable: true, dateFrom: $dateFrom, dateTo: $dateTo) {
       edges {
         node {
           key
@@ -248,61 +309,42 @@ export const OWNERCLAN_HEALTH_QUERY = `
 `;
 
 export const OWNERCLAN_ALL_ITEMS_QUERY = `
-  query ($first: Int!, $search: String) {
-    allItems(first: $first, search: $search) {
+  query ($first: Int!, $after: String, $dateFrom: Timestamp, $dateTo: Timestamp, $minPrice: Int, $maxPrice: Int) {
+    allItems(
+      first: $first
+      after: $after
+      status: available
+      openmarketSellable: true
+      dateFrom: $dateFrom
+      dateTo: $dateTo
+      minPrice: $minPrice
+      maxPrice: $maxPrice
+    ) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
       edges {
         node {
-          key
-          name
-          price
-          fixedPrice
-          status
-          origin
-          taxFree
-          adultOnly
-          returnable
-          openmarketSellable
-          guaranteedShippingPeriod
-          shippingFee
-          shippingType
-          images(size: large)
-          content
-          category { key name fullName }
-          options {
-            optionAttributes { name value }
-            price
-            quantity
-          }
+          ${OWNERCLAN_ITEM_FIELDS}
         }
       }
     }
   }
 `;
 
+export const OWNERCLAN_ITEMS_BY_KEYS_QUERY = `
+  query ($keys: [ID!]!) {
+    itemsByKeys(keys: $keys) {
+      ${OWNERCLAN_ITEM_FIELDS}
+    }
+  }
+`;
+
 export const OWNERCLAN_ITEM_DETAIL_QUERY = `
-  query ($key: String!) {
+  query ($key: ID!) {
     item(key: $key) {
-      key
-      name
-      price
-      fixedPrice
-      status
-      origin
-      taxFree
-      adultOnly
-      returnable
-      openmarketSellable
-      guaranteedShippingPeriod
-      shippingFee
-      shippingType
-      images(size: large)
-      content
-      category { key name fullName }
-      options {
-        optionAttributes { name value }
-        price
-        quantity
-      }
+      ${OWNERCLAN_ITEM_FIELDS}
     }
   }
 `;
@@ -334,11 +376,12 @@ export function mapOwnerclanNodeToSupplierItem(node: OwnerclanGraphqlNode): Supp
   const options: SupplierItemRaw['options'] =
     rawOptions.length > 0
       ? rawOptions.slice(0, 20).map((opt, idx) => {
+          const joinedAttrs = (opt.optionAttributes ?? [])
+            .map((a) => String(a.value ?? a.name ?? '').trim())
+            .filter(Boolean)
+            .join(' / ');
           const optName =
-            (opt.optionAttributes ?? [])
-              .map((a) => String(a.value ?? a.name ?? '').trim())
-              .filter(Boolean)
-              .join(' / ') || `옵션 ${idx + 1}`;
+            joinedAttrs || (rawOptions.length === 1 ? '기본 구성' : `옵션 ${idx + 1}`);
           const optPrice = Math.round(Number(opt.price ?? basePrice));
           const qty = Math.max(0, Math.round(Number(opt.quantity ?? 0)));
           return {
@@ -381,13 +424,16 @@ export function mapOwnerclanNodeToSupplierItem(node: OwnerclanGraphqlNode): Supp
   const supplierItemNo = key.toUpperCase().startsWith('OC-') ? key : `OC-${key}`;
   const thumbnailUrl = images[0] ?? `/api/assets/product/${encodeURIComponent(supplierItemNo)}.svg`;
   const detailImageUrls = Array.from(new Set([...images.slice(1), ...extracted.detailImageUrls])).slice(0, 10);
-  const inferred = inferOwnerclanCategoryName(
-    `${title} ${node.category?.fullName ?? ''} ${node.category?.name ?? ''}`,
-  );
+  const categoryContext = `${title} ${node.category?.fullName ?? ''} ${node.category?.name ?? ''}`;
+  const inferred = inferOwnerclanCategoryName(categoryContext);
   const originCountry = normalizeBuyerOriginCountry(node.origin || '중국');
   const rawLeadDays = Number(node.guaranteedShippingPeriod ?? 0);
   const avgDispatchDays =
     Number.isFinite(rawLeadDays) && rawLeadDays > 0 ? Math.min(5, Math.max(0.5, rawLeadDays)) : 1.2;
+  const kcCertRequired =
+    /(전기|전동|충전기|히터|온풍기|센서등|랜턴|청소기|가습기|선풍기|주전자|전기포트|제본기|코팅기|어린이|완구|유아|장난감)/.test(
+      categoryContext,
+    ) && !/(거치대|가방|백|파우치|케이스|필름|매트|홀더|선반|정리|스티커|견출지)/.test(title);
 
   return {
     supplierSource: 'OWNERCLAN',
@@ -402,7 +448,7 @@ export function mapOwnerclanNodeToSupplierItem(node: OwnerclanGraphqlNode): Supp
     stockQty: totalStock,
     canUseImage: true,
     taxInvoiceAvailable: node.taxFree !== true,
-    kcCertRequired: false,
+    kcCertRequired,
     kcCertNumber: null,
     originCountry,
     shippingType: shippingFeeKrw === 0 ? 'FREE' : 'PAID',
@@ -442,6 +488,8 @@ export async function searchOwnerclanItems(params: {
   keyword?: string;
   itemKey?: string;
   limit?: number;
+  minPrice?: number;
+  maxPrice?: number;
 }): Promise<{ items: SupplierItemRaw[]; message: string }> {
   const auth = await resolveOwnerclanBearerToken({
     userId: params.userId,
@@ -467,53 +515,90 @@ export async function searchOwnerclanItems(params: {
   }
 
   const kwRaw = (params.keyword ?? '').trim();
-  const fetchBatchSize = kwRaw ? Math.min(100, limit * 3) : Math.min(100, limit * 2);
-  const variables: Record<string, unknown> = { first: fetchBatchSize };
-  if (kwRaw) {
-    variables.search = kwRaw;
-  }
-  const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${auth.token}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({ query: OWNERCLAN_ALL_ITEMS_QUERY, variables }),
-    signal: AbortSignal.timeout(12000),
-  });
-  const parsed = (await res.json().catch(() => ({}))) as {
-    data?: { allItems?: { edges?: Array<{ node?: OwnerclanGraphqlNode }> } };
-    errors?: Array<{ message?: string }>;
-  };
+  const kwTokens = kwRaw
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length >= 1);
+  const nowMs = Date.now();
+  const dateFrom = nowMs - OWNERCLAN_30D_MS;
+  const maxPages = kwTokens.length > 0 ? 3 : 1;
+  const batchSize = kwTokens.length > 0 ? 80 : Math.min(80, Math.max(30, limit * 2));
+  const minPrice = params.minPrice ?? (kwTokens.length > 0 ? 3000 : 6000);
+  const maxPrice = params.maxPrice ?? 80000;
 
-  if (!res.ok || (parsed.errors && parsed.errors.length > 0)) {
-    const errMsg = parsed.errors?.[0]?.message || `HTTP ${res.status}`;
-    if (/not authorized|access denied/i.test(errMsg)) {
-      throw new Error(
-        `오너클랜 판매사 API 권한 승인 대기 중 (${errMsg}) — 오너클랜 고객센터(1:1 문의)에 판매사 GraphQL API 권한 활성화를 요청하세요.`,
-      );
-    }
-    throw new Error(`오너클랜 상품 조회 실패 (${errMsg})`);
-  }
-
-  const kw = kwRaw.toLowerCase();
   const mapped: SupplierItemRaw[] = [];
-  for (const edge of parsed.data?.allItems?.edges ?? []) {
-    if (!edge.node) continue;
-    if (edge.node.status && edge.node.status !== 'available') continue;
-    const item = mapOwnerclanNodeToSupplierItem(edge.node);
-    if (!item || item.stockQty <= 0) continue;
-    if (kw && !item.title.toLowerCase().includes(kw) && !item.categoryName.toLowerCase().includes(kw)) {
-      continue;
+  const seenKeys = new Set<string>();
+  let cursor: string | null = null;
+  let scannedTotal = 0;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const variables: Record<string, unknown> = {
+      first: batchSize,
+      dateFrom,
+      dateTo: nowMs,
+      minPrice,
+      maxPrice,
+    };
+    if (cursor) {
+      variables.after = cursor;
     }
-    mapped.push(item);
+
+    const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${auth.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ query: OWNERCLAN_ALL_ITEMS_QUERY, variables }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const parsed = (await res.json().catch(() => ({}))) as {
+      data?: {
+        allItems?: {
+          pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+          edges?: Array<{ node?: OwnerclanGraphqlNode }>;
+        };
+      };
+      errors?: Array<{ message?: string }>;
+    };
+
+    if (!res.ok || (parsed.errors && parsed.errors.length > 0)) {
+      const errMsg = parsed.errors?.[0]?.message || `HTTP ${res.status}`;
+      if (/not authorized|access denied/i.test(errMsg)) {
+        throw new Error(
+          `오너클랜 판매사 API 권한 승인 대기 중 (${errMsg}) — 오너클랜 고객센터(1:1 문의)에 판매사 GraphQL API 권한 활성화를 요청하세요.`,
+        );
+      }
+      throw new Error(`오너클랜 상품 조회 실패 (${errMsg})`);
+    }
+
+    const edges = parsed.data?.allItems?.edges ?? [];
+    scannedTotal += edges.length;
+    for (const edge of edges) {
+      if (!edge.node) continue;
+      if (edge.node.status && edge.node.status !== 'available') continue;
+      const item = mapOwnerclanNodeToSupplierItem(edge.node);
+      if (!item || item.stockQty <= 0 || seenKeys.has(item.supplierItemNo)) continue;
+      if (kwTokens.length > 0) {
+        const haystack = `${item.title} ${item.categoryName} ${edge.node.category?.fullName ?? ''}`.toLowerCase();
+        const matched = kwTokens.some((tok) => haystack.includes(tok));
+        if (!matched) continue;
+      }
+      seenKeys.add(item.supplierItemNo);
+      mapped.push(item);
+      if (mapped.length >= limit) break;
+    }
+
     if (mapped.length >= limit) break;
+    const pageInfo = parsed.data?.allItems?.pageInfo;
+    if (!pageInfo?.hasNextPage || !pageInfo.endCursor) break;
+    cursor = pageInfo.endCursor;
   }
 
   return {
     items: mapped,
-    message: `오너클랜 GraphQL v1 실상품 ${mapped.length}건 조회 완료`,
+    message: `오너클랜 GraphQL v1 실상품 ${mapped.length}건 조회 완료 (최근 30일 인덱스 ${scannedTotal}건 스캔)`,
   };
 }
 
@@ -532,6 +617,27 @@ export async function fetchOwnerclanItemDetail(params: {
   if (!cleanKey) return null;
 
   try {
+    // Primary: fast itemsByKeys(keys: [ID!]!) (~3.5s vs item() ~12.7s)
+    const batchRes = await fetch(OWNERCLAN_GRAPHQL_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${auth.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ query: OWNERCLAN_ITEMS_BY_KEYS_QUERY, variables: { keys: [cleanKey] } }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const batchParsed = (await batchRes.json().catch(() => ({}))) as {
+      data?: { itemsByKeys?: Array<OwnerclanGraphqlNode | null> };
+      errors?: Array<{ message?: string }>;
+    };
+    const batchNode = batchParsed.data?.itemsByKeys?.[0];
+    if (batchRes.ok && !batchParsed.errors?.length && batchNode) {
+      return mapOwnerclanNodeToSupplierItem(batchNode);
+    }
+
+    // Fallback: single item(key: ID!)
     const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
       method: 'POST',
       headers: {
@@ -540,7 +646,7 @@ export async function fetchOwnerclanItemDetail(params: {
         Accept: 'application/json',
       },
       body: JSON.stringify({ query: OWNERCLAN_ITEM_DETAIL_QUERY, variables: { key: cleanKey } }),
-      signal: AbortSignal.timeout(9000),
+      signal: AbortSignal.timeout(18000),
     });
     const parsed = (await res.json().catch(() => ({}))) as {
       data?: { item?: OwnerclanGraphqlNode };
@@ -556,6 +662,10 @@ export async function fetchOwnerclanItemDetail(params: {
 export function buildOwnerclanCreateOrderVariables(order: OrderRecord): Record<string, unknown> {
   return {
     input: {
+      sender: {
+        name: '모아셀렉트',
+        phoneNumber: process.env.OWNERCLAN_SENDER_PHONE || '010-0000-0000',
+      },
       products: order.items.map((line) => ({
         itemKey: line.supplierItemNo.replace(/^OC-/i, ''),
         optionAttributes: line.optionName && line.optionName !== '기본 구성' ? [line.optionName] : [],
@@ -653,6 +763,7 @@ export async function checkOwnerclanHealth(params: {
   }
 
   try {
+    const nowMs = Date.now();
     const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
       method: 'POST',
       headers: {
@@ -662,8 +773,12 @@ export async function checkOwnerclanHealth(params: {
       },
       body: JSON.stringify({
         query: OWNERCLAN_HEALTH_QUERY,
+        variables: {
+          dateFrom: nowMs - OWNERCLAN_30D_MS,
+          dateTo: nowMs,
+        },
       }),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(12000),
     });
     const text = await res.text();
     let parsed: {

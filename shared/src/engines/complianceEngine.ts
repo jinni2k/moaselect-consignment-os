@@ -17,17 +17,17 @@ export function normalizeBuyerOriginCountry(rawOrigin?: string | null): string {
   if (!cleaned) return '상세페이지 표기';
   if (/대한민국|한국|국산|국내산/.test(cleaned)) return '대한민국';
 
-  // Domeggook returns hierarchical codes such as "수입산_아시아_중국" or "수입산_유럽_독일"
-  if (cleaned.includes('_')) {
+  // Domeggook ("수입산_아시아_중국") and Ownerclan ("해외|아시아|중국") return hierarchical codes
+  if (cleaned.includes('_') || cleaned.includes('|')) {
     const parts = cleaned
-      .split('_')
+      .split(/[_|]/)
       .map((p) => p.trim())
       .filter(Boolean);
     const last = parts[parts.length - 1];
     if (last && !/^(수입산|해외|기타|아시아|유럽|북미|남미|오세아니아|아프리카)$/.test(last)) {
       return last;
     }
-    if (last && last !== '수입산') {
+    if (last && last !== '수입산' && last !== '기타') {
       return `해외(${last})`;
     }
     return '해외 수입산';

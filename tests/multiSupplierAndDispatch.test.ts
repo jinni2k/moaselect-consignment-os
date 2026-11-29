@@ -13,6 +13,7 @@ import { buildDomeggookSetOrderParams } from '../server/src/adapters/domeggookAd
 import {
   OWNERCLAN_ALL_ITEMS_QUERY,
   OWNERCLAN_HEALTH_QUERY,
+  OWNERCLAN_ITEMS_BY_KEYS_QUERY,
   OWNERCLAN_ITEM_DETAIL_QUERY,
   buildOwnerclanCreateOrderVariables,
   mapOwnerclanNodeToSupplierItem,
@@ -120,13 +121,15 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
   });
 
   it('maps Ownerclan GraphQL product nodes and createOrder mutation variables cleanly', () => {
-    // Verify official Ownerclan Production Seller GraphQL schema compliance
-    expect(OWNERCLAN_HEALTH_QUERY).not.toContain('status: available');
-    expect(OWNERCLAN_ALL_ITEMS_QUERY).toContain('allItems(first: $first, search: $search)');
+    // Verify live-introspected Ownerclan Production Seller GraphQL schema compliance
+    expect(OWNERCLAN_HEALTH_QUERY).toContain('status: available');
+    expect(OWNERCLAN_HEALTH_QUERY).toContain('dateFrom: $dateFrom');
+    expect(OWNERCLAN_ALL_ITEMS_QUERY).toContain('openmarketSellable: true');
+    expect(OWNERCLAN_ALL_ITEMS_QUERY).toContain('dateFrom: $dateFrom');
     expect(OWNERCLAN_ALL_ITEMS_QUERY).toContain('images(size: large)');
-    expect(OWNERCLAN_ALL_ITEMS_QUERY).not.toContain('status: available');
-    expect(OWNERCLAN_ITEM_DETAIL_QUERY).toContain('query ($key: String!)');
-    expect(OWNERCLAN_ITEM_DETAIL_QUERY).not.toContain('query ($key: ID!)');
+    expect(OWNERCLAN_ALL_ITEMS_QUERY).not.toContain('search: $search');
+    expect(OWNERCLAN_ITEMS_BY_KEYS_QUERY).toContain('query ($keys: [ID!]!)');
+    expect(OWNERCLAN_ITEM_DETAIL_QUERY).toContain('query ($key: ID!)');
 
     // Adult-only or non-openmarket-sellable items must be filtered out automatically
     expect(
@@ -152,14 +155,14 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
       price: 9500,
       fixedPrice: 32900,
       status: 'available',
-      origin: '수입산_아시아_중국',
+      origin: '해외|아시아|중국',
       taxFree: false,
       adultOnly: false,
       openmarketSellable: true,
       guaranteedShippingPeriod: 1,
       shippingFee: 2500,
-      shippingType: 'prepay',
-      images: ['https://cdn.ownerclan.com/main.jpg', 'https://cdn.ownerclan.com/sub1.jpg'],
+      shippingType: 'inAdvance',
+      images: ['http://cdn.ownerclan.com/main.jpg', 'https://cdn.ownerclan.com/sub1.jpg'],
       options: [
         { optionAttributes: [{ name: '색상', value: '실버' }], price: 9500, quantity: 80 },
         { optionAttributes: [{ name: '색상', value: '그레이' }], price: 10500, quantity: 60 },
@@ -170,11 +173,25 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
     expect(mapped!.supplierSource).toBe('OWNERCLAN');
     expect(mapped!.supplierItemNo).toBe('OC-W123456');
     expect(mapped!.originCountry).toBe('중국');
+    expect(mapped!.thumbnailUrl).toBe('https://cdn.ownerclan.com/main.jpg');
     expect(mapped!.marketReferencePriceKrw).toBe(32900);
     expect(mapped!.avgDispatchDays).toBe(1);
     expect(mapped!.stockQty).toBe(140);
+    expect(mapped!.kcCertRequired).toBe(false);
     expect(mapped!.options).toHaveLength(2);
     expect(mapped!.options[1]?.priceDeltaKrw).toBe(1000);
+
+    // Electric appliances / toys should be flagged for KC verification
+    const electricMapped = mapOwnerclanNodeToSupplierItem({
+      key: 'W999111',
+      name: '무선 스텐 전기주전자 커피포트 1.8L',
+      price: 25000,
+      status: 'available',
+      openmarketSellable: true,
+      options: [{ optionAttributes: [], price: 25000, quantity: 50 }],
+    });
+    expect(electricMapped?.kcCertRequired).toBe(true);
+    expect(electricMapped?.options[0]?.optionName).toBe('기본 구성');
 
     const vars = buildOwnerclanCreateOrderVariables({
       ...makeSampleOrder(),
@@ -187,7 +204,12 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
         },
       ],
     });
-    const input = vars.input as { products: Array<{ itemKey: string; optionAttributes: string[] }> };
+    const input = vars.input as {
+      sender: { name: string; phoneNumber: string };
+      products: Array<{ itemKey: string; optionAttributes: string[] }>;
+    };
+    expect(input.sender.name).toBe('모아셀렉트');
+    expect(input.sender.phoneNumber.length).toBeGreaterThan(0);
     expect(input.products[0]?.itemKey).toBe('W123456');
     expect(input.products[0]?.optionAttributes).toEqual(['그레이']);
   });
