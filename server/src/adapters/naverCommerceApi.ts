@@ -52,6 +52,7 @@ export interface NaverProductOrderItem {
   originProductNo: string;
   productName: string;
   productOption: string;
+  optionManageCode?: string;
   sellerProductCode: string;
   quantity: number;
   unitPriceKrw: number;
@@ -552,7 +553,10 @@ export async function fetchNaverChangedOrders(
           originProductNo: String(po.originalProductId ?? po.productId ?? ''),
           productName: String(po.productName ?? '').trim(),
           productOption: String(po.productOption ?? '').trim(),
-          sellerProductCode: String(po.sellerProductCode ?? po.sellerCustomCode1 ?? '').trim(),
+          optionManageCode: String(po.optionManageCode ?? '').trim(),
+          sellerProductCode: String(
+            po.optionManageCode ?? po.sellerProductCode ?? po.sellerCustomCode1 ?? '',
+          ).trim(),
           quantity: Math.max(1, Number(po.quantity ?? 1) || 1),
           unitPriceKrw: Number(po.unitPrice ?? 0) || 0,
           totalPaymentAmountKrw: Number(po.totalPaymentAmount ?? 0) || 0,

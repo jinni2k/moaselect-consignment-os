@@ -811,6 +811,105 @@ export class AutopilotService {
     return { order };
   }
 
+  private async acknowledgeMarketplaceOrderIfNeeded(
+    order: OrderRecord,
+  ): Promise<{ acknowledged: boolean; message: string }> {
+    if (order.marketplaceAcknowledgedAt || order.status !== 'SUPPLIER_ORDERED') {
+      return { acknowledged: false, message: '발주확인 불필요 또는 이미 처리됨' };
+    }
+    const now = new Date().toISOString();
+    if (order.salesChannel === 'COUPANG_WING' && order.externalShipmentId) {
+      const ack = await this.channels
+        .acknowledgeCoupangOrders(this.getCoupangCredentials(), [order.externalShipmentId])
+        .catch((err) => ({
+          ok: false,
+          message: err instanceof Error ? err.message : '발주확인 호출 실패',
+        }));
+      if (ack.ok) {
+        order.marketplaceAcknowledgedAt = now;
+        order.updatedAt = now;
+        this.db.saveOrder(order);
+        return { acknowledged: true, message: ack.message };
+      }
+      return { acknowledged: false, message: ack.message };
+    }
+    if (
+      order.salesChannel === 'NAVER_SMARTSTORE' &&
+      order.externalProductOrderIds &&
+      order.externalProductOrderIds.length > 0
+    ) {
+      const conf = await this.channels
+        .confirmNaverOrders(this.getNaverCredentials(), order.externalProductOrderIds)
+        .catch((err) => ({
+          ok: false,
+          confirmedIds: [] as string[],
+          message: err instanceof Error ? err.message : '발주확인 호출 실패',
+        }));
+      if (conf.ok) {
+        order.marketplaceAcknowledgedAt = now;
+        order.updatedAt = now;
+        this.db.saveOrder(order);
+        return { acknowledged: true, message: conf.message };
+      }
+      return { acknowledged: false, message: conf.message };
+    }
+    return { acknowledged: false, message: '외부 마켓 식별자 없음' };
+  }
+
+  private async pushMarketplaceTrackingIfNeeded(
+    order: OrderRecord,
+  ): Promise<{ pushed: boolean; note: string }> {
+    if (order.marketplaceTrackingPushedAt || !order.trackingNumber || !order.courierName) {
+      return { pushed: false, note: '' };
+    }
+    const now = new Date().toISOString();
+    if (
+      order.salesChannel === 'COUPANG_WING' &&
+      order.externalShipmentId &&
+      order.externalChannelOrderNo &&
+      order.externalVendorItemIds &&
+      order.externalVendorItemIds.length > 0
+    ) {
+      const pushRes = await this.channels
+        .pushCoupangTracking(this.getCoupangCredentials(), {
+          shipmentBoxId: order.externalShipmentId,
+          orderId: order.externalChannelOrderNo,
+          vendorItemIds: order.externalVendorItemIds,
+          courierName: order.courierName,
+          trackingNumber: order.trackingNumber,
+        })
+        .catch((err) => ({ ok: false, message: err instanceof Error ? err.message : String(err) }));
+      if (pushRes.ok) {
+        order.marketplaceTrackingPushedAt = now;
+        order.updatedAt = now;
+        this.db.saveOrder(order);
+        return { pushed: true, note: ` (${pushRes.message})` };
+      }
+      return { pushed: false, note: ` (쿠팡 송장 역전송 대기: ${pushRes.message})` };
+    }
+    if (
+      order.salesChannel === 'NAVER_SMARTSTORE' &&
+      order.externalProductOrderIds &&
+      order.externalProductOrderIds.length > 0
+    ) {
+      const pushRes = await this.channels
+        .pushNaverTracking(this.getNaverCredentials(), {
+          productOrderIds: order.externalProductOrderIds,
+          courierName: order.courierName,
+          trackingNumber: order.trackingNumber,
+        })
+        .catch((err) => ({ ok: false, message: err instanceof Error ? err.message : String(err) }));
+      if (pushRes.ok) {
+        order.marketplaceTrackingPushedAt = now;
+        order.updatedAt = now;
+        this.db.saveOrder(order);
+        return { pushed: true, note: ` (${pushRes.message})` };
+      }
+      return { pushed: false, note: ` (네이버 송장 역전송 대기: ${pushRes.message})` };
+    }
+    return { pushed: false, note: '' };
+  }
+
   // =========================================================================
   // P4 + P5: Tracking Polling, SLA Delay Guard & Auto Purchase Confirmation
   // =========================================================================
@@ -831,14 +930,31 @@ export class AutopilotService {
 
     for (const order of orders) {
       if (order.status === 'AWAITING_EMONEY' || order.status === 'PAID') {
-        const res = await this.dispatchOrderToSupplier(order.id);
-        if (res.order.status === 'SUPPLIER_ORDERED') {
-          dispatchedRetried += 1;
+        try {
+          const res = await this.dispatchOrderToSupplier(order.id);
+          if (res.order.status === 'SUPPLIER_ORDERED') {
+            dispatchedRetried += 1;
+            await this.acknowledgeMarketplaceOrderIfNeeded(res.order);
+          }
+        } catch (err) {
+          const latest = this.db.getOrderById(order.id) ?? order;
+          latest.notes = `공급사 발주 재시도 대기 (${err instanceof Error ? err.message : String(err)})`;
+          latest.updatedAt = new Date().toISOString();
+          this.db.saveOrder(latest);
         }
         continue;
       }
 
+      if (order.status === 'SUPPLIER_ORDERED' && !order.marketplaceAcknowledgedAt) {
+        await this.acknowledgeMarketplaceOrderIfNeeded(order);
+      }
+
       if ((order.status === 'SUPPLIER_ORDERED' || order.status === 'SHIPPED') && order.supplierOrderNo) {
+        // Retry marketplace tracking push if previously failed while already SHIPPED
+        if (order.status === 'SHIPPED' && order.trackingNumber && !order.marketplaceTrackingPushedAt) {
+          await this.pushMarketplaceTrackingIfNeeded(order);
+        }
+
         let track;
         try {
           track = await this.domeggook.pollOrderTracking(creds, order.supplierOrderNo, true);
@@ -853,59 +969,15 @@ export class AutopilotService {
           order.trackingNumber = track.trackingNumber;
           order.shippedAt = now;
           order.updatedAt = now;
-
-          let pushNote = '';
-          if (
-            !order.marketplaceTrackingPushedAt &&
-            order.salesChannel === 'COUPANG_WING' &&
-            order.externalShipmentId &&
-            order.externalChannelOrderNo &&
-            order.externalVendorItemIds &&
-            order.externalVendorItemIds.length > 0
-          ) {
-            const pushRes = await this.channels
-              .pushCoupangTracking(this.getCoupangCredentials(), {
-                shipmentBoxId: order.externalShipmentId,
-                orderId: order.externalChannelOrderNo,
-                vendorItemIds: order.externalVendorItemIds,
-                courierName: track.courierName,
-                trackingNumber: track.trackingNumber,
-              })
-              .catch((err) => ({ ok: false, message: err instanceof Error ? err.message : String(err) }));
-            if (pushRes.ok) {
-              order.marketplaceTrackingPushedAt = now;
-              pushNote = ` (${pushRes.message})`;
-            } else {
-              pushNote = ` (쿠팡 송장 역전송 대기: ${pushRes.message})`;
-            }
-          } else if (
-            !order.marketplaceTrackingPushedAt &&
-            order.salesChannel === 'NAVER_SMARTSTORE' &&
-            order.externalProductOrderIds &&
-            order.externalProductOrderIds.length > 0
-          ) {
-            const pushRes = await this.channels
-              .pushNaverTracking(this.getNaverCredentials(), {
-                productOrderIds: order.externalProductOrderIds,
-                courierName: track.courierName,
-                trackingNumber: track.trackingNumber,
-              })
-              .catch((err) => ({ ok: false, message: err instanceof Error ? err.message : String(err) }));
-            if (pushRes.ok) {
-              order.marketplaceTrackingPushedAt = now;
-              pushNote = ` (${pushRes.message})`;
-            } else {
-              pushNote = ` (네이버 송장 역전송 대기: ${pushRes.message})`;
-            }
-          }
-
           this.db.saveOrder(order);
+
+          const pushRes = await this.pushMarketplaceTrackingIfNeeded(order);
           shippedCount += 1;
           this.emitEvent(
             'P4_TRACKING_SYNC',
             'SUCCESS',
             `[송장 자동 수집·전송] ${order.orderNumber}`,
-            `${track.courierName} ${track.trackingNumber} 확보 완료. 고객 및 판매 채널에 송장을 자동 반영했습니다.${pushNote}`,
+            `${track.courierName} ${track.trackingNumber} 확보 완료. 고객 및 판매 채널에 송장을 자동 반영했습니다.${pushRes.note}`,
             'ORDER',
             order.id,
           );
@@ -916,6 +988,9 @@ export class AutopilotService {
           order.deliveredAt = now;
           order.updatedAt = now;
           this.db.saveOrder(order);
+          if (order.trackingNumber && !order.marketplaceTrackingPushedAt) {
+            await this.pushMarketplaceTrackingIfNeeded(order);
+          }
           deliveredCount += 1;
           this.emitEvent(
             'P4_TRACKING_SYNC',
@@ -1210,21 +1285,30 @@ export class AutopilotService {
     externalProductId?: string;
     sellerSkuCode?: string;
     productName?: string;
+    optionLabel?: string;
   }): { product: StoreProduct; optionCode: string } | null {
     const allProducts = this.db.listProducts();
     const extId = (params.externalProductId ?? '').trim();
     const sku = (params.sellerSkuCode ?? '').trim();
     const name = (params.productName ?? '').trim().toLowerCase();
+    const optLabel = (params.optionLabel ?? '').trim().toLowerCase();
 
     const findOpt = (p: StoreProduct): string => {
       if (sku) {
-        const byOpt = p.options.find(
-          (o) =>
-            sku.endsWith(`-${o.optionCode}`) ||
-            sku === o.optionCode ||
-            sku.includes(o.optionCode),
+        const byExactSuffix = p.options.find(
+          (o) => sku === o.optionCode || sku.endsWith(`-${o.optionCode}`),
         );
-        if (byOpt) return byOpt.optionCode;
+        if (byExactSuffix) return byExactSuffix.optionCode;
+      }
+      if (optLabel) {
+        const sortedByNameLen = [...p.options].sort(
+          (a, b) => b.optionName.length - a.optionName.length,
+        );
+        const byOptionName = sortedByNameLen.find((o) => {
+          const clean = o.optionName.trim().toLowerCase();
+          return clean.length > 0 && optLabel.includes(clean);
+        });
+        if (byOptionName) return byOptionName.optionCode;
       }
       return p.options[0]?.optionCode ?? 'STD';
     };
@@ -1340,6 +1424,7 @@ export class AutopilotService {
           externalProductId: item.sellerProductId,
           sellerSkuCode: item.externalVendorSkuCode,
           productName: item.sellerProductName,
+          optionLabel: item.vendorItemName,
         });
         if (hit) {
           matchedLines.push({
@@ -1385,12 +1470,8 @@ export class AutopilotService {
 
       if (created.status === 'SUPPLIER_ORDERED') {
         cpStats.dispatchedCount += 1;
-        const ack = await this.channels
-          .acknowledgeCoupangOrders(wingCreds, [sheet.shipmentBoxId])
-          .catch(() => ({ ok: false, message: '발주확인 호출 실패' }));
-        if (ack.ok) {
-          created.marketplaceAcknowledgedAt = new Date().toISOString();
-          this.db.saveOrder(created);
+        const ack = await this.acknowledgeMarketplaceOrderIfNeeded(created);
+        if (ack.acknowledged) {
           cpStats.acknowledgedCount += 1;
         }
       }
@@ -1423,8 +1504,9 @@ export class AutopilotService {
         const hit = this.matchCatalogProductForExternalOrder({
           channel: 'NAVER_SMARTSTORE',
           externalProductId: po.originProductNo || po.productId,
-          sellerSkuCode: po.sellerProductCode,
+          sellerSkuCode: po.optionManageCode || po.sellerProductCode,
           productName: po.productName,
+          optionLabel: po.productOption,
         });
         if (hit) {
           matchedLines.push({
@@ -1470,12 +1552,8 @@ export class AutopilotService {
 
       if (created.status === 'SUPPLIER_ORDERED') {
         nvStats.dispatchedCount += 1;
-        const conf = await this.channels
-          .confirmNaverOrders(naverCreds, poIds)
-          .catch(() => ({ ok: false, confirmedIds: [] as string[] }));
-        if (conf.ok) {
-          created.marketplaceAcknowledgedAt = new Date().toISOString();
-          this.db.saveOrder(created);
+        const conf = await this.acknowledgeMarketplaceOrderIfNeeded(created);
+        if (conf.acknowledged) {
           nvStats.acknowledgedCount += 1;
         }
       }

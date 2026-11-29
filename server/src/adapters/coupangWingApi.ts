@@ -84,6 +84,7 @@ export interface CoupangOrdersheetItem {
   vendorItemId: string;
   sellerProductId: string;
   sellerProductName: string;
+  vendorItemName?: string;
   externalVendorSkuCode: string;
   shippingCount: number;
   salesPriceKrw: number;
@@ -495,6 +496,7 @@ export async function fetchCoupangOrdersheets(
           vendorItemId: String(it.vendorItemId ?? ''),
           sellerProductId: String(it.sellerProductId ?? ''),
           sellerProductName: String(it.sellerProductName ?? it.vendorItemName ?? '').trim(),
+          vendorItemName: String(it.vendorItemName ?? '').trim(),
           externalVendorSkuCode: String(it.externalVendorSkuCode ?? '').trim(),
           shippingCount: Math.max(1, Number(it.shippingCount ?? 1) || 1),
           salesPriceKrw: Number(sp.units ?? it.salesPrice ?? 0) || 0,
