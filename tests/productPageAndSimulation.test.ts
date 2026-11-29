@@ -249,7 +249,10 @@ describe('Zero-Wholesale Buyer Copy, Premium Product Page + Video Builder & Real
         .send({ limit: 3, initialStatus: 'REVIEW_QUEUE' })
         .expect(200);
 
-      const productsRes = await request(runtime.app).get('/api/admin/products').expect(200);
+      const productsRes = await request(runtime.app)
+        .get('/api/admin/products')
+        .set('x-admin-key', 'test-key')
+        .expect(200);
       const firstProduct = productsRes.body.products[0] as StoreProduct;
       expect(firstProduct).toBeDefined();
 

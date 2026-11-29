@@ -5,6 +5,8 @@ import {
   HIGH_CERT_RISK_KEYWORDS,
   HIGH_FRAGILITY_KEYWORDS,
   HIGH_SIZE_RETURN_KEYWORDS,
+  IMPORTED_FOOD_CONTACT_KEYWORDS,
+  KC_EMC_RISK_KEYWORDS,
   NAVER_LEAF_CATEGORY_IDS,
   getChannelCommissionRate,
 } from '../constants.js';
@@ -64,11 +66,19 @@ export function analyzeMerchandisingProfile(params: {
     sweetSpotBonus += 3;
   }
 
-  // 2. Fragility, Size-fit, and Uncertified High-Risk Detection
+  // 2. Fragility, Size-fit, Imported Food-Contact MFDS, KC EMC, and Uncertified High-Risk Detection
   const fragileHit = HIGH_FRAGILITY_KEYWORDS.find((kw) => combined.includes(kw));
   const sizeHit = HIGH_SIZE_RETURN_KEYWORDS.find((kw) => combined.includes(kw));
   const certRiskHit = !item.kcCertNumber
     ? HIGH_CERT_RISK_KEYWORDS.find((kw) => combined.includes(kw))
+    : undefined;
+  const isDomesticOrigin = /대한민국|한국|국산|국내산/.test(String(item.originCountry ?? ''));
+  const titleAndKeywordsLower = `${item.title} ${item.keywords.join(' ')}`.toLowerCase();
+  const foodContactRiskHit = !isDomesticOrigin
+    ? IMPORTED_FOOD_CONTACT_KEYWORDS.find((kw) => titleAndKeywordsLower.includes(kw))
+    : undefined;
+  const emcRiskHit = !item.kcCertNumber
+    ? KC_EMC_RISK_KEYWORDS.find((kw) => titleAndKeywordsLower.includes(kw))
     : undefined;
 
   if (fragileHit) {
@@ -82,6 +92,18 @@ export function analyzeMerchandisingProfile(params: {
   if (certRiskHit) {
     risks.push(`인증 확인 필요 품목("${certRiskHit}")으로 KC·생활화학·전파법 서류 재확인이 필수다`);
     riskPenalty += 9;
+  }
+  if (foodContactRiskHit) {
+    risks.push(
+      `수입산 식품접촉용기("${foodContactRiskHit}")로 식약처 수입신고필증 및 한글표시사항 확인이 필요하다`,
+    );
+    riskPenalty += 8;
+  }
+  if (emcRiskHit) {
+    risks.push(
+      `전자파·전원 부품 의심 품목("${emcRiskHit}")으로 KC 전자파 적합등록 여부 확인이 필요하다`,
+    );
+    riskPenalty += 7;
   }
 
   // 3. Option complexity & price delta guard (11st / Coupang >50% option delta rule)
@@ -119,12 +141,12 @@ export function analyzeMerchandisingProfile(params: {
     risks.push(`등록 가능 채널 제한(${syncedChannelCount}/7)`);
     riskPenalty += 4;
   }
-  if (!fragileHit && !sizeHit && !certRiskHit) {
+  if (!fragileHit && !sizeHit && !certRiskHit && !foodContactRiskHit && !emcRiskHit) {
     strengths.push('비파손·비사이즈 저반품 안전군');
   }
 
   const returnRiskLevel: MerchandisingProfile['returnRiskLevel'] =
-    fragileHit || sizeHit || certRiskHit || item.supplierReturnRate > 0.08
+    fragileHit || sizeHit || certRiskHit || foodContactRiskHit || emcRiskHit || item.supplierReturnRate > 0.08
       ? 'HIGH'
       : risks.length > 0 || item.supplierReturnRate > 0.04
         ? 'MEDIUM'

@@ -21,7 +21,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { ApiError, apiRequest } from '../../lib/apiClient';
-import { formatPercent } from '../../lib/formatters';
+import { formatDateTime, formatPercent } from '../../lib/formatters';
 
 interface ApiHealthEntry {
   ok: boolean;
@@ -110,6 +110,7 @@ export function ManualsAndAdaptationTab({
   const [killKeyword, setKillKeyword] = useState('');
   const [savingApi, setSavingApi] = useState(false);
   const [testingApi, setTestingApi] = useState(false);
+  const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
   const [diagnostics, setDiagnostics] = useState<IntegrationsDiagnosticState>({
     domeggook: null,
     coupang: null,
@@ -213,6 +214,7 @@ export function ManualsAndAdaptationTab({
         naver: res.naverHealth ?? null,
         extended: res.extendedHealth ?? null,
       });
+      setLastCheckedAt(new Date().toISOString());
       if (!silent) {
         const allResults = [
           res.health?.ok,
@@ -386,6 +388,7 @@ export function ManualsAndAdaptationTab({
         naver: res.naverHealth ?? null,
         extended: res.extendedHealth ?? null,
       });
+      setLastCheckedAt(new Date().toISOString());
       setApiForm((prev) => ({
         ...prev,
         apiKey: '',
@@ -595,11 +598,16 @@ export function ManualsAndAdaptationTab({
             <div className="flex items-center gap-2">
               <KeyRound className="h-4 w-4 text-[#0F4C3A]" />
               <h3 className="text-sm font-extrabold text-slate-900">
-                5대 도매소싱처 · 7대 판매채널 통합 API 등록 및 실시간 점검 센터
+                5대 도매소싱처 · 외부 6대 마켓 통합 API 등록 및 실시간 점검 센터
               </h3>
             </div>
             <p className="mt-1 text-xs text-slate-500">
-              모든 도매처와 판매 마켓의 API 키·계정·출고지 코드를 웹에서 직접 등록하고 실시간 연결 상태를 검증합니다. 미등록 사이트는 절대 연동중으로 표시하지 않습니다.
+              모든 도매처와 외부 판매 마켓의 API 키·계정·출고지 코드를 웹에서 직접 등록하고 실시간 연결 상태를 검증합니다.
+              {lastCheckedAt && (
+                <span className="ml-2 font-semibold text-[#0F4C3A] tabular-nums">
+                  최근 점검 {formatDateTime(lastCheckedAt)}
+                </span>
+              )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -610,7 +618,7 @@ export function ManualsAndAdaptationTab({
               className="btn-press inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${testingApi ? 'animate-spin' : ''}`} />
-              {testingApi ? '전체 연결 점검 중...' : '전체 11개 외부 API 실시간 점검'}
+              {testingApi ? '전체 연결 점검 중...' : '전체 11개 연결 점검'}
             </button>
             <button
               type="submit"
@@ -622,169 +630,174 @@ export function ManualsAndAdaptationTab({
           </div>
         </div>
 
-        {/* Live 11-Platform Honest Status Overview Grid */}
-        <div className="space-y-3 text-xs">
-          <div className="text-[11px] font-extrabold text-slate-600">
-            실시간 연결 진단 요약 (도매처 5곳 · 외부 판매채널 6곳 · 자사몰 기본 연동)
-          </div>
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-            {[
-              {
-                title: '도매꾹·도매매',
-                group: '도매처',
-                configured: config.apiKeyConfigured,
-                ok: diagnostics.domeggook ? diagnostics.domeggook.ok : config.apiKeyConfigured,
-                partial: config.apiKeyConfigured && !config.domeggookPrivateApiApproved,
-                message:
-                  diagnostics.domeggook?.message ||
-                  (config.apiKeyConfigured
-                    ? config.domeggookPrivateApiApproved
-                      ? 'Open + Private API 실연동 완료'
-                      : 'Open API 실연동 완료 (Private 발주·이머니 승인대기)'
-                    : 'Open API 키 미등록'),
-              },
-              {
-                title: '오너클랜',
-                group: '도매처',
-                configured: Boolean(config.ownerclanTokenConfigured && config.ownerclanEnabled),
-                ok: Boolean(diagnostics.extended?.suppliers.OWNERCLAN.ok),
-                partial: diagnostics.extended?.suppliers.OWNERCLAN.state === 'PARTIAL_APPROVAL_PENDING',
-                message:
-                  diagnostics.extended?.suppliers.OWNERCLAN.message ||
-                  (config.ownerclanTokenConfigured ? 'GraphQL 토큰/계정 등록됨 (점검 필요)' : 'API 토큰·계정 미등록'),
-              },
-              {
-                title: '온채널',
-                group: '도매처',
-                configured: Boolean(config.onchannelApiKeyConfigured && config.onchannelEnabled),
-                ok: Boolean(diagnostics.extended?.suppliers.ONCHANNEL.ok),
-                partial: false,
-                message:
-                  diagnostics.extended?.suppliers.ONCHANNEL.message ||
-                  (config.onchannelApiKeyConfigured ? 'API 키 등록됨 (파트너 IP 승인 확인)' : 'API 키 미등록'),
-              },
-              {
-                title: '도매토피아',
-                group: '도매처',
-                configured: Boolean(config.dometopiaApiKeyConfigured && config.dometopiaEnabled),
-                ok: Boolean(diagnostics.extended?.suppliers.DOMETOPIA.ok),
-                partial: false,
-                message:
-                  diagnostics.extended?.suppliers.DOMETOPIA.message ||
-                  (config.dometopiaApiKeyConfigured ? 'API 키 등록됨 (파트너 IP 승인 확인)' : 'API 키 미등록'),
-              },
-              {
-                title: '젠트레이드',
-                group: '도매처',
-                configured: Boolean(config.zentradeApiKeyConfigured && config.zentradeEnabled),
-                ok: Boolean(diagnostics.extended?.suppliers.ZENTRADE.ok),
-                partial: false,
-                message:
-                  diagnostics.extended?.suppliers.ZENTRADE.message ||
-                  (config.zentradeApiKeyConfigured ? 'API 키 등록됨 (파트너 IP 승인 확인)' : 'API 키 미등록'),
-              },
-              {
-                title: '쿠팡 윙 (WING)',
-                group: '판매채널',
-                configured: Boolean(config.coupangWingEnabled && config.coupangAccessKeyConfigured),
-                ok: diagnostics.coupang
-                  ? diagnostics.coupang.ok
-                  : Boolean(config.coupangWingEnabled && config.coupangAccessKeyConfigured),
-                partial: false,
-                message:
-                  diagnostics.coupang?.message ||
-                  (config.coupangAccessKeyConfigured
-                    ? `Vendor ${config.coupangVendorId || '-'} 키 등록됨`
-                    : 'Access/Secret Key 미등록'),
-              },
-              {
-                title: '네이버 스마트스토어',
-                group: '판매채널',
-                configured: Boolean(config.naverSmartStoreEnabled && config.naverClientIdConfigured),
-                ok: diagnostics.naver
-                  ? diagnostics.naver.ok
-                  : Boolean(config.naverSmartStoreEnabled && config.naverClientIdConfigured),
-                partial: false,
-                message:
-                  diagnostics.naver?.message ||
-                  (config.naverClientIdConfigured ? 'Client ID/Secret 등록됨' : '커머스 API 키 미등록'),
-              },
-              {
-                title: '11번가',
-                group: '판매채널',
-                configured: Boolean(config.elevenStEnabled && config.elevenStApiKeyConfigured),
-                ok: Boolean(diagnostics.extended?.channels.ELEVEN_ST.ok),
-                partial: false,
-                message:
-                  diagnostics.extended?.channels.ELEVEN_ST.message ||
-                  (config.elevenStApiKeyConfigured ? 'Open API 키 등록됨 (점검 필요)' : 'Open API 키 미등록'),
-              },
-              {
-                title: 'G마켓·옥션 (ESM+)',
-                group: '판매채널',
-                configured: Boolean(config.gmarketAuctionEnabled && config.esmApiKeyConfigured),
-                ok: Boolean(diagnostics.extended?.channels.GMARKET_AUCTION.ok),
-                partial: false,
-                message:
-                  diagnostics.extended?.channels.GMARKET_AUCTION.message ||
-                  (config.esmApiKeyConfigured ? 'ESM+ 2.0 키 등록됨 (점검 필요)' : 'ESM+ API 키 미등록'),
-              },
-              {
-                title: '카카오톡 쇼핑하기',
-                group: '판매채널',
-                configured: Boolean(config.kakaoTalkStoreEnabled && config.kakaoApiKeyConfigured),
-                ok: Boolean(diagnostics.extended?.channels.KAKAO_TALKSTORE.ok),
-                partial: false,
-                message:
-                  diagnostics.extended?.channels.KAKAO_TALKSTORE.message ||
-                  (config.kakaoApiKeyConfigured ? '톡스토어 키 등록됨 (점검 필요)' : '톡스토어 API 키 미등록'),
-              },
-              {
-                title: '롯데온 (LotteON)',
-                group: '판매채널',
-                configured: Boolean(config.lotteOnEnabled && config.lotteOnApiKeyConfigured),
-                ok: Boolean(diagnostics.extended?.channels.LOTTE_ON.ok),
-                partial: false,
-                message:
-                  diagnostics.extended?.channels.LOTTE_ON.message ||
-                  (config.lotteOnApiKeyConfigured ? '롯데온 키 등록됨 (점검 필요)' : '롯데온 API 키 미등록'),
-              },
-            ].map((card) => {
-              const badge = card.ok
-                ? card.partial
-                  ? { label: '조회연동 · 승인대기', cls: 'bg-amber-100 text-amber-900' }
-                  : { label: 'LIVE 정상', cls: 'bg-emerald-100 text-emerald-800' }
-                : card.configured
-                  ? { label: '키등록 · 점검필요', cls: 'bg-sky-100 text-sky-900' }
-                  : { label: '미연동', cls: 'bg-slate-200 text-slate-600' };
-              return (
-                <div
-                  key={card.title}
-                  className={`rounded-xl border p-3 ${
-                    card.ok
-                      ? 'border-emerald-200/80 bg-emerald-50/30'
-                      : card.configured
-                        ? 'border-sky-200 bg-sky-50/30'
-                        : 'border-slate-200 bg-slate-50/60'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <span className="mr-1.5 rounded bg-slate-200/80 px-1.5 py-0.5 text-[9px] font-bold text-slate-600">
-                        {card.group}
-                      </span>
-                      <span className="font-extrabold text-slate-900">{card.title}</span>
-                    </div>
-                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold whitespace-nowrap ${badge.cls}`}>
-                      {badge.label}
-                    </span>
-                  </div>
-                  <p className="mt-1.5 text-[11px] leading-snug text-slate-600">{card.message}</p>
+        {/* Live 11-Platform Symmetrical Status Overview (5 Suppliers + 6 External Marketplaces) */}
+        {(() => {
+          const supplierCards = [
+            {
+              title: '도매꾹·도매매',
+              configured: config.apiKeyConfigured,
+              ok: diagnostics.domeggook ? diagnostics.domeggook.ok : config.apiKeyConfigured,
+              partial: config.apiKeyConfigured && !config.domeggookPrivateApiApproved,
+              message:
+                diagnostics.domeggook?.message ||
+                (config.apiKeyConfigured
+                  ? config.domeggookPrivateApiApproved
+                    ? 'Open + Private API 실연동 완료'
+                    : 'Open API 실연동 완료 (Private 발주·이머니 승인대기)'
+                  : 'Open API 키 미등록'),
+            },
+            {
+              title: '오너클랜',
+              configured: Boolean(config.ownerclanTokenConfigured && config.ownerclanEnabled),
+              ok: Boolean(diagnostics.extended?.suppliers.OWNERCLAN.ok),
+              partial: diagnostics.extended?.suppliers.OWNERCLAN.state === 'PARTIAL_APPROVAL_PENDING',
+              message:
+                diagnostics.extended?.suppliers.OWNERCLAN.message ||
+                (config.ownerclanTokenConfigured ? 'GraphQL 토큰/계정 등록됨 (점검 필요)' : 'API 토큰·계정 미등록'),
+            },
+            {
+              title: '온채널',
+              configured: Boolean(config.onchannelApiKeyConfigured && config.onchannelEnabled),
+              ok: Boolean(diagnostics.extended?.suppliers.ONCHANNEL.ok),
+              partial: false,
+              message:
+                diagnostics.extended?.suppliers.ONCHANNEL.message ||
+                (config.onchannelApiKeyConfigured ? 'API 키 등록됨 (파트너 IP 승인 확인)' : 'API 키 미등록'),
+            },
+            {
+              title: '도매토피아',
+              configured: Boolean(config.dometopiaApiKeyConfigured && config.dometopiaEnabled),
+              ok: Boolean(diagnostics.extended?.suppliers.DOMETOPIA.ok),
+              partial: false,
+              message:
+                diagnostics.extended?.suppliers.DOMETOPIA.message ||
+                (config.dometopiaApiKeyConfigured ? 'API 키 등록됨 (파트너 IP 승인 확인)' : 'API 키 미등록'),
+            },
+            {
+              title: '젠트레이드',
+              configured: Boolean(config.zentradeApiKeyConfigured && config.zentradeEnabled),
+              ok: Boolean(diagnostics.extended?.suppliers.ZENTRADE.ok),
+              partial: false,
+              message:
+                diagnostics.extended?.suppliers.ZENTRADE.message ||
+                (config.zentradeApiKeyConfigured ? 'API 키 등록됨 (파트너 IP 승인 확인)' : 'API 키 미등록'),
+            },
+          ];
+
+          const channelCards = [
+            {
+              title: '쿠팡 윙 (WING)',
+              configured: Boolean(config.coupangWingEnabled && config.coupangAccessKeyConfigured),
+              ok: diagnostics.coupang
+                ? diagnostics.coupang.ok
+                : Boolean(config.coupangWingEnabled && config.coupangAccessKeyConfigured),
+              partial: false,
+              message:
+                diagnostics.coupang?.message ||
+                (config.coupangAccessKeyConfigured
+                  ? `Vendor ${config.coupangVendorId || '-'} 키 등록됨`
+                  : 'Access/Secret Key 미등록'),
+            },
+            {
+              title: '네이버 스마트스토어',
+              configured: Boolean(config.naverSmartStoreEnabled && config.naverClientIdConfigured),
+              ok: diagnostics.naver
+                ? diagnostics.naver.ok
+                : Boolean(config.naverSmartStoreEnabled && config.naverClientIdConfigured),
+              partial: false,
+              message:
+                diagnostics.naver?.message ||
+                (config.naverClientIdConfigured ? 'Client ID/Secret 등록됨' : '커머스 API 키 미등록'),
+            },
+            {
+              title: '11번가',
+              configured: Boolean(config.elevenStEnabled && config.elevenStApiKeyConfigured),
+              ok: Boolean(diagnostics.extended?.channels.ELEVEN_ST.ok),
+              partial: false,
+              message:
+                diagnostics.extended?.channels.ELEVEN_ST.message ||
+                (config.elevenStApiKeyConfigured ? 'Open API 키 등록됨 (점검 필요)' : 'Open API 키 미등록'),
+            },
+            {
+              title: 'G마켓·옥션 (ESM+)',
+              configured: Boolean(config.gmarketAuctionEnabled && config.esmApiKeyConfigured),
+              ok: Boolean(diagnostics.extended?.channels.GMARKET_AUCTION.ok),
+              partial: false,
+              message:
+                diagnostics.extended?.channels.GMARKET_AUCTION.message ||
+                (config.esmApiKeyConfigured ? 'ESM+ 2.0 키 등록됨 (점검 필요)' : 'ESM+ API 키 미등록'),
+            },
+            {
+              title: '카카오톡 쇼핑하기',
+              configured: Boolean(config.kakaoTalkStoreEnabled && config.kakaoApiKeyConfigured),
+              ok: Boolean(diagnostics.extended?.channels.KAKAO_TALKSTORE.ok),
+              partial: false,
+              message:
+                diagnostics.extended?.channels.KAKAO_TALKSTORE.message ||
+                (config.kakaoApiKeyConfigured ? '톡스토어 키 등록됨 (점검 필요)' : '톡스토어 API 키 미등록'),
+            },
+            {
+              title: '롯데온 (LotteON)',
+              configured: Boolean(config.lotteOnEnabled && config.lotteOnApiKeyConfigured),
+              ok: Boolean(diagnostics.extended?.channels.LOTTE_ON.ok),
+              partial: false,
+              message:
+                diagnostics.extended?.channels.LOTTE_ON.message ||
+                (config.lotteOnApiKeyConfigured ? '롯데온 키 등록됨 (점검 필요)' : '롯데온 API 키 미등록'),
+            },
+          ];
+
+          const renderCard = (card: (typeof supplierCards)[number]) => {
+            const badge = card.ok
+              ? card.partial
+                ? { label: '조회연동 · 승인대기', cls: 'bg-amber-100 text-amber-900' }
+                : { label: 'LIVE 정상', cls: 'bg-emerald-100 text-emerald-800' }
+              : card.configured
+                ? { label: '키등록 · 점검필요', cls: 'bg-sky-100 text-sky-900' }
+                : { label: '미연동', cls: 'bg-slate-200 text-slate-600' };
+            return (
+              <div
+                key={card.title}
+                className={`rounded-xl border p-3 ${
+                  card.ok
+                    ? 'border-emerald-200/80 bg-emerald-50/30'
+                    : card.configured
+                      ? 'border-sky-200 bg-sky-50/30'
+                      : 'border-slate-200 bg-slate-50/60'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-extrabold text-slate-900">{card.title}</span>
+                  <span className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold whitespace-nowrap ${badge.cls}`}>
+                    {badge.label}
+                  </span>
                 </div>
-              );
-            })}
-          </div>
-        </div>
+                <p className="mt-1.5 text-[11px] leading-snug text-slate-600">{card.message}</p>
+              </div>
+            );
+          };
+
+          return (
+            <div className="space-y-4 text-xs">
+              <div>
+                <div className="mb-2 text-[11px] font-extrabold text-slate-600">
+                  도매 소싱처 5곳 (실연동 {supplierCards.filter((c) => c.ok).length}/5)
+                </div>
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+                  {supplierCards.map(renderCard)}
+                </div>
+              </div>
+              <div>
+                <div className="mb-2 text-[11px] font-extrabold text-slate-600">
+                  외부 판매 마켓 6곳 (실연동 {channelCards.filter((c) => c.ok).length}/6)
+                </div>
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {channelCards.map(renderCard)}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Section 1: Global Runtime & Autopilot */}
         <div className="rounded-xl border border-slate-200 p-4 space-y-3">
@@ -795,7 +808,7 @@ export function ManualsAndAdaptationTab({
               <select
                 value={apiForm.mode}
                 onChange={(e) => setApiForm({ ...apiForm, mode: e.target.value as 'SANDBOX' | 'LIVE' })}
-                className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
+                className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-0 text-xs leading-normal"
               >
                 <option value="LIVE">LIVE (실제 도매·오픈마켓 API)</option>
                 <option value="SANDBOX">SANDBOX (내장 실전 시뮬레이터)</option>
@@ -806,7 +819,7 @@ export function ManualsAndAdaptationTab({
               <select
                 value={apiForm.market}
                 onChange={(e) => setApiForm({ ...apiForm, market: e.target.value as 'supply' | 'dome' })}
-                className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
+                className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-0 text-xs leading-normal"
               >
                 <option value="supply">도매매 (위탁 낱개배송 전용)</option>
                 <option value="dome">도매꾹 (대량 도매)</option>

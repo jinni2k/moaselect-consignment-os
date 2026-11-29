@@ -14,7 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { buildApiUrl, getAdminAuthHeaders } from '../../lib/apiClient';
-import { formatKrw, formatPercent } from '../../lib/formatters';
+import { formatKrw, formatPercent, PRODUCT_STATUS_LABELS } from '../../lib/formatters';
 
 interface Props {
   products: StoreProduct[];
@@ -24,7 +24,7 @@ interface Props {
 const CHANNEL_OPTIONS: Array<{ value: SalesChannel; label: string }> = [
   { value: 'COUPANG_WING', label: '쿠팡 윙 (Coupang Wing)' },
   { value: 'NAVER_SMARTSTORE', label: '네이버 스마트스토어' },
-  { value: 'OWN_MALL', label: '자사몰 (Own Mall)' },
+  { value: 'OWN_MALL', label: '내부 마진 기준가 (참고)' },
 ];
 
 export function LiveOrderSimulatorPanel({ products, onNotify }: Props) {
@@ -192,13 +192,17 @@ export function LiveOrderSimulatorPanel({ products, onNotify }: Props) {
               setSelectedOptionCode('');
             }}
             disabled={running}
-            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900"
+            className="h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-0 text-xs font-semibold leading-normal text-slate-900"
           >
-            {products.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.catalogCode} · {p.title.slice(0, 28)} ({p.status === 'REVIEW_QUEUE' ? '비공개' : p.status})
-              </option>
-            ))}
+            {products.map((p) => {
+              const label = PRODUCT_STATUS_LABELS[p.status]?.label ?? p.status;
+              const shortTitle = p.title.length > 24 ? `${p.title.slice(0, 24)}…` : p.title;
+              return (
+                <option key={p.id} value={p.id}>
+                  {p.catalogCode} · {shortTitle} ({label})
+                </option>
+              );
+            })}
           </select>
         </div>
 

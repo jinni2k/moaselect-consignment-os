@@ -417,7 +417,7 @@ export function createApp(options?: {
 
   // =========================================================================
   // OPERATOR AUTONOMOUS CONTROL CENTER API (/api/admin/*)
-  // Read-only non-PII monitoring routes open immediately; mutations & PII/secrets require Admin Account or API key.
+  // Full private internal OS: all data & mutation endpoints require Admin Account or API key.
   // =========================================================================
   app.get('/api/admin/bootstrap-info', (_req, res) => {
     const account = db.getAdminAccount();
@@ -427,7 +427,7 @@ export function createApp(options?: {
       username: account?.username ?? null,
       defaultLocalHint:
         process.env.NODE_ENV === 'production'
-          ? '열람은 즉시 가능하며 수정·고객주문·API설정은 어드민 계정 로그인이 필요합니다.'
+          ? '본 사이트는 내부 전용 관제 OS입니다. 어드민 계정 로그인 후 전체 데이터를 조회·제어할 수 있습니다.'
           : '로컬 기본 키가 설정되어 있습니다.',
       localDemoKey: process.env.NODE_ENV === 'production' ? null : adminApiKey,
     });
@@ -623,7 +623,7 @@ export function createApp(options?: {
     res.json({ ok: true, username: mirrored.username });
   });
 
-  app.get('/api/admin/dashboard', async (req, res, next) => {
+  app.get('/api/admin/dashboard', requireAdmin, async (req, res, next) => {
     try {
       const auth = await resolveAdminAuth(req);
       const analytics = autopilot.getDashboardAnalytics();
@@ -644,7 +644,7 @@ export function createApp(options?: {
     }
   });
 
-  app.get('/api/admin/products', (req, res) => {
+  app.get('/api/admin/products', requireAdmin, (req, res) => {
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
     const category = typeof req.query.category === 'string' ? req.query.category : undefined;
     const search = typeof req.query.q === 'string' ? req.query.q : undefined;
@@ -679,7 +679,7 @@ export function createApp(options?: {
     res.json({ product });
   });
 
-  app.get('/api/admin/sourcing/audits', (_req, res) => {
+  app.get('/api/admin/sourcing/audits', requireAdmin, (_req, res) => {
     res.json({
       audits: db.listSourcingAudits(80),
       suppliers: autopilot.getSupplierDirectory(),
@@ -715,7 +715,7 @@ export function createApp(options?: {
     }
   });
 
-  app.get('/api/admin/market-radar/presets', (_req, res) => {
+  app.get('/api/admin/market-radar/presets', requireAdmin, (_req, res) => {
     res.json(autopilot.getMarketRadarPresets());
   });
 
@@ -747,7 +747,7 @@ export function createApp(options?: {
     }
   });
 
-  app.post('/api/admin/margin/simulate', (req, res) => {
+  app.post('/api/admin/margin/simulate', requireAdmin, (req, res) => {
     const parsed = marginSimulateSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
@@ -798,7 +798,7 @@ export function createApp(options?: {
     });
   });
 
-  app.get('/api/admin/policy', (_req, res) => {
+  app.get('/api/admin/policy', requireAdmin, (_req, res) => {
     res.json({ policy: db.getMarginPolicy() });
   });
 
@@ -881,7 +881,7 @@ export function createApp(options?: {
   // =========================================================================
   // EXECUTABLE SELLER MANUALS & CHANNEL COMPLIANCE CENTER
   // =========================================================================
-  app.get('/api/admin/manuals', (_req, res) => {
+  app.get('/api/admin/manuals', requireAdmin, (_req, res) => {
     const products = db.listProducts({ status: 'PUBLISHED' });
     const ruleStats = SELLER_MANUAL_RULES.map((rule) => {
       let checked = 0;
@@ -1032,7 +1032,7 @@ export function createApp(options?: {
   // =========================================================================
   // RESILIENT SCHEMA DRIFT & CHANNEL RULE HOT-PATCH API
   // =========================================================================
-  app.get('/api/admin/adaptation', (_req, res) => {
+  app.get('/api/admin/adaptation', requireAdmin, (_req, res) => {
     res.json({ adaptation: registry.getState() });
   });
 
@@ -1449,6 +1449,7 @@ export function createApp(options?: {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Stream-Mode', 'live');
     res.flushHeaders?.();
 
     const onEvent = (evt: unknown) => {

@@ -195,6 +195,7 @@ describe('Market-First Popular Product Radar & Reverse Sourcing Engine', () => {
 
       const presetsRes = await request(runtime.app)
         .get('/api/admin/market-radar/presets')
+        .set('x-admin-key', 'radar-test-key')
         .expect(200);
       expect(presetsRes.body.presets.length).toBeGreaterThanOrEqual(10);
 

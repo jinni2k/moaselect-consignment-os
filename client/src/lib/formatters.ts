@@ -35,7 +35,7 @@ export const ORDER_STATUS_LABELS: Record<string, { label: string; tone: string }
 };
 
 export const PRODUCT_STATUS_LABELS: Record<string, { label: string; tone: string }> = {
-  PUBLISHED: { label: '판매중', tone: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+  PUBLISHED: { label: '판매준비', tone: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
   REVIEW_QUEUE: { label: '검토대기', tone: 'bg-amber-50 text-amber-800 border-amber-200' },
   PAUSED_MARGIN_BREACH: { label: '마진방어 중지', tone: 'bg-rose-50 text-rose-800 border-rose-200' },
   OUT_OF_STOCK: { label: '실시간 품절차단', tone: 'bg-orange-50 text-orange-800 border-orange-200' },

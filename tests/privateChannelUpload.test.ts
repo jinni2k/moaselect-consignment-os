@@ -244,7 +244,10 @@ describe('Private Draft Marketplace Upload & Automated Marketplace Order Loop', 
       const storeRes = await request(runtime.app).get('/api/store/products').expect(200);
       expect(storeRes.body.products).toHaveLength(0);
 
-      const adminRes = await request(runtime.app).get('/api/admin/products').expect(200);
+      const adminRes = await request(runtime.app)
+        .get('/api/admin/products')
+        .set('x-admin-key', 'test-key')
+        .expect(200);
       expect(adminRes.body.products.length).toBeGreaterThan(0);
       expect(adminRes.body.products.every((p: StoreProduct) => p.status === 'REVIEW_QUEUE')).toBe(true);
 

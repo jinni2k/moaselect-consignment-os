@@ -259,12 +259,14 @@ describe('Truthfulness Audit & Full 5-Supplier / 7-Channel Registration Verifica
       expect(putRes.body.extendedHealth.channels.KAKAO_TALKSTORE.ok).toBe(false);
       expect(putRes.body.extendedHealth.channels.LOTTE_ON.ok).toBe(false);
 
-      // Viewer (unauthenticated) dashboard masks all new user/seller IDs cleanly
-      const viewerRes = await request(runtime.app).get('/api/admin/dashboard').expect(200);
-      expect(viewerRes.body.config.ownerclanUserId).toBe('');
-      expect(viewerRes.body.config.esmMasterId).toBe('');
-      expect(viewerRes.body.config.kakaoSellerId).toBe('');
-      expect(viewerRes.body.config.lotteOnSellerId).toBe('');
+      // Unauthenticated dashboard is strictly blocked (401 private gate)
+      await request(runtime.app).get('/api/admin/dashboard').expect(401);
+      const authedDash = await request(runtime.app)
+        .get('/api/admin/dashboard')
+        .set('x-admin-key', 'truth-key')
+        .expect(200);
+      expect(authedDash.body.config.ownerclanUserId).toBe('oc_seller_1');
+      expect(authedDash.body.config.esmMasterId).toBe('esm_master_1');
 
       // Extended payload builders produce valid non-selling drafts with zero wholesale leaks
       const jwt = buildEsmJwtToken({

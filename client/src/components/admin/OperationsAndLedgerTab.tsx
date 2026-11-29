@@ -6,7 +6,7 @@ import type {
   OrderRecord,
   StoreProduct,
 } from '@shared/types';
-import { Download, RefreshCw, Send } from 'lucide-react';
+import { ChevronDown, ChevronUp, Download, FlaskConical, RefreshCw, Send } from 'lucide-react';
 import { apiRequest, buildApiUrl, getAdminAuthHeaders } from '../../lib/apiClient';
 import {
   CLAIM_REASON_LABELS,
@@ -37,6 +37,7 @@ export function OperationsAndLedgerTab({
   onNotify,
 }: Props) {
   const [pollingOrders, setPollingOrders] = useState(false);
+  const [showSimulator, setShowSimulator] = useState(false);
 
   const handlePollMarketplaceOrders = async () => {
     setPollingOrders(true);
@@ -113,9 +114,7 @@ export function OperationsAndLedgerTab({
 
   return (
     <div className="space-y-6">
-      <LiveOrderSimulatorPanel products={products} onNotify={onNotify} />
-
-      {/* Orders Pipeline */}
+      {/* Real Orders Pipeline (Top Priority) */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-extrabold text-slate-900">
@@ -133,7 +132,7 @@ export function OperationsAndLedgerTab({
         </div>
         {orders.length === 0 ? (
           <p className="mt-3 text-xs text-slate-500">
-            아직 접수된 주문이 없습니다. 스토어프론트에서 주문을 생성하면 자동 발주와 송장 흐름이 실시간 표시됩니다.
+            아직 수집된 쿠팡·네이버 실주문이 없습니다. 상단 버튼으로 최근 24시간 신규 주문을 조회할 수 있습니다.
           </p>
         ) : (
           <div className="mt-3 overflow-x-auto">
@@ -339,32 +338,79 @@ export function OperationsAndLedgerTab({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 tabular-nums">
-              {ledger.map((e) => (
-                <tr key={e.id}>
-                  <td className="py-2 pr-3">
-                    <div className="font-bold text-slate-900">{e.orderNumber}</div>
-                    <div className="text-[10px] text-slate-400">{formatDateTime(e.createdAt)}</div>
-                  </td>
-                  <td className="px-3 py-2 text-[11px] font-semibold text-slate-700">{e.entryType}</td>
-                  <td className="px-3 py-2 text-right">{formatKrw(e.grossRevenueKrw)}</td>
-                  <td className="px-3 py-2 text-right">{formatKrw(e.supplyCostKrw)}</td>
-                  <td className="px-3 py-2 text-right">{formatKrw(e.pgFeeKrw + e.channelFeeKrw)}</td>
-                  <td className="px-3 py-2 text-right">{formatKrw(e.vatPayableKrw)}</td>
-                  <td
-                    className={`px-3 py-2 text-right font-extrabold ${
-                      e.netProfitKrw >= 0 ? 'text-[#0F4C3A]' : 'text-rose-700'
-                    }`}
-                  >
-                    {formatKrw(e.netProfitKrw)}
-                  </td>
-                  <td className="py-2 pl-4 text-[11px] text-slate-600">
-                    {e.taxInvoiceStatus} · {e.settled ? '정산확정' : '정산대기'}
+              {ledger.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="py-8 text-center text-xs text-slate-400">
+                    기록된 손익 원장 분개가 없습니다. 실주문 또는 예치금 변동이 발생하면 자동으로 기록됩니다.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                ledger.map((e) => (
+                  <tr key={e.id}>
+                    <td className="py-2 pr-3">
+                      <div className="font-bold text-slate-900">{e.orderNumber}</div>
+                      <div className="text-[10px] text-slate-400">{formatDateTime(e.createdAt)}</div>
+                    </td>
+                    <td className="px-3 py-2 text-[11px] font-semibold text-slate-700">{e.entryType}</td>
+                    <td className="px-3 py-2 text-right">{formatKrw(e.grossRevenueKrw)}</td>
+                    <td className="px-3 py-2 text-right">{formatKrw(e.supplyCostKrw)}</td>
+                    <td className="px-3 py-2 text-right">{formatKrw(e.pgFeeKrw + e.channelFeeKrw)}</td>
+                    <td className="px-3 py-2 text-right">{formatKrw(e.vatPayableKrw)}</td>
+                    <td
+                      className={`px-3 py-2 text-right font-extrabold ${
+                        e.netProfitKrw >= 0 ? 'text-[#0F4C3A]' : 'text-rose-700'
+                      }`}
+                    >
+                      {formatKrw(e.netProfitKrw)}
+                    </td>
+                    <td className="py-2 pl-4 text-[11px] text-slate-600">
+                      {e.taxInvoiceStatus} · {e.settled ? '정산확정' : '정산대기'}
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
+      </section>
+
+      {/* Collapsible 10-Stage Virtual Order Verification Simulator */}
+      <section className="rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <FlaskConical className="h-4 w-4 text-slate-600" />
+            <div>
+              <div className="text-xs font-extrabold text-slate-800">
+                10단계 가상 시뮬레이션 검증 도구 (운영 원장 미반영)
+              </div>
+              <div className="text-[11px] text-slate-500">
+                실주문 데이터를 오염시키지 않고 결제·자동발주·송장·부가세·품절 0원 환불 가드를 시험할 때만 펼쳐 사용합니다.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowSimulator((prev) => !prev)}
+            className="btn-press inline-flex h-9 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
+          >
+            {showSimulator ? (
+              <>
+                <ChevronUp className="h-3.5 w-3.5" />
+                시뮬레이터 접기
+              </>
+            ) : (
+              <>
+                <ChevronDown className="h-3.5 w-3.5" />
+                시뮬레이터 열기
+              </>
+            )}
+          </button>
+        </div>
+        {showSimulator && (
+          <div className="mt-4">
+            <LiveOrderSimulatorPanel products={products} onNotify={onNotify} />
+          </div>
+        )}
       </section>
     </div>
   );

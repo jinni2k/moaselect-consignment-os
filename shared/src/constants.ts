@@ -133,6 +133,27 @@ export const HIGH_CERT_RISK_KEYWORDS: readonly string[] = [
   '전기장판',
 ];
 
+export const IMPORTED_FOOD_CONTACT_KEYWORDS: readonly string[] = [
+  '텀블러',
+  '보온병',
+  '보냉병',
+  '머그컵',
+  '물병',
+  '도마',
+  '식기',
+  '도시락통',
+  '밀폐용기',
+];
+
+export const KC_EMC_RISK_KEYWORDS: readonly string[] = [
+  '쿨러',
+  'usb',
+  'led',
+  '전동',
+  '무선충전',
+  '블루투스',
+];
+
 export const SUPPLIER_DIRECTORY: readonly SupplierDirectoryEntry[] = [
   {
     source: 'DOMEGGOOK',
@@ -492,10 +513,16 @@ export const PROHIBITED_ADVERTISING_TERMS: readonly string[] = [
 export const PROTECTED_BRAND_TERMS: readonly string[] = [
   '삼성',
   'samsung',
+  '갤럭시',
+  'galaxy',
   '애플',
   'apple',
   '에어팟',
   '아이폰',
+  '맥북',
+  'macbook',
+  '아이패드',
+  'ipad',
   '나이키',
   'nike',
   '아디다스',

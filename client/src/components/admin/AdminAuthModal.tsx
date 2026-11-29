@@ -14,6 +14,7 @@ interface Props {
   mode: AuthModalMode;
   authStatus: AdminAuthStatus;
   reason?: string | null;
+  embedded?: boolean;
   onClose: () => void;
   onAuthenticated: (nextAuth: AdminAuthStatus, message: string) => void;
 }
@@ -23,6 +24,7 @@ export function AdminAuthModal({
   mode,
   authStatus,
   reason,
+  embedded = false,
   onClose,
   onAuthenticated,
 }: Props) {
@@ -150,32 +152,27 @@ export function AdminAuthModal({
         : '어드민 계정 로그인';
 
   const subtitle = showApiKeyMode
-    ? '서버 환경변수의 ADMIN_API_KEY로 즉시 수정 권한을 활성화합니다.'
+    ? '서버 환경변수의 ADMIN_API_KEY로 즉시 관제 권한을 활성화합니다.'
     : mode === 'SETUP'
-      ? '최초 1회 운영자 아이디와 비밀번호를 등록하면 수정·소싱·API 설정 권한이 보호되며 양대 서버에 자동 동기화됩니다.'
+      ? '최초 1회 운영자 아이디와 비밀번호를 등록하면 내부 관제 OS 접근과 API·발주 제어가 보호되며 양대 서버에 자동 동기화됩니다.'
       : mode === 'CHANGE_PASSWORD'
         ? '비밀번호를 변경하면 이전 세션은 즉시 만료되고 새 7일 세션으로 갱신됩니다.'
-        : '열람은 로그인 없이 가능하며 상품 수정, 소싱 실행, 고객 주문, API 키 관리는 어드민 로그인 후 이용합니다.';
+        : '본 시스템은 내부 전용 자동화 관제 OS입니다. 운영자 계정으로 로그인해야 카탈로그, 마진, 주문, API 현황을 열람·제어할 수 있습니다.';
 
-  return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
-    >
-      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-2 text-slate-900">
-            {mode === 'SETUP' && !showApiKeyMode ? (
-              <UserPlus className="h-5 w-5 text-[#0F4C3A]" />
-            ) : showApiKeyMode ? (
-              <KeyRound className="h-5 w-5 text-[#0F4C3A]" />
-            ) : (
-              <Lock className="h-5 w-5 text-[#0F4C3A]" />
-            )}
-            <h2 className="text-base font-extrabold">{title}</h2>
-          </div>
+  const card = (
+    <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-center gap-2 text-slate-900">
+          {mode === 'SETUP' && !showApiKeyMode ? (
+            <UserPlus className="h-5 w-5 text-[#0F4C3A]" />
+          ) : showApiKeyMode ? (
+            <KeyRound className="h-5 w-5 text-[#0F4C3A]" />
+          ) : (
+            <Lock className="h-5 w-5 text-[#0F4C3A]" />
+          )}
+          <h2 className="text-base font-extrabold">{title}</h2>
+        </div>
+        {!embedded && (
           <button
             type="button"
             aria-label="닫기"
@@ -184,7 +181,8 @@ export function AdminAuthModal({
           >
             <X className="h-4 w-4" />
           </button>
-        </div>
+        )}
+      </div>
 
         <p className="mt-2 text-xs leading-relaxed text-slate-600">{subtitle}</p>
 
@@ -304,7 +302,7 @@ export function AdminAuthModal({
 
         {mode !== 'CHANGE_PASSWORD' && (
           <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3 text-[11px] text-slate-500">
-            <span>계정 생성 후에도 열람 모드는 언제든 이용 가능합니다.</span>
+            <span>비공개 내부 전용 콘솔 · 검색엔진 차단 적용</span>
             <button
               type="button"
               onClick={() => {
@@ -317,7 +315,21 @@ export function AdminAuthModal({
             </button>
           </div>
         )}
-      </div>
+    </div>
+  );
+
+  if (embedded) {
+    return card;
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+    >
+      {card}
     </div>
   );
 }

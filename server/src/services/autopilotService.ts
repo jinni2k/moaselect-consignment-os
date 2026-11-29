@@ -2660,12 +2660,13 @@ export class AutopilotService {
         coupangReturnCenterCode: this.db.getIntegrationConfig().coupangReturnCenterCode,
       });
       product.legalNotice = evaluated.compliance.legalNoticeHtml;
-      product.merchandising = evaluated.merchandising;
     }
 
-    if (!product.merchandising) {
-      product.merchandising = summarizeProductMerchandising(product);
-    }
+    // Always derive merchandising from the product's actual stored selling price, profit, and margin
+    product.merchandising = summarizeProductMerchandising({
+      ...product,
+      merchandising: undefined,
+    });
 
     if (options?.videoUrls) {
       product.videoUrls = options.videoUrls;

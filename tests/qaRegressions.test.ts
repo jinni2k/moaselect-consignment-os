@@ -335,26 +335,26 @@ describe('Pre-Launch QA Security, Compliance, Parity & Marketplace Payload Regre
     expect(legacySummary.returnRiskLevel).toBe('LOW');
   });
 
-  it('allows unauthenticated read-only monitoring while protecting PII/writes with Admin Account PBKDF2 + HMAC sessions', async () => {
+  it('enforces full private internal OS login gate across all /api/admin/* data and write routes with PBKDF2 + HMAC sessions', async () => {
     const runtime = createApp({ dbPath: ':memory:', adminApiKey: 'qa-auth-secret', enableRateLimit: false });
     try {
       await runtime.autopilot.bootstrapIfEmpty();
 
-      // 1. Read-only monitoring routes work immediately without login, with account IDs masked
-      const dashViewer = await request(runtime.app).get('/api/admin/dashboard').expect(200);
-      expect(dashViewer.body.auth.authenticated).toBe(false);
-      expect(dashViewer.body.auth.accountExists).toBe(false);
-      expect(dashViewer.body.config.userId).toBe('');
-      expect(dashViewer.body.config.coupangVendorId).toBe('');
+      // 1. Auth status & bootstrap-info stay public; ALL /api/admin/* data & write routes strictly return 401
+      const statusUnauth = await request(runtime.app).get('/api/admin/auth/status').expect(200);
+      expect(statusUnauth.body.auth.authenticated).toBe(false);
+      expect(statusUnauth.body.auth.accountExists).toBe(false);
 
-      await request(runtime.app).get('/api/admin/products').expect(200);
-      await request(runtime.app).get('/api/admin/sourcing/audits').expect(200);
-      await request(runtime.app).get('/api/admin/policy').expect(200);
-      await request(runtime.app).get('/api/admin/manuals').expect(200);
+      await request(runtime.app).get('/api/admin/dashboard').expect(401);
+      await request(runtime.app).get('/api/admin/products').expect(401);
+      await request(runtime.app).get('/api/admin/sourcing/audits').expect(401);
+      await request(runtime.app).get('/api/admin/policy').expect(401);
+      await request(runtime.app).get('/api/admin/manuals').expect(401);
+      await request(runtime.app).get('/api/admin/adaptation').expect(401);
       await request(runtime.app)
         .post('/api/admin/margin/simulate')
         .send({ supplyPriceKrw: 10000, supplierShippingFeeKrw: 2500, marketReferencePriceKrw: 28000 })
-        .expect(200);
+        .expect(401);
 
       // 2. Customer PII, API secrets, and ALL mutations strictly require authentication
       await request(runtime.app).get('/api/admin/orders').expect(401);

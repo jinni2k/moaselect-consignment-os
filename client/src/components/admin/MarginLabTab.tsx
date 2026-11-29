@@ -13,7 +13,7 @@ interface Props {
 }
 
 const CHANNEL_LABELS: Record<SalesChannel, string> = {
-  OWN_MALL: '모아셀렉트 공식몰',
+  OWN_MALL: '내부 마진 기준가 (참고)',
   COUPANG_WING: '쿠팡 윙',
   NAVER_SMARTSTORE: '스마트스토어',
   ELEVEN_ST: '11번가',
@@ -137,7 +137,7 @@ export function MarginLabTab({ policy, isAuthenticated, onRequireAuth, onPolicyS
             <select
               value={categoryName}
               onChange={(e) => setCategoryName(e.target.value)}
-              className="h-10 w-full rounded-xl border border-slate-300 px-2.5 text-xs"
+              className="h-10 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-0 text-xs leading-normal"
             >
               {[
                 '주방·생활용품',
@@ -271,7 +271,7 @@ export function MarginLabTab({ policy, isAuthenticated, onRequireAuth, onPolicyS
               onChange={(e) =>
                 setForm({ ...form, taxRegime: e.target.value as MarginPolicy['taxRegime'] })
               }
-              className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+              className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-0 text-xs leading-normal"
             >
               <option value="GENERAL">일반과세자 (매출세액 - 매입세액)</option>
               <option value="SIMPLIFIED">간이과세자 (소매업 부가가치율 15%)</option>
@@ -341,7 +341,7 @@ export function MarginLabTab({ policy, isAuthenticated, onRequireAuth, onPolicyS
                   psychologicalEnding: e.target.value as MarginPolicy['psychologicalEnding'],
                 })
               }
-              className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+              className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-0 text-xs leading-normal"
             >
               <option value="END_900">900원 엔딩 (예: 22,900원)</option>
               <option value="ROUND_100">100원 단위 올림</option>

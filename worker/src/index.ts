@@ -833,6 +833,53 @@ interface WorkerAdaptationState {
   channelOverrides: unknown[];
 }
 
+const SUPPLIER_PROTOCOL_DEFAULTS: Record<
+  SupplierSource,
+  {
+    version: string;
+    titlePaths: string[];
+    supplyPricePaths: string[];
+    stockPaths: string[];
+    shippingFeePaths: string[];
+  }
+> = {
+  DOMEGGOOK: {
+    version: '2026.11-live-v4.6',
+    titlePaths: ['domeggook.basis.title', 'basis.title', 'title'],
+    supplyPricePaths: ['domeggook.price.supply', 'domeggook.price.dome', 'price.supply'],
+    stockPaths: ['domeggook.qty.inventory', 'qty.inventory', 'stockQty'],
+    shippingFeePaths: ['domeggook.deli.supply.fee', 'domeggook.deli.fee', 'shippingFee'],
+  },
+  OWNERCLAN: {
+    version: '2026.11-gql-v1',
+    titlePaths: ['data.item.name', 'item.name', 'title'],
+    supplyPricePaths: ['data.item.price', 'item.supplyPrice', 'price'],
+    stockPaths: ['data.item.quantity', 'item.stock', 'stockQty'],
+    shippingFeePaths: ['data.item.shippingFee', 'item.deliveryFee'],
+  },
+  ONCHANNEL: {
+    version: '2026.11-rest-v2',
+    titlePaths: ['product.prdName', 'prdName', 'title'],
+    supplyPricePaths: ['product.supplyPrice', 'supplyPrice'],
+    stockPaths: ['product.stockCnt', 'stockCnt', 'stockQty'],
+    shippingFeePaths: ['product.delivFee', 'delivFee'],
+  },
+  DOMETOPIA: {
+    version: '2026.11-b2b-v1',
+    titlePaths: ['goods.goods_name', 'goods_name', 'title'],
+    supplyPricePaths: ['goods.supply_price', 'supply_price'],
+    stockPaths: ['goods.stock_ea', 'stock_ea'],
+    shippingFeePaths: ['goods.shipping_cost', 'shipping_cost'],
+  },
+  ZENTRADE: {
+    version: '2026.11-xml-v1',
+    titlePaths: ['item.itemName', 'itemName', 'title'],
+    supplyPricePaths: ['item.wholesalePrice', 'wholesalePrice'],
+    stockPaths: ['item.stockCnt', 'stockCnt'],
+    shippingFeePaths: ['item.deliveryPrice', 'deliveryPrice'],
+  },
+};
+
 function getDefaultAdaptation(
   suppliers: readonly SupplierDirectoryEntry[],
   cfg: PlatformIntegrationConfig,
@@ -841,14 +888,15 @@ function getDefaultAdaptation(
   return {
     supplierMappings: suppliers.map((s) => {
       const configured = isSupplierSourceConfigured(s.source, cfg);
+      const proto = SUPPLIER_PROTOCOL_DEFAULTS[s.source] ?? SUPPLIER_PROTOCOL_DEFAULTS.DOMEGGOOK;
       return {
         source: s.source,
-        version: s.source === 'DOMEGGOOK' ? '2026.11-live-domeme' : '2026.11-v1',
+        version: proto.version,
         updatedAt: now,
-        titlePaths: ['lInfoItemTitle', 'domeggook.basis.title', 'title'],
-        supplyPricePaths: ['lItemPrice', 'domeggook.price.supply', 'price.supply'],
-        stockPaths: ['lInfoQty', 'domeggook.qty.inventory', 'stockQty'],
-        shippingFeePaths: ['lInfoDeli', 'domeggook.deli.fee', 'shippingFee'],
+        titlePaths: proto.titlePaths,
+        supplyPricePaths: proto.supplyPricePaths,
+        stockPaths: proto.stockPaths,
+        shippingFeePaths: proto.shippingFeePaths,
         lastDriftStatus: configured ? 'HEALTHY' : 'NOT_CONNECTED',
         lastDriftMessage: configured
           ? `${s.name} 라이브 스키마 정상 일치`
@@ -867,27 +915,42 @@ function syncAdaptationWithConfig(
     ...state,
     supplierMappings: state.supplierMappings.map((m) => {
       const configured = isSupplierSourceConfigured(m.source, cfg);
+      const proto = SUPPLIER_PROTOCOL_DEFAULTS[m.source];
+      const hasLegacyDomeggookPaths =
+        m.source !== 'DOMEGGOOK' &&
+        (m.supplyPricePaths.includes('lItemPrice') || m.stockPaths.includes('lInfoQty'));
+      const normalized =
+        hasLegacyDomeggookPaths && proto
+          ? {
+              ...m,
+              version: proto.version,
+              titlePaths: proto.titlePaths,
+              supplyPricePaths: proto.supplyPricePaths,
+              stockPaths: proto.stockPaths,
+              shippingFeePaths: proto.shippingFeePaths,
+            }
+          : m;
       if (!configured) {
-        if (m.lastDriftStatus === 'HEALTHY' || m.lastDriftStatus === 'NOT_CONNECTED') {
+        if (normalized.lastDriftStatus === 'HEALTHY' || normalized.lastDriftStatus === 'NOT_CONNECTED') {
           return {
-            ...m,
+            ...normalized,
             lastDriftStatus: 'NOT_CONNECTED',
             lastDriftMessage: 'API 계정·키 미등록 (API 통합 설정에서 등록 시 스키마 감시 활성화)',
           };
         }
-        return m;
+        return normalized;
       }
-      if (m.lastDriftStatus === 'NOT_CONNECTED') {
+      if (normalized.lastDriftStatus === 'NOT_CONNECTED') {
         return {
-          ...m,
+          ...normalized,
           lastDriftStatus: 'HEALTHY',
           lastDriftMessage:
-            m.source === 'DOMEGGOOK'
+            normalized.source === 'DOMEGGOOK'
               ? '도매꾹·도매매 라이브 스키마 정상 일치'
-              : `${m.source} API 키 등록됨 · 기본 스키마 매핑 활성화`,
+              : `${normalized.source} API 키 등록됨 · 기본 스키마 매핑 활성화`,
         };
       }
-      return m;
+      return normalized;
     }),
   };
 }
@@ -1035,22 +1098,14 @@ export default {
       if (method === 'GET') {
         return (
           path === '/api/admin/auth/status' ||
-          path === '/api/admin/bootstrap-info' ||
-          path === '/api/admin/dashboard' ||
-          path === '/api/admin/products' ||
-          path === '/api/admin/sourcing/audits' ||
-          path === '/api/admin/market-radar/presets' ||
-          path === '/api/admin/policy' ||
-          path === '/api/admin/manuals' ||
-          path === '/api/admin/adaptation'
+          path === '/api/admin/bootstrap-info'
         );
       }
       if (method === 'POST') {
         return (
           path === '/api/admin/auth/setup' ||
           path === '/api/admin/auth/login' ||
-          path === '/api/admin/auth/logout' ||
-          path === '/api/admin/margin/simulate'
+          path === '/api/admin/auth/logout'
         );
       }
       return false;
@@ -3336,11 +3391,12 @@ export default {
             coupangReturnCenterCode: cfg.coupangReturnCenterCode,
           });
           existing.legalNotice = evaluated.compliance.legalNoticeHtml;
-          existing.merchandising = evaluated.merchandising;
         }
-        if (!existing.merchandising) {
-          existing.merchandising = summarizeProductMerchandising(existing);
-        }
+        // Always derive merchandising from the product's actual stored selling price, profit, and margin
+        existing.merchandising = summarizeProductMerchandising({
+          ...existing,
+          merchandising: undefined,
+        });
         if (customVideos) {
           existing.videoUrls = customVideos;
         }
@@ -3463,13 +3519,14 @@ export default {
       }
 
       if (pathname === '/api/admin/events/stream') {
-        // SSE heartbeat for Workers (returns recent events snapshot cleanly)
+        // SSE snapshot for Workers (returns recent events cleanly with explicit snapshot header)
         const events = (await env.DB.prepare('SELECT data_json FROM autopilot_events ORDER BY created_at DESC LIMIT 5').all<{ data_json: string }>()).results;
         const body = events.map((e) => `data: ${e.data_json}\n\n`).join('') + ': keepalive\n\n';
         return new Response(body, {
           headers: {
             'Content-Type': 'text/event-stream',
             'Cache-Control': 'no-cache',
+            'X-Stream-Mode': 'snapshot',
             ...corsHeaders(req, env),
           },
         });

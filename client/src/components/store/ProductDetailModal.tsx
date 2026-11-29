@@ -1,45 +1,57 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
+  Code2,
   Copy,
   ExternalLink,
+  Eye,
   Film,
   Package,
   ShieldCheck,
-  ShoppingBag,
   Truck,
   X,
 } from 'lucide-react';
 import {
   buildProductPageBlueprint,
+  isRealExternalProductId,
   normalizeBuyerOriginCountry,
   sanitizeBuyerFacingText,
+  summarizeProductMerchandising,
+  type StoreProduct,
 } from '@shared/index';
-import { formatKrw } from '../../lib/formatters';
-import type { PublicProduct } from './types';
+import { formatKrw, formatPercent, PRODUCT_STATUS_LABELS, SUPPLIER_SOURCE_LABELS } from '../../lib/formatters';
 
 interface Props {
-  product: PublicProduct;
+  product: StoreProduct;
   onClose: () => void;
-  onAddToCart: (product: PublicProduct, optionCode: string, quantity: number, buyNow?: boolean) => void;
   onToast: (msg: string) => void;
 }
 
-export function ProductDetailModal({ product, onClose, onAddToCart, onToast }: Props) {
-  const firstActive = product.options.find((o) => o.active && o.stockQty > 0) ?? product.options[0];
-  const [selectedCode, setSelectedCode] = useState(firstActive?.optionCode ?? '');
-  const [quantity, setQuantity] = useState(1);
-
-  const selectedOption =
-    product.options.find((o) => o.optionCode === selectedCode) ?? firstActive;
-  const unitPrice = product.sellingPriceKrw + (selectedOption?.sellingDeltaKrw ?? 0);
-  const totalPrice = unitPrice * quantity;
-  const discountRate =
-    product.marketReferencePriceKrw > unitPrice
-      ? Math.round((1 - unitPrice / product.marketReferencePriceKrw) * 100)
-      : 0;
+export function ProductDetailModal({ product, onClose, onToast }: Props) {
+  const [previewTab, setPreviewTab] = useState<'STRUCTURED' | 'RAW_HTML'>('STRUCTURED');
 
   const cleanOrigin = normalizeBuyerOriginCountry(product.originCountry);
+  const md = useMemo(
+    () =>
+      product.merchandising ??
+      summarizeProductMerchandising({ ...product, merchandising: undefined }),
+    [product],
+  );
+  const statusMeta = PRODUCT_STATUS_LABELS[product.status] ?? {
+    label: product.status,
+    tone: 'bg-slate-100 text-slate-700 border-slate-200',
+  };
+
+  const externalChannels = useMemo(
+    () => product.channelPlans.filter((cp) => cp.channel !== 'OWN_MALL'),
+    [product.channelPlans],
+  );
+  const liveExternalListings = useMemo(
+    () => externalChannels.filter((cp) => isRealExternalProductId(cp.channel, cp.externalProductId)),
+    [externalChannels],
+  );
+
   const blueprint = useMemo(
     () =>
       product.pageBlueprint ??
@@ -65,12 +77,12 @@ export function ProductDetailModal({ product, onClose, onAddToCart, onToast }: P
   const videos = blueprint.media.filter((m) => m.type === 'VIDEO_MP4' || m.type === 'VIDEO_EMBED');
   const detailImages = blueprint.media.filter((m) => m.type === 'IMAGE');
 
-  const copyDirectLink = async () => {
+  const copyPreviewLink = async () => {
     const codeDigits = product.catalogCode.replace(/\D/g, '');
-    const shareUrl = `${window.location.origin}/?q=${encodeURIComponent(codeDigits || product.catalogCode)}`;
+    const shareUrl = `${window.location.origin}/preview?q=${encodeURIComponent(codeDigits || product.supplierItemNo)}`;
     try {
       await navigator.clipboard.writeText(shareUrl);
-      onToast(`직링크(${product.catalogCode}) 주소를 복사했습니다.`);
+      onToast(`검수 링크(${product.catalogCode})를 복사했습니다.`);
     } catch {
       onToast(shareUrl);
     }
@@ -78,345 +90,421 @@ export function ProductDetailModal({ product, onClose, onAddToCart, onToast }: P
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
+      aria-label={`${product.catalogCode} 상세페이지 실물 검수`}
     >
-      <div className="relative flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[#DFDDD4] bg-white shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[#ECEAE2] px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <span className="rounded-md bg-[#14161A] px-2.5 py-1 text-xs font-bold tracking-wide text-white tabular-nums">
+      <div className="relative flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+        {/* Header */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-5 py-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-extrabold tracking-wide text-white tabular-nums">
               {product.catalogCode}
             </span>
-            <span className="rounded-md bg-[#F5F4F0] px-2.5 py-1 text-xs font-semibold text-[#3F4248]">
-              {product.categoryName}
+            <span className={`rounded-md border px-2 py-0.5 text-[11px] font-bold ${statusMeta.tone}`}>
+              {statusMeta.label}
             </span>
-            <span className="text-xs text-[#6C6F75]">제조국 {cleanOrigin}</span>
+            <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-extrabold text-[#0F4C3A]">
+              MD {md.grade}등급 ({product.selectionScore}점)
+            </span>
+            <span className="text-xs text-slate-500">
+              {SUPPLIER_SOURCE_LABELS[product.supplierSource] ?? product.supplierSource} #{product.supplierItemNo}
+            </span>
+            <span className="text-xs text-slate-500">원산지 {cleanOrigin}</span>
             {videos.length > 0 && (
-              <span className="inline-flex items-center gap-1 rounded-md bg-[#0F4C3A]/10 px-2 py-0.5 text-[11px] font-bold text-[#0F4C3A]">
+              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
                 <Film className="h-3 w-3" />
-                실사용 영상 포함
+                영상 {videos.length}건
               </span>
             )}
           </div>
           <div className="flex items-center gap-2">
+            <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
+              <button
+                type="button"
+                onClick={() => setPreviewTab('STRUCTURED')}
+                className={`inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-[11px] font-bold ${
+                  previewTab === 'STRUCTURED'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Eye className="h-3.5 w-3.5" />
+                검수 미리보기
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewTab('RAW_HTML')}
+                className={`inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-[11px] font-bold ${
+                  previewTab === 'RAW_HTML'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Code2 className="h-3.5 w-3.5" />
+                전송 HTML 원문
+              </button>
+            </div>
             <button
               type="button"
-              onClick={copyDirectLink}
-              className="btn-press inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#DFDDD4] bg-white px-3 text-xs font-semibold text-[#14161A] hover:bg-[#F5F4F0]"
+              onClick={() => void copyPreviewLink()}
+              className="btn-press inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100"
             >
               <Copy className="h-3.5 w-3.5" />
-              직링크 복사
+              검수 링크
             </button>
             <button
               type="button"
               onClick={onClose}
               aria-label="닫기"
-              className="btn-press inline-flex h-10 w-10 items-center justify-center rounded-lg border border-[#DFDDD4] text-[#5C6068] hover:bg-[#F5F4F0]"
+              className="btn-press inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:bg-slate-100"
             >
-              <X className="h-5 w-5" />
+              <X className="h-4 w-4" />
             </button>
           </div>
         </div>
 
         <div className="overflow-y-auto p-6">
-          <div className="grid gap-6 md:grid-cols-12">
-            <div className="md:col-span-5">
-              <div className="overflow-hidden rounded-xl border border-[#E5E3DB] bg-white">
-                <img
-                  src={product.thumbnailUrl}
-                  alt={product.title}
-                  referrerPolicy="no-referrer"
-                  className="aspect-square w-full object-cover"
-                />
-              </div>
-
-              {product.channelBadges.length > 0 && (
-                <div className="mt-4 rounded-xl border border-[#E5E3DB] bg-[#F9F8F5] p-3.5">
-                  <div className="mb-2 text-xs font-bold text-[#14161A]">
-                    실제 판매 채널 ({product.channelBadges.length}개)
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {product.channelBadges.map((cb) => (
-                      <span
-                        key={cb.channel}
-                        className="inline-flex items-center gap-1 rounded-md border border-[#DFDDD4] bg-white px-2 py-1 text-[11px] font-medium text-[#3F4248] tabular-nums"
-                      >
-                        {cb.label}
-                        <span className="font-bold text-[#0F4C3A]">{formatKrw(cb.priceKrw)}</span>
-                        {cb.channel !== 'OWN_MALL' && <ExternalLink className="h-2.5 w-2.5 opacity-60" />}
-                      </span>
-                    ))}
-                  </div>
+          {/* Internal Operational Inspection Panel */}
+          <div className="mb-6 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="text-[11px] font-semibold text-slate-500">도매 매입가</div>
+                <div className="mt-0.5 text-base font-extrabold text-slate-900 tabular-nums">
+                  {formatKrw(product.supplyPriceKrw)}
                 </div>
-              )}
-            </div>
-
-            <div className="flex flex-col gap-4 md:col-span-7">
-              <div>
-                <div className="text-[11px] font-bold tracking-wide text-[#0F4C3A]">
-                  {blueprint.eyebrow}
-                </div>
-                <h2 className="mt-1 text-xl font-extrabold text-[#14161A]">{blueprint.headline}</h2>
-                <p className="mt-2 text-sm leading-relaxed text-[#5C6068]">{blueprint.subheadline}</p>
-              </div>
-
-              <div className="rounded-xl border border-[#ECEAE2] bg-[#FAF9F6] p-4">
-                <div className="flex items-baseline gap-2.5">
-                  {discountRate > 0 && (
-                    <span className="text-lg font-extrabold text-[#C84B2A] tabular-nums">
-                      {discountRate}%
-                    </span>
-                  )}
-                  <span className="text-2xl font-extrabold text-[#14161A] tabular-nums">
-                    {formatKrw(unitPrice)}
-                  </span>
-                  {product.marketReferencePriceKrw > unitPrice && (
-                    <span className="text-sm text-[#8A8E96] line-through tabular-nums">
-                      {formatKrw(product.marketReferencePriceKrw)}
-                    </span>
-                  )}
-                </div>
-                <div className="mt-2.5 grid grid-cols-2 gap-2 text-xs text-[#4B4F57]">
-                  <div className="flex items-center gap-1.5">
-                    <Truck className="h-3.5 w-3.5 text-[#0F4C3A]" />
-                    <span>
-                      배송비 {product.customerShippingFeeKrw === 0 ? '무료' : formatKrw(product.customerShippingFeeKrw)} · 평일 1~2일 출고
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <Package className="h-3.5 w-3.5 text-[#0F4C3A]" />
-                    <span className="tabular-nums">출고 가능 재고 {product.stockQty}개</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <ShieldCheck className="h-3.5 w-3.5 text-[#0F4C3A]" />
-                    <span>
-                      {product.kcCertNumber ? `KC 안전인증 (${product.kcCertNumber})` : '안전·법정 고시 검증 완료'}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <CheckCircle2 className="h-3.5 w-3.5 text-[#0F4C3A]" />
-                    <span>상품 불량·오배송 시 0원 무료 교환·환불</span>
-                  </div>
+                <div className="text-[10px] text-slate-500">
+                  공급 배송비 {formatKrw(product.supplierShippingFeeKrw)}
                 </div>
               </div>
-
-              <div>
-                <label className="mb-1.5 block text-xs font-bold text-[#14161A]">옵션 선택</label>
-                <div className="grid gap-2">
-                  {product.options.map((opt) => {
-                    const selected = opt.optionCode === selectedOption?.optionCode;
-                    const disabled = !opt.active || opt.stockQty <= 0;
-                    return (
-                      <button
-                        key={opt.optionCode}
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => setSelectedCode(opt.optionCode)}
-                        className={`btn-press flex min-h-[44px] items-center justify-between rounded-xl border px-3.5 py-2 text-left text-sm ${
-                          selected
-                            ? 'border-[#0F4C3A] bg-[#0F4C3A]/5 font-bold text-[#0F4C3A]'
-                            : 'border-[#DFDDD4] bg-white text-[#14161A] hover:bg-[#F9F8F5]'
-                        } ${disabled ? 'cursor-not-allowed opacity-45' : ''}`}
-                      >
-                        <span>{sanitizeBuyerFacingText(opt.optionName)}</span>
-                        <span className="text-xs tabular-nums">
-                          {opt.sellingDeltaKrw > 0 ? `+${formatKrw(opt.sellingDeltaKrw)} · ` : ''}
-                          재고 {opt.stockQty}개
-                        </span>
-                      </button>
-                    );
-                  })}
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="text-[11px] font-semibold text-slate-500">권장 판매가</div>
+                <div className="mt-0.5 text-base font-extrabold text-slate-900 tabular-nums">
+                  {formatKrw(product.sellingPriceKrw)}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  시중 참고가 {formatKrw(product.marketReferencePriceKrw)}
                 </div>
               </div>
-
-              <div className="flex items-center justify-between rounded-xl border border-[#ECEAE2] px-4 py-3">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-semibold text-[#5C6068]">수량</span>
-                  <div className="inline-flex items-center rounded-lg border border-[#DFDDD4] bg-white">
-                    <button
-                      type="button"
-                      onClick={() => setQuantity((q) => Math.max(1, q - 1))}
-                      className="h-9 w-9 text-sm font-bold text-[#14161A] hover:bg-[#F5F4F0]"
-                    >
-                      -
-                    </button>
-                    <span className="w-10 text-center text-sm font-bold tabular-nums">{quantity}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setQuantity((q) => Math.min(selectedOption?.stockQty ?? 10, q + 1))
-                      }
-                      className="h-9 w-9 text-sm font-bold text-[#14161A] hover:bg-[#F5F4F0]"
-                    >
-                      +
-                    </button>
-                  </div>
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
+                <div className="text-[11px] font-semibold text-emerald-800">예상 순이익 · 순마진</div>
+                <div className="mt-0.5 text-base font-extrabold text-emerald-900 tabular-nums">
+                  {formatKrw(product.netProfitKrw)} ({formatPercent(product.netMarginRate)})
                 </div>
-                <div className="text-right">
-                  <div className="text-[11px] text-[#6C6F75]">총 상품금액</div>
-                  <div className="text-lg font-extrabold text-[#14161A] tabular-nums">
-                    {formatKrw(totalPrice)}
-                  </div>
+                <div className="text-[10px] text-emerald-700">
+                  반품·마케팅·부가세 반영 기준
                 </div>
               </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  disabled={!selectedOption}
-                  onClick={() => {
-                    if (selectedOption) {
-                      onAddToCart(product, selectedOption.optionCode, quantity, false);
-                      onClose();
-                    }
-                  }}
-                  className="btn-press inline-flex h-12 items-center justify-center gap-2 rounded-xl border border-[#14161A] bg-white text-sm font-bold text-[#14161A] hover:bg-[#F5F4F0]"
-                >
-                  <ShoppingBag className="h-4 w-4" />
-                  장바구니 담기
-                </button>
-                <button
-                  type="button"
-                  disabled={!selectedOption}
-                  onClick={() => {
-                    if (selectedOption) {
-                      onAddToCart(product, selectedOption.optionCode, quantity, true);
-                      onClose();
-                    }
-                  }}
-                  className="btn-press inline-flex h-12 items-center justify-center rounded-xl bg-[#0F4C3A] text-sm font-bold text-white hover:bg-[#0B3B2D]"
-                >
-                  바로 주문하기
-                </button>
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="text-[11px] font-semibold text-slate-500">재고 · 출고 · 미디어</div>
+                <div className="mt-0.5 text-base font-extrabold text-slate-900 tabular-nums">
+                  {product.stockQty.toLocaleString()}개
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  상세이미지 {detailImages.length}컷 · 영상 {videos.length}건 · 옵션 {product.options.length}종
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="text-[11px] font-semibold text-slate-500">외부 마켓 실등록</div>
+                <div className="mt-0.5 text-base font-extrabold text-slate-900 tabular-nums">
+                  {liveExternalListings.length} / 6곳
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  {liveExternalListings.length > 0
+                    ? liveExternalListings.map((cp) => `${cp.channelLabel.split(' ')[0]} #${cp.externalProductId}`).join(', ')
+                    : '아직 외부 마켓 미업로드'}
+                </div>
               </div>
             </div>
-          </div>
 
-          {/* Premium Editorial Detail Showcase */}
-          <div className="mt-8 space-y-6 border-t border-[#ECEAE2] pt-6">
-            {videos.length > 0 && (
-              <section className="rounded-xl border border-[#E5E3DB] bg-[#F7F6F2] p-5">
-                <div className="text-[11px] font-bold tracking-widest text-[#0F4C3A]">PRODUCT VIDEO</div>
-                <h3 className="mt-1 text-base font-extrabold text-[#14161A]">제품 실사용 영상</h3>
-                <div className="mt-3 space-y-3">
-                  {videos.map((v, idx) =>
-                    v.type === 'VIDEO_MP4' ? (
-                      <video
-                        key={`${v.url}-${idx}`}
-                        controls
-                        playsInline
-                        preload="metadata"
-                        poster={v.posterUrl ?? product.thumbnailUrl}
-                        className="max-h-[460px] w-full rounded-xl bg-[#14161A]"
-                      >
-                        <source src={v.url} type="video/mp4" />
-                      </video>
-                    ) : (
-                      <div
-                        key={`${v.url}-${idx}`}
-                        className="relative aspect-video w-full overflow-hidden rounded-xl bg-[#14161A]"
-                      >
-                        <iframe
-                          src={v.url}
-                          title={v.caption ?? product.title}
-                          className="h-full w-full border-0"
-                          allowFullScreen
-                          loading="lazy"
-                        />
-                      </div>
-                    ),
-                  )}
-                </div>
-              </section>
-            )}
-
-            <section>
-              <div className="text-[11px] font-bold tracking-widest text-[#0F4C3A]">KEY HIGHLIGHTS</div>
-              <h3 className="mt-1 text-base font-extrabold text-[#14161A]">핵심 특장점</h3>
-              <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                {blueprint.highlights.map((h, idx) => (
-                  <div
-                    key={h.title}
-                    className="rounded-xl border border-[#ECEAE2] bg-[#FAF9F6] p-4"
+            {/* External Marketplace Status Strip */}
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
+              {externalChannels.map((cp) => {
+                const isLive = isRealExternalProductId(cp.channel, cp.externalProductId);
+                return (
+                  <span
+                    key={cp.channel}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-bold tabular-nums ${
+                      isLive
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                        : cp.status === 'SYNCED'
+                          ? 'border-slate-200 bg-white text-slate-700'
+                          : 'border-rose-200 bg-rose-50 text-rose-800'
+                    }`}
                   >
-                    <div className="text-[11px] font-bold tracking-wider text-[#0F4C3A]">
-                      POINT 0{idx + 1}
+                    {cp.channelLabel}
+                    <span className="font-semibold text-slate-500">{formatKrw(cp.recommendedSellingPriceKrw)}</span>
+                    {isLive && cp.externalProductUrl ? (
+                      <a
+                        href={cp.externalProductUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-0.5 text-emerald-800 underline"
+                      >
+                        #{cp.externalProductId}
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    ) : isLive ? (
+                      <span>#{cp.externalProductId}</span>
+                    ) : (
+                      <span className="text-[10px] text-slate-400">
+                        {cp.status === 'SYNCED' ? '적합(미등록)' : '차단'}
+                      </span>
+                    )}
+                  </span>
+                );
+              })}
+            </div>
+
+            {/* Compliance / Risk Notice */}
+            {(md.risks.length > 0 || product.statusReason) && (
+              <div className="mt-3 space-y-1.5">
+                {md.risks.length > 0 && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+                    <div className="flex items-center gap-1.5 font-extrabold">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      사전 법규·반품 점검 주의사항 ({md.risks.length}건)
                     </div>
-                    <div className="mt-1 text-sm font-extrabold text-[#14161A]">{h.title}</div>
-                    <p className="mt-1.5 text-xs leading-relaxed text-[#4B4F57]">{h.body}</p>
+                    <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px]">
+                      {md.risks.map((risk) => (
+                        <li key={risk}>{risk}</li>
+                      ))}
+                    </ul>
                   </div>
-                ))}
-              </div>
-            </section>
-
-            {detailImages.length > 0 && (
-              <section>
-                <div className="text-[11px] font-bold tracking-widest text-[#0F4C3A]">DETAIL GALLERY</div>
-                <h3 className="mt-1 text-base font-extrabold text-[#14161A]">
-                  상세 이미지 ({detailImages.length}컷)
-                </h3>
-                <div className="mt-3 overflow-hidden rounded-xl border border-[#ECEAE2] bg-white">
-                  {detailImages.map((img, idx) => (
-                    <img
-                      key={`${img.url}-${idx}`}
-                      src={img.url}
-                      alt={img.caption ?? `${product.title} 상세 ${idx + 1}`}
-                      referrerPolicy="no-referrer"
-                      loading="lazy"
-                      className="block w-full"
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
-
-            <section>
-              <div className="text-[11px] font-bold tracking-widest text-[#0F4C3A]">SPECIFICATION</div>
-              <h3 className="mt-1 text-base font-extrabold text-[#14161A]">제품 상세 사양</h3>
-              <div className="mt-3 overflow-hidden rounded-xl border border-[#ECEAE2]">
-                <table className="w-full border-collapse text-xs">
-                  <tbody className="divide-y divide-[#ECEAE2]">
-                    {blueprint.specRows.map((row) => (
-                      <tr key={row.label}>
-                        <th className="w-36 bg-[#F7F6F2] px-4 py-2.5 text-left font-bold text-[#3F4248]">
-                          {row.label}
-                        </th>
-                        <td className="bg-white px-4 py-2.5 text-[#14161A]">{row.value}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
-            {blueprint.careAndInstallTips.length > 0 && (
-              <section className="rounded-xl border border-[#ECEAE2] bg-[#FAF9F6] p-4">
-                <div className="text-[11px] font-bold tracking-widest text-[#0F4C3A]">USAGE GUIDE</div>
-                <h3 className="mt-1 text-sm font-extrabold text-[#14161A]">설치 및 사용 전 확인 사항</h3>
-                <ul className="mt-2 list-disc space-y-1.5 pl-5 text-xs leading-relaxed text-[#4B4F57]">
-                  {blueprint.careAndInstallTips.map((tip) => (
-                    <li key={tip}>{tip}</li>
-                  ))}
-                </ul>
-              </section>
-            )}
-
-            <details className="rounded-xl border border-[#ECEAE2] bg-[#FAF9F6] p-3.5 text-xs text-[#4B4F57]">
-              <summary className="cursor-pointer font-bold text-[#14161A]">
-                전자상거래법 상품정보제공고시 및 교환·반품 정책 보기
-              </summary>
-              <pre className="mt-2.5 whitespace-pre-wrap font-sans leading-relaxed text-[#5C6068]">
-                {sanitizeBuyerFacingText(
-                  product.legalNotice
-                    .replace(/<br\s*\/?>/gi, '\n')
-                    .replace(/<\/p>\s*<p>/gi, '\n')
-                    .replace(/<\/?[^>]+(>|$)/g, '')
-                    .trim(),
                 )}
-              </pre>
-            </details>
+                {product.statusReason && (
+                  <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-[11px] text-slate-600">
+                    <span className="font-bold text-slate-800">상태 사유</span> · {product.statusReason}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
+
+          {previewTab === 'RAW_HTML' ? (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="text-xs font-bold text-slate-700">
+                  쿠팡 윙·네이버 스마트스토어 전송용 정제 HTML (도매 키워드 제거본,{' '}
+                  {(product.detailHtml?.length ?? 0).toLocaleString()}자)
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(product.detailHtml ?? '');
+                      onToast('전송용 상세 HTML 원문을 복사했습니다.');
+                    } catch {
+                      onToast('클립보드 복사에 실패했습니다.');
+                    }
+                  }}
+                  className="btn-press inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  HTML 복사
+                </button>
+              </div>
+              <pre className="max-h-[55vh] overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-4 font-mono text-[11px] leading-relaxed text-slate-100">
+                {product.detailHtml || '(저장된 detailHtml 없음 — 상품 목록에서 상세 재구성을 실행하세요)'}
+              </pre>
+            </div>
+          ) : (
+            <>
+              {/* Hero Summary Block (Inspection Only — Zero Cart/Checkout) */}
+              <div className="grid gap-6 md:grid-cols-12">
+                <div className="md:col-span-5">
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                    <img
+                      src={product.thumbnailUrl}
+                      alt={product.title}
+                      referrerPolicy="no-referrer"
+                      className="aspect-square w-full object-cover"
+                    />
+                  </div>
+                  {product.sourceUrl && (
+                    <a
+                      href={product.sourceUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-2.5 inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                    >
+                      도매 원문 페이지 열기
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  )}
+                </div>
+
+                <div className="flex flex-col gap-4 md:col-span-7">
+                  <div>
+                    <div className="text-[11px] font-bold tracking-wide text-[#0F4C3A]">
+                      {blueprint.eyebrow}
+                    </div>
+                    <h2 className="mt-1 text-xl font-extrabold text-slate-900">{blueprint.headline}</h2>
+                    <p className="mt-2 text-sm leading-relaxed text-slate-600">{blueprint.subheadline}</p>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-700">
+                    <div className="flex items-center gap-1.5">
+                      <Truck className="h-3.5 w-3.5 text-[#0F4C3A]" />
+                      <span>
+                        배송비 {product.customerShippingFeeKrw === 0 ? '무료' : formatKrw(product.customerShippingFeeKrw)} · 평균 {product.avgDispatchDays}일 출고
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Package className="h-3.5 w-3.5 text-[#0F4C3A]" />
+                      <span className="tabular-nums">실재고 {product.stockQty.toLocaleString()}개</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <ShieldCheck className="h-3.5 w-3.5 text-[#0F4C3A]" />
+                      <span>
+                        KC 인증번호 {product.kcCertNumber ?? '해당없음(확인 필요 시 검토대기)'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-[#0F4C3A]" />
+                      <span>세금계산서 {product.taxInvoiceAvailable ? '발행 가능' : '불가'}</span>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1.5 text-xs font-bold text-slate-800">
+                      등록 옵션 목록 ({product.options.length}종)
+                    </div>
+                    <div className="grid max-h-48 gap-1.5 overflow-y-auto pr-1">
+                      {product.options.map((opt) => (
+                        <div
+                          key={opt.optionCode}
+                          className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                        >
+                          <span className="font-semibold text-slate-800">
+                            {sanitizeBuyerFacingText(opt.optionName)}
+                          </span>
+                          <span className="text-[11px] text-slate-600 tabular-nums">
+                            {opt.sellingDeltaKrw > 0 ? `+${formatKrw(opt.sellingDeltaKrw)} · ` : '기본가 · '}
+                            재고 {opt.stockQty}개
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Structured Marketplace Detail Preview */}
+              <div className="mt-8 space-y-6 border-t border-slate-200 pt-6">
+                {videos.length > 0 && (
+                  <section className="rounded-xl border border-slate-200 bg-slate-50 p-5">
+                    <div className="text-[11px] font-bold tracking-widest text-[#0F4C3A]">PRODUCT VIDEO</div>
+                    <h3 className="mt-1 text-base font-extrabold text-slate-900">제품 실사용 영상</h3>
+                    <div className="mt-3 space-y-3">
+                      {videos.map((v, idx) =>
+                        v.type === 'VIDEO_MP4' ? (
+                          <video
+                            key={`${v.url}-${idx}`}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            poster={v.posterUrl ?? product.thumbnailUrl}
+                            className="max-h-[460px] w-full rounded-xl bg-slate-950"
+                          >
+                            <source src={v.url} type="video/mp4" />
+                          </video>
+                        ) : (
+                          <div
+                            key={`${v.url}-${idx}`}
+                            className="relative aspect-video w-full overflow-hidden rounded-xl bg-slate-950"
+                          >
+                            <iframe
+                              src={v.url}
+                              title={v.caption ?? product.title}
+                              className="h-full w-full border-0"
+                              allowFullScreen
+                              loading="lazy"
+                            />
+                          </div>
+                        ),
+                      )}
+                    </div>
+                  </section>
+                )}
+
+                <section>
+                  <div className="text-[11px] font-bold tracking-widest text-[#0F4C3A]">KEY HIGHLIGHTS</div>
+                  <h3 className="mt-1 text-base font-extrabold text-slate-900">상세페이지 핵심 특장점 블록</h3>
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    {blueprint.highlights.map((h, idx) => (
+                      <div
+                        key={h.title}
+                        className="rounded-xl border border-slate-200 bg-slate-50 p-4"
+                      >
+                        <div className="text-[11px] font-bold tracking-wider text-[#0F4C3A]">
+                          POINT 0{idx + 1}
+                        </div>
+                        <div className="mt-1 text-sm font-extrabold text-slate-900">{h.title}</div>
+                        <p className="mt-1.5 text-xs leading-relaxed text-slate-600">{h.body}</p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                {detailImages.length > 0 && (
+                  <section>
+                    <div className="text-[11px] font-bold tracking-widest text-[#0F4C3A]">DETAIL GALLERY</div>
+                    <h3 className="mt-1 text-base font-extrabold text-slate-900">
+                      마켓 전송용 상세 이미지 ({detailImages.length}컷)
+                    </h3>
+                    <div className="mt-3 overflow-hidden rounded-xl border border-slate-200 bg-white">
+                      {detailImages.map((img, idx) => (
+                        <img
+                          key={`${img.url}-${idx}`}
+                          src={img.url}
+                          alt={img.caption ?? `${product.title} 상세 ${idx + 1}`}
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          className="block w-full"
+                        />
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                <section>
+                  <div className="text-[11px] font-bold tracking-widest text-[#0F4C3A]">SPECIFICATION</div>
+                  <h3 className="mt-1 text-base font-extrabold text-slate-900">제품 상세 사양</h3>
+                  <div className="mt-3 overflow-hidden rounded-xl border border-slate-200">
+                    <table className="w-full border-collapse text-xs">
+                      <tbody className="divide-y divide-slate-200">
+                        {blueprint.specRows.map((row) => (
+                          <tr key={row.label}>
+                            <th className="w-36 bg-slate-50 px-4 py-2.5 text-left font-bold text-slate-700">
+                              {row.label}
+                            </th>
+                            <td className="bg-white px-4 py-2.5 text-slate-900">{row.value}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
+                <details className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
+                  <summary className="cursor-pointer font-bold text-slate-900">
+                    전자상거래법 상품정보제공고시 원문 확인
+                  </summary>
+                  <pre className="mt-2.5 whitespace-pre-wrap font-sans leading-relaxed text-slate-600">
+                    {sanitizeBuyerFacingText(
+                      product.legalNotice
+                        .replace(/<br\s*\/?>/gi, '\n')
+                        .replace(/<\/p>\s*<p>/gi, '\n')
+                        .replace(/<\/?[^>]+(>|$)/g, '')
+                        .trim(),
+                    )}
+                  </pre>
+                </details>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>

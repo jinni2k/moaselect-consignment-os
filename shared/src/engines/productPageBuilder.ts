@@ -312,10 +312,27 @@ export function buildProductPageBlueprint(input: {
 
   if (attrs.functionalTraits.length > 0 || attrs.spaces.length > 0) {
     const spaceLabel = attrs.spaces[0] ?? input.categoryName;
-    const traitLabel = attrs.functionalTraits[0] ?? '깔끔한 수납 정리';
+    const spaceHeading = spaceLabel.endsWith('공간')
+      ? `${spaceLabel} 효율 극대화`
+      : `${spaceLabel} 공간 효율 극대화`;
+    const isDeskContext = spaceLabel === '데스크·업무 공간' || input.categoryName === '디지털·PC주변';
+    const isOutdoorContext =
+      spaceLabel === '캠핑·야외 활동' || input.categoryName === '캠핑·아웃도어';
+    const traitLabel =
+      attrs.functionalTraits[0] ??
+      (isDeskContext
+        ? '안정적인 거치와 깔끔한 데스크 정돈'
+        : isOutdoorContext
+          ? '간편한 휴대와 현장 배치 편의성'
+          : '깔끔한 수납 정리');
+    const bodyText = isDeskContext
+      ? `${traitLabel} 중심으로 작업 자세를 안정적으로 유지하고 책상 위 업무 동선을 간결하게 정돈할 수 있습니다.`
+      : isOutdoorContext
+        ? `${traitLabel} 중심으로 야외 활동과 이동 시에도 부담 없이 설치하고 정리할 수 있습니다.`
+        : `${traitLabel} 중심으로 자주 쓰는 생활용품을 한눈에 정돈하고 동선을 간결하게 유지할 수 있습니다.`;
     highlights.push({
-      title: `${spaceLabel} 공간 효율 극대화`,
-      body: `${traitLabel} 중심으로 자주 쓰는 생활용품을 한눈에 정돈하고 동선을 간결하게 유지할 수 있습니다.`,
+      title: spaceHeading,
+      body: bodyText,
     });
   }
 
