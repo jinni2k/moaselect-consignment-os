@@ -566,9 +566,9 @@ export function ManualsAndAdaptationTab({
                 </span>
               </div>
               <div className="mt-1 text-[10px] text-slate-500">버전 {m.version}</div>
-              <div className="mt-2 space-y-1 text-[10px] text-slate-600">
-                <div className="truncate">가격경로: {m.supplyPricePaths.join(' → ')}</div>
-                <div className="truncate">재고경로: {m.stockPaths.join(' → ')}</div>
+              <div className="mt-2 space-y-1 text-[10px] leading-relaxed text-slate-600">
+                <div className="break-all">가격경로: {m.supplyPricePaths.join(' → ')}</div>
+                <div className="break-all">재고경로: {m.stockPaths.join(' → ')}</div>
               </div>
               <p className="mt-1.5 text-[11px] text-slate-700">{m.lastDriftMessage}</p>
               <button

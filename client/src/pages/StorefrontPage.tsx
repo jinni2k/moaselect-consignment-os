@@ -12,6 +12,7 @@ import {
 import {
   isRealExternalProductId,
   summarizeProductMerchandising,
+  type AdminAuthStatus,
   type ProductStatus,
   type StoreProduct,
 } from '@shared/index';
@@ -47,6 +48,14 @@ export function StorefrontPage() {
       setAuthRequired(false);
       try {
         await ensureAdminKey();
+        const statusRes = await apiRequest<{ auth: AdminAuthStatus }>('/api/admin/auth/status', {
+          admin: true,
+        });
+        if (!mounted) return;
+        if (!statusRes.auth?.authenticated) {
+          setAuthRequired(true);
+          return;
+        }
         const res = await apiRequest<{ products: StoreProduct[] }>('/api/admin/products', {
           admin: true,
         });

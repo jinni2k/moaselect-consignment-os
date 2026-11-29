@@ -188,4 +188,37 @@ describe('Internal Operations OS Overhaul & Audit Regression Guards', () => {
       runtime.db.close();
     }
   });
+
+  it('never exposes admin username on unauthenticated auth/status or bootstrap-info endpoints', async () => {
+    const runtime = createApp({
+      dbPath: ':memory:',
+      adminApiKey: 'privacy-gate-key',
+      enableRateLimit: false,
+    });
+    try {
+      const setupRes = await request(runtime.app)
+        .post('/api/admin/auth/setup')
+        .send({ username: 'secret_operator', password: 'StrongPassword2026!' })
+        .expect(201);
+
+      const unauthStatus = await request(runtime.app).get('/api/admin/auth/status').expect(200);
+      expect(unauthStatus.body.auth.accountExists).toBe(true);
+      expect(unauthStatus.body.auth.authenticated).toBe(false);
+      expect(unauthStatus.body.auth.username).toBeNull();
+
+      const unauthBoot = await request(runtime.app).get('/api/admin/bootstrap-info').expect(200);
+      expect(unauthBoot.body.accountExists).toBe(true);
+      expect(unauthBoot.body.username).toBeNull();
+
+      const authStatus = await request(runtime.app)
+        .get('/api/admin/auth/status')
+        .set('Authorization', `Bearer ${setupRes.body.token}`)
+        .expect(200);
+      expect(authStatus.body.auth.authenticated).toBe(true);
+      expect(authStatus.body.auth.username).toBe('secret_operator');
+    } finally {
+      runtime.autopilot.stopScheduler();
+      runtime.db.close();
+    }
+  });
 });

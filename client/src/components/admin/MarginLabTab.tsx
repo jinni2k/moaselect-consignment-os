@@ -100,7 +100,7 @@ export function MarginLabTab({ policy, isAuthenticated, onRequireAuth, onPolicyS
         <div className="flex items-center gap-2">
           <Calculator className="h-4 w-4 text-[#0F4C3A]" />
           <h3 className="text-sm font-extrabold text-slate-900">
-            7대 판매 채널 실시간 마진 역산 시뮬레이터 (부가세 · 수수료 · 배송비 3.3% · 충당금 완전자동 반영)
+            외부 6대 마켓 + 기준가 마진 역산 시뮬레이터 (부가세 · 수수료 · 배송비 3.3% · 충당금 완전자동 반영)
           </h3>
         </div>
 
@@ -137,7 +137,7 @@ export function MarginLabTab({ policy, isAuthenticated, onRequireAuth, onPolicyS
             <select
               value={categoryName}
               onChange={(e) => setCategoryName(e.target.value)}
-              className="h-10 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-0 text-xs leading-normal"
+              className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-800"
             >
               {[
                 '주방·생활용품',
@@ -170,7 +170,7 @@ export function MarginLabTab({ policy, isAuthenticated, onRequireAuth, onPolicyS
               type="submit"
               className="btn-press h-10 w-full rounded-xl bg-[#0F4C3A] text-xs font-extrabold text-white hover:bg-[#0B3B2D]"
             >
-              7채널 동시 역산
+              6대 마켓 동시 역산
             </button>
           </div>
         </form>
@@ -271,7 +271,7 @@ export function MarginLabTab({ policy, isAuthenticated, onRequireAuth, onPolicyS
               onChange={(e) =>
                 setForm({ ...form, taxRegime: e.target.value as MarginPolicy['taxRegime'] })
               }
-              className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-0 text-xs leading-normal"
+              className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-800"
             >
               <option value="GENERAL">일반과세자 (매출세액 - 매입세액)</option>
               <option value="SIMPLIFIED">간이과세자 (소매업 부가가치율 15%)</option>
@@ -341,7 +341,7 @@ export function MarginLabTab({ policy, isAuthenticated, onRequireAuth, onPolicyS
                   psychologicalEnding: e.target.value as MarginPolicy['psychologicalEnding'],
                 })
               }
-              className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-0 text-xs leading-normal"
+              className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-800"
             >
               <option value="END_900">900원 엔딩 (예: 22,900원)</option>
               <option value="ROUND_100">100원 단위 올림</option>

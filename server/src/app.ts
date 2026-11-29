@@ -197,7 +197,7 @@ export function createApp(options?: {
 
     return {
       accountExists: Boolean(account),
-      username: account?.username ?? null,
+      username: null,
       authenticated: false,
       authMethod: 'NONE',
       sessionExpiresAt: null,
@@ -424,7 +424,7 @@ export function createApp(options?: {
     res.json({
       requiresKey: false,
       accountExists: Boolean(account),
-      username: account?.username ?? null,
+      username: null,
       defaultLocalHint:
         process.env.NODE_ENV === 'production'
           ? '본 사이트는 내부 전용 관제 OS입니다. 어드민 계정 로그인 후 전체 데이터를 조회·제어할 수 있습니다.'

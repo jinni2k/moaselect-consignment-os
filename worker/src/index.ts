@@ -1060,7 +1060,7 @@ export default {
       }
       return {
         accountExists: Boolean(account),
-        username: account?.username ?? null,
+        username: null,
         authenticated: false,
         authMethod: 'NONE',
         sessionExpiresAt: null,
@@ -1132,7 +1132,7 @@ export default {
         return jsonResp(req, env, {
           requiresKey: false,
           accountExists: Boolean(account),
-          username: account?.username ?? null,
+          username: null,
           localDemoKey: null,
         });
       }

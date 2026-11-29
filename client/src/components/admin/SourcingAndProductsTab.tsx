@@ -644,7 +644,7 @@ export function SourcingAndProductsTab({
                     <th className="px-3 py-2.5 font-bold">상태</th>
                     <th className="px-3 py-2.5 text-right font-bold">공급가</th>
                     <th className="px-3 py-2.5 text-right font-bold">판매가</th>
-                    <th className="px-3 py-2.5 text-right font-bold">순이익(마진율)</th>
+                    <th className="px-3 py-2.5 text-right font-bold whitespace-nowrap">순이익(마진율)</th>
                     <th className="px-3 py-2.5 text-right font-bold">실재고</th>
                     <th className="px-4 py-2.5 font-bold">외부 6대 마켓 실등록</th>
                     <th className="py-2.5 pl-3 text-right font-bold">운영 제어 · 마켓 업로드</th>

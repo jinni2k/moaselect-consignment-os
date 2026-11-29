@@ -28,7 +28,7 @@ export function AdminAuthModal({
   onClose,
   onAuthenticated,
 }: Props) {
-  const [username, setUsername] = useState(authStatus.username || 'admin');
+  const [username, setUsername] = useState(authStatus.authenticated && authStatus.username ? authStatus.username : '');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
@@ -39,14 +39,14 @@ export function AdminAuthModal({
 
   useEffect(() => {
     if (!open) return;
-    setUsername(authStatus.username || 'admin');
+    setUsername(authStatus.authenticated && authStatus.username ? authStatus.username : '');
     setPassword('');
     setConfirmPassword('');
     setCurrentPassword('');
     setApiKeyInput('');
     setShowApiKeyMode(false);
     setError(null);
-  }, [open, mode, authStatus.username]);
+  }, [open, mode, authStatus.authenticated, authStatus.username]);
 
   if (!open) return null;
 

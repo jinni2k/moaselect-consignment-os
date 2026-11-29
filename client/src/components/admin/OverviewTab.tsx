@@ -171,7 +171,7 @@ export function OverviewTab({
       primaryMetric: `${connectedSupplierCount} / ${data.suppliers.length}곳 연결`,
       detailLines: [
         `도매꾹 Open API ${data.config.apiKeyConfigured ? '실연동' : '미연동'}`,
-        privateApiApproved ? 'Private API 자동발주 활성' : 'Private API 403 승인대기 (6h 감시)',
+        privateApiApproved ? 'Private API 자동발주 활성' : 'Private API 403 (6시간 감시)',
       ],
       targetTab: 'INTEGRATIONS',
     },
@@ -219,7 +219,7 @@ export function OverviewTab({
       primaryMetric: `이머니 ${formatKrw(kpi.emoneyBalanceKrw)}`,
       detailLines: [
         `안전배수 ${scorecard.emoneyCoverageRatio}x · 발주대기 ${pendingDispatchOrders}건`,
-        '쿠팡 ACCEPT · 네이버 PAYED 폴링',
+        '쿠팡·네이버 주문 자동 수집',
       ],
       targetTab: 'OPERATIONS',
     },
