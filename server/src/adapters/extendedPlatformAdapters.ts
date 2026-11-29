@@ -212,10 +212,15 @@ interface OwnerclanGraphqlNode {
   key?: string;
   name?: string;
   price?: number;
+  fixedPrice?: number | null;
   status?: string;
   origin?: string;
-  category?: { key?: string; name?: string };
+  category?: { key?: string; name?: string; fullName?: string };
   taxFree?: boolean;
+  adultOnly?: boolean;
+  returnable?: boolean;
+  openmarketSellable?: boolean;
+  guaranteedShippingPeriod?: number | null;
   shippingFee?: number;
   shippingType?: string;
   images?: string[];
@@ -227,6 +232,80 @@ interface OwnerclanGraphqlNode {
     quantity?: number;
   }>;
 }
+
+export const OWNERCLAN_HEALTH_QUERY = `
+  query {
+    allItems(first: 1) {
+      edges {
+        node {
+          key
+          name
+          status
+        }
+      }
+    }
+  }
+`;
+
+export const OWNERCLAN_ALL_ITEMS_QUERY = `
+  query ($first: Int!, $search: String) {
+    allItems(first: $first, search: $search) {
+      edges {
+        node {
+          key
+          name
+          price
+          fixedPrice
+          status
+          origin
+          taxFree
+          adultOnly
+          returnable
+          openmarketSellable
+          guaranteedShippingPeriod
+          shippingFee
+          shippingType
+          images(size: large)
+          content
+          category { key name fullName }
+          options {
+            optionAttributes { name value }
+            price
+            quantity
+          }
+        }
+      }
+    }
+  }
+`;
+
+export const OWNERCLAN_ITEM_DETAIL_QUERY = `
+  query ($key: String!) {
+    item(key: $key) {
+      key
+      name
+      price
+      fixedPrice
+      status
+      origin
+      taxFree
+      adultOnly
+      returnable
+      openmarketSellable
+      guaranteedShippingPeriod
+      shippingFee
+      shippingType
+      images(size: large)
+      content
+      category { key name fullName }
+      options {
+        optionAttributes { name value }
+        price
+        quantity
+      }
+    }
+  }
+`;
 
 function inferOwnerclanCategoryName(text: string): { code: string; name: string } {
   const lower = text.toLowerCase();
@@ -245,6 +324,9 @@ export function mapOwnerclanNodeToSupplierItem(node: OwnerclanGraphqlNode): Supp
   const title = String(node.name ?? '').trim();
   const basePrice = Math.round(Number(node.price ?? 0));
   if (!key || !title || !Number.isFinite(basePrice) || basePrice <= 0) {
+    return null;
+  }
+  if (node.adultOnly === true || node.openmarketSellable === false) {
     return null;
   }
 
@@ -283,8 +365,12 @@ export function mapOwnerclanNodeToSupplierItem(node: OwnerclanGraphqlNode): Supp
       : options.reduce((sum, o) => sum + o.stockQty, 0);
   const shippingFeeKrw =
     node.shippingType === 'free' ? 0 : Math.max(0, Math.round(Number(node.shippingFee ?? 2500)));
+  const fallbackRefPrice = Math.round((basePrice * 2.45 + shippingFeeKrw * 1.2) / 100) * 100;
+  const fixedPriceKrw = Math.round(Number(node.fixedPrice ?? 0));
   const marketReferencePriceKrw =
-    Math.round((basePrice * 2.45 + shippingFeeKrw * 1.2) / 100) * 100;
+    Number.isFinite(fixedPriceKrw) && fixedPriceKrw > basePrice
+      ? Math.max(fixedPriceKrw, fallbackRefPrice)
+      : fallbackRefPrice;
   const images = (Array.isArray(node.images) ? node.images : [])
     .map((u) => String(u ?? '').trim().replace(/^http:\/\//i, 'https://'))
     .filter((u) => u.startsWith('https://'));
@@ -295,8 +381,13 @@ export function mapOwnerclanNodeToSupplierItem(node: OwnerclanGraphqlNode): Supp
   const supplierItemNo = key.toUpperCase().startsWith('OC-') ? key : `OC-${key}`;
   const thumbnailUrl = images[0] ?? `/api/assets/product/${encodeURIComponent(supplierItemNo)}.svg`;
   const detailImageUrls = Array.from(new Set([...images.slice(1), ...extracted.detailImageUrls])).slice(0, 10);
-  const inferred = inferOwnerclanCategoryName(`${title} ${node.category?.name ?? ''}`);
+  const inferred = inferOwnerclanCategoryName(
+    `${title} ${node.category?.fullName ?? ''} ${node.category?.name ?? ''}`,
+  );
   const originCountry = normalizeBuyerOriginCountry(node.origin || '중국');
+  const rawLeadDays = Number(node.guaranteedShippingPeriod ?? 0);
+  const avgDispatchDays =
+    Number.isFinite(rawLeadDays) && rawLeadDays > 0 ? Math.min(5, Math.max(0.5, rawLeadDays)) : 1.2;
 
   return {
     supplierSource: 'OWNERCLAN',
@@ -322,7 +413,7 @@ export function mapOwnerclanNodeToSupplierItem(node: OwnerclanGraphqlNode): Supp
     supplierId: 'ownerclan_b2b',
     supplierName: '오너클랜 공급사',
     supplierGrade: 'GOLD',
-    avgDispatchDays: 1.2,
+    avgDispatchDays,
     supplierReturnRate: 0.018,
     demandScore: 85,
     thumbnailUrl,
@@ -375,35 +466,12 @@ export async function searchOwnerclanItems(params: {
     };
   }
 
-  const query = `
-    query ($first: Int!) {
-      allItems(first: $first, status: available) {
-        edges {
-          node {
-            key
-            name
-            price
-            status
-            origin
-            taxFree
-            shippingFee
-            shippingType
-            images
-            content
-            category { key name }
-            options {
-              key
-              optionAttributes { name value }
-              price
-              quantity
-            }
-          }
-        }
-      }
-    }
-  `;
-
-  const fetchBatchSize = params.keyword?.trim() ? Math.min(100, limit * 4) : limit;
+  const kwRaw = (params.keyword ?? '').trim();
+  const fetchBatchSize = kwRaw ? Math.min(100, limit * 3) : Math.min(100, limit * 2);
+  const variables: Record<string, unknown> = { first: fetchBatchSize };
+  if (kwRaw) {
+    variables.search = kwRaw;
+  }
   const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
     method: 'POST',
     headers: {
@@ -411,7 +479,7 @@ export async function searchOwnerclanItems(params: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
-    body: JSON.stringify({ query, variables: { first: fetchBatchSize } }),
+    body: JSON.stringify({ query: OWNERCLAN_ALL_ITEMS_QUERY, variables }),
     signal: AbortSignal.timeout(12000),
   });
   const parsed = (await res.json().catch(() => ({}))) as {
@@ -429,12 +497,13 @@ export async function searchOwnerclanItems(params: {
     throw new Error(`오너클랜 상품 조회 실패 (${errMsg})`);
   }
 
-  const kw = (params.keyword ?? '').trim().toLowerCase();
+  const kw = kwRaw.toLowerCase();
   const mapped: SupplierItemRaw[] = [];
   for (const edge of parsed.data?.allItems?.edges ?? []) {
     if (!edge.node) continue;
+    if (edge.node.status && edge.node.status !== 'available') continue;
     const item = mapOwnerclanNodeToSupplierItem(edge.node);
-    if (!item) continue;
+    if (!item || item.stockQty <= 0) continue;
     if (kw && !item.title.toLowerCase().includes(kw) && !item.categoryName.toLowerCase().includes(kw)) {
       continue;
     }
@@ -462,30 +531,6 @@ export async function fetchOwnerclanItemDetail(params: {
   const cleanKey = params.itemKey.trim().replace(/^OC-/i, '');
   if (!cleanKey) return null;
 
-  const query = `
-    query ($key: ID!) {
-      item(key: $key) {
-        key
-        name
-        price
-        status
-        origin
-        taxFree
-        shippingFee
-        shippingType
-        images
-        content
-        category { key name }
-        options {
-          key
-          optionAttributes { name value }
-          price
-          quantity
-        }
-      }
-    }
-  `;
-
   try {
     const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
       method: 'POST',
@@ -494,7 +539,7 @@ export async function fetchOwnerclanItemDetail(params: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({ query, variables: { key: cleanKey } }),
+      body: JSON.stringify({ query: OWNERCLAN_ITEM_DETAIL_QUERY, variables: { key: cleanKey } }),
       signal: AbortSignal.timeout(9000),
     });
     const parsed = (await res.json().catch(() => ({}))) as {
@@ -616,7 +661,7 @@ export async function checkOwnerclanHealth(params: {
         Accept: 'application/json',
       },
       body: JSON.stringify({
-        query: 'query { allItems(first: 1, status: available) { edges { node { key } } } }',
+        query: OWNERCLAN_HEALTH_QUERY,
       }),
       signal: AbortSignal.timeout(8000),
     });

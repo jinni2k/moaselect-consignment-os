@@ -11,6 +11,9 @@ import {
 } from '../shared/src/index.js';
 import { buildDomeggookSetOrderParams } from '../server/src/adapters/domeggookAdapter.js';
 import {
+  OWNERCLAN_ALL_ITEMS_QUERY,
+  OWNERCLAN_HEALTH_QUERY,
+  OWNERCLAN_ITEM_DETAIL_QUERY,
   buildOwnerclanCreateOrderVariables,
   mapOwnerclanNodeToSupplierItem,
 } from '../server/src/adapters/extendedPlatformAdapters.js';
@@ -117,19 +120,49 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
   });
 
   it('maps Ownerclan GraphQL product nodes and createOrder mutation variables cleanly', () => {
+    // Verify official Ownerclan Production Seller GraphQL schema compliance
+    expect(OWNERCLAN_HEALTH_QUERY).not.toContain('status: available');
+    expect(OWNERCLAN_ALL_ITEMS_QUERY).toContain('allItems(first: $first, search: $search)');
+    expect(OWNERCLAN_ALL_ITEMS_QUERY).toContain('images(size: large)');
+    expect(OWNERCLAN_ALL_ITEMS_QUERY).not.toContain('status: available');
+    expect(OWNERCLAN_ITEM_DETAIL_QUERY).toContain('query ($key: String!)');
+    expect(OWNERCLAN_ITEM_DETAIL_QUERY).not.toContain('query ($key: ID!)');
+
+    // Adult-only or non-openmarket-sellable items must be filtered out automatically
+    expect(
+      mapOwnerclanNodeToSupplierItem({
+        key: 'W999999',
+        name: '성인 전용 상품',
+        price: 12000,
+        adultOnly: true,
+      }),
+    ).toBeNull();
+    expect(
+      mapOwnerclanNodeToSupplierItem({
+        key: 'W999998',
+        name: '오픈마켓 판매불가 상품',
+        price: 12000,
+        openmarketSellable: false,
+      }),
+    ).toBeNull();
+
     const mapped = mapOwnerclanNodeToSupplierItem({
       key: 'W123456',
       name: '알루미늄 접이식 노트북 거치대',
       price: 9500,
+      fixedPrice: 32900,
       status: 'available',
       origin: '수입산_아시아_중국',
       taxFree: false,
+      adultOnly: false,
+      openmarketSellable: true,
+      guaranteedShippingPeriod: 1,
       shippingFee: 2500,
       shippingType: 'prepay',
       images: ['https://cdn.ownerclan.com/main.jpg', 'https://cdn.ownerclan.com/sub1.jpg'],
       options: [
-        { key: 'opt1', optionAttributes: [{ name: '색상', value: '실버' }], price: 9500, quantity: 80 },
-        { key: 'opt2', optionAttributes: [{ name: '색상', value: '그레이' }], price: 10500, quantity: 60 },
+        { optionAttributes: [{ name: '색상', value: '실버' }], price: 9500, quantity: 80 },
+        { optionAttributes: [{ name: '색상', value: '그레이' }], price: 10500, quantity: 60 },
       ],
     });
 
@@ -137,6 +170,8 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
     expect(mapped!.supplierSource).toBe('OWNERCLAN');
     expect(mapped!.supplierItemNo).toBe('OC-W123456');
     expect(mapped!.originCountry).toBe('중국');
+    expect(mapped!.marketReferencePriceKrw).toBe(32900);
+    expect(mapped!.avgDispatchDays).toBe(1);
     expect(mapped!.stockQty).toBe(140);
     expect(mapped!.options).toHaveLength(2);
     expect(mapped!.options[1]?.priceDeltaKrw).toBe(1000);

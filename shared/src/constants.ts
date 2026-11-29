@@ -176,7 +176,7 @@ export const SUPPLIER_DIRECTORY: readonly SupplierDirectoryEntry[] = [
     source: 'OWNERCLAN',
     name: '오너클랜 (Ownerclan)',
     url: 'https://ownerclan.com/',
-    apiPortalUrl: 'https://ownerclan.com/V2/service/api-center-guest-view.php',
+    apiPortalUrl: 'https://ownerclan.com/V2/service/api-center-main.php',
     apiProtocol: 'GraphQL B2B API (api.ownerclan.com/v1/graphql - allItems, item, createOrder)',
     stockSyncSupport: 'WEBHOOK_AND_API',
     strengths: '위탁판매 전용 플랫폼, 100% 낱개 발송, 실시간 품절/옵션 변경 웹훅 지원',

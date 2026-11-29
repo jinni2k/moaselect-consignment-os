@@ -939,7 +939,7 @@ export function ManualsAndAdaptationTab({
                 <span className="text-xs font-extrabold text-slate-800">2-2. 오너클랜 (GraphQL v1 API)</span>
                 <div className="flex items-center gap-3">
                   <a
-                    href="https://ownerclan.com/V2/service/api-center-guest-view.php"
+                    href="https://ownerclan.com/V2/service/api-center-main.php"
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0F4C3A] underline underline-offset-2"
@@ -1477,7 +1477,7 @@ export function ManualsAndAdaptationTab({
         <div className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4 text-xs">
           {[
             { name: '도매꾹·도매매', connected: config.apiKeyConfigured, status: config.apiKeyConfigured ? (config.domeggookPrivateApiApproved ? '실연동 완료' : '조회연동 · 발주 승인대기') : '미등록', url: 'https://openapi.domeggook.com/main/index', docs: 'Open API 조회 + Private 구매권한 승인 + 이머니 충전' },
-            { name: '오너클랜', connected: Boolean(config.ownerclanTokenConfigured && config.ownerclanEnabled), status: config.ownerclanTokenConfigured ? '키 등록됨' : '미연동', url: 'https://ownerclan.com/V2/service/api-center-guest-view.php', docs: '사업자등록증 + GraphQL JWT 토큰 발급' },
+            { name: '오너클랜', connected: Boolean(config.ownerclanTokenConfigured && config.ownerclanEnabled), status: config.ownerclanTokenConfigured ? '키 등록됨' : '미연동', url: 'https://ownerclan.com/V2/service/api-center-main.php', docs: '운영 판매사 API 신청 완료 · ID/비밀번호 자동 JWT 발급' },
             { name: '온채널', connected: Boolean(config.onchannelApiKeyConfigured && config.onchannelEnabled), status: config.onchannelApiKeyConfigured ? '키 등록됨' : '미연동', url: 'https://www.onch3.co.kr/', docs: '사업자회원 승인 + B2B 연동 API 키' },
             { name: '도매토피아', connected: Boolean(config.dometopiaApiKeyConfigured && config.dometopiaEnabled), status: config.dometopiaApiKeyConfigured ? '키 등록됨' : '미연동', url: 'https://www.dometopia.com/', docs: '사업자회원 + 도매 DB 연동 키 신청' },
             { name: '젠트레이드', connected: Boolean(config.zentradeApiKeyConfigured && config.zentradeEnabled), status: config.zentradeApiKeyConfigured ? '키 등록됨' : '미연동', url: 'https://www.zentrade.co.kr/', docs: '사업자회원 + XML/JSON 공급 연동 신청' },
