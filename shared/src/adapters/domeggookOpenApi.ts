@@ -1,6 +1,7 @@
 import type {
   DomeggookAssetResult,
   DomeggookMarket,
+  ImageBinaryFormat,
   SupplierItemRaw,
   SupplierProductOption,
 } from '../types.js';
@@ -525,6 +526,53 @@ export async function fetchLiveDomeggookApiItem(params: {
   }
 }
 
+export async function detectImageBinaryFormat(url: string): Promise<ImageBinaryFormat> {
+  const trimmed = url.trim();
+  if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+    return 'UNKNOWN';
+  }
+  try {
+    const res = await fetch(trimmed, {
+      headers: {
+        Range: 'bytes=0-15',
+        Referer: 'https://www.domeggook.com/',
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return 'UNKNOWN';
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8) return 'JPEG';
+    if (
+      buf.length >= 4 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47
+    ) {
+      return 'PNG';
+    }
+    if (buf.length >= 3 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+      return 'GIF';
+    }
+    if (
+      buf.length >= 12 &&
+      buf[0] === 0x52 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x46 &&
+      buf[8] === 0x57 &&
+      buf[9] === 0x45 &&
+      buf[10] === 0x42 &&
+      buf[11] === 0x50
+    ) {
+      return 'WEBP';
+    }
+    return 'UNKNOWN';
+  } catch {
+    return 'UNKNOWN';
+  }
+}
+
 export async function searchLiveDomeggookApiItems(params: {
   apiKey: string;
   endpoint?: string;
@@ -532,6 +580,7 @@ export async function searchLiveDomeggookApiItems(params: {
   keyword?: string;
   categoryCode?: string;
   itemNo?: string;
+  sort?: 'rd' | 'ha' | 'aa' | 'da';
   limit?: number;
 }): Promise<SupplierItemRaw[]> {
   const apiKey = params.apiKey.trim();
@@ -561,7 +610,7 @@ export async function searchLiveDomeggookApiItems(params: {
   url.searchParams.set('om', 'json');
   url.searchParams.set('sz', String(Math.min(50, Math.max(limit * 2, 10))));
   url.searchParams.set('pg', '1');
-  url.searchParams.set('so', 'rd');
+  url.searchParams.set('so', params.sort ?? 'rd');
   url.searchParams.set('fO', 'false');
 
   if (params.keyword?.trim()) {
@@ -623,4 +672,125 @@ export async function searchLiveDomeggookApiItems(params: {
     }
   }
   return results;
+}
+
+export interface DomeggookCrossRankedCandidate {
+  item: SupplierItemRaw;
+  popularityRankHa: number | null;
+  rankingPosRd: number | null;
+  crossRankHit: boolean;
+}
+
+async function fetchSortedItemNos(params: {
+  apiKey: string;
+  endpoint: string;
+  market: DomeggookMarket;
+  keyword: string;
+  sort: 'ha' | 'rd';
+  size: number;
+}): Promise<string[]> {
+  const url = new URL(params.endpoint);
+  url.searchParams.set('ver', '4.1');
+  url.searchParams.set('mode', 'getItemList');
+  url.searchParams.set('aid', params.apiKey);
+  url.searchParams.set('market', params.market);
+  url.searchParams.set('om', 'json');
+  url.searchParams.set('sz', String(params.size));
+  url.searchParams.set('pg', '1');
+  url.searchParams.set('so', params.sort);
+  url.searchParams.set('fO', 'false');
+  url.searchParams.set('kw', params.keyword);
+
+  const res = await fetch(url.toString(), { signal: AbortSignal.timeout(9000) });
+  if (!res.ok) return [];
+  const data = asRecord(await res.json());
+  if (data.errors) return [];
+  const dg = asRecord(data.domeggook);
+  const listNode = asRecord(dg.list ?? dg.items);
+  const rawList = Array.isArray(listNode.item)
+    ? listNode.item
+    : listNode.item
+      ? [listNode.item]
+      : [];
+
+  const nos: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawList) {
+    const rec = asRecord(raw);
+    if (String(rec.adultOnly ?? '').toLowerCase() === 'true') continue;
+    const deliRec = asRecord(rec.deli);
+    if (String(deliRec.fromOversea ?? '').toLowerCase() === 'true') continue;
+    const no = String(rec.no ?? '').replace(/\D/g, '');
+    if (no && !seen.has(no)) {
+      seen.add(no);
+      nos.push(no);
+    }
+  }
+  return nos;
+}
+
+export async function searchDomeggookCrossRankPopularItems(params: {
+  apiKey: string;
+  endpoint?: string;
+  market?: DomeggookMarket;
+  keyword: string;
+  limit?: number;
+}): Promise<DomeggookCrossRankedCandidate[]> {
+  const apiKey = params.apiKey.trim();
+  if (!apiKey || !params.keyword.trim()) return [];
+  const endpoint = params.endpoint || DEFAULT_DOMEGGOOK_ENDPOINT;
+  const market: DomeggookMarket = params.market ?? 'supply';
+  const limit = Math.min(20, Math.max(1, params.limit ?? 10));
+  const fetchSize = Math.min(40, Math.max(limit * 2, 16));
+
+  const [haList, rdList] = await Promise.all([
+    fetchSortedItemNos({ apiKey, endpoint, market, keyword: params.keyword.trim(), sort: 'ha', size: fetchSize }).catch(() => []),
+    fetchSortedItemNos({ apiKey, endpoint, market, keyword: params.keyword.trim(), sort: 'rd', size: fetchSize }).catch(() => []),
+  ]);
+
+  const haRank = new Map<string, number>();
+  haList.forEach((no, idx) => haRank.set(no, idx + 1));
+  const rdRank = new Map<string, number>();
+  rdList.forEach((no, idx) => rdRank.set(no, idx + 1));
+
+  // Prioritize cross-rank hits (in BOTH 인기순 ha AND 랭킹순 rd), then top 인기순 ha, then rd
+  const allNos = Array.from(new Set([...haList, ...rdList]));
+  allNos.sort((a, b) => {
+    const aBoth = haRank.has(a) && rdRank.has(a) ? 0 : 1;
+    const bBoth = haRank.has(b) && rdRank.has(b) ? 0 : 1;
+    if (aBoth !== bBoth) return aBoth - bBoth;
+    const aScore = (haRank.get(a) ?? 99) * 1.0 + (rdRank.get(a) ?? 99) * 1.1;
+    const bScore = (haRank.get(b) ?? 99) * 1.0 + (rdRank.get(b) ?? 99) * 1.1;
+    return aScore - bScore;
+  });
+
+  const targetNos = allNos.slice(0, Math.min(allNos.length, limit * 2));
+  const out: DomeggookCrossRankedCandidate[] = [];
+
+  for (let i = 0; i < targetNos.length && out.length < limit; i += 4) {
+    const chunk = targetNos.slice(i, i + 4);
+    const items = await Promise.all(
+      chunk.map((no) =>
+        fetchLiveDomeggookApiItem({
+          apiKey,
+          endpoint,
+          market,
+          supplierItemNo: no,
+          hintKeyword: params.keyword,
+        }),
+      ),
+    );
+    for (const item of items) {
+      if (!item || out.length >= limit) continue;
+      const pHa = haRank.get(item.supplierItemNo) ?? null;
+      const pRd = rdRank.get(item.supplierItemNo) ?? null;
+      out.push({
+        item,
+        popularityRankHa: pHa,
+        rankingPosRd: pRd,
+        crossRankHit: pHa !== null && pRd !== null,
+      });
+    }
+  }
+  return out;
 }

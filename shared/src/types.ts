@@ -615,3 +615,106 @@ export interface SellerHealthScorecard {
   emoneyCoverageRatio: number;
   riskAlerts: string[];
 }
+
+export type ImageBinaryFormat = 'JPEG' | 'PNG' | 'GIF' | 'WEBP' | 'UNKNOWN';
+
+export interface MarketCompetitorSample {
+  title: string;
+  mallName: string;
+  priceKrw: number;
+  brand: string;
+  category: string;
+  link: string;
+  isMajorMall: boolean;
+}
+
+export interface MarketDemandSignal {
+  keyword: string;
+  categoryName: string;
+  source: 'NAVER_SHOPPING_API' | 'USER_BENCHMARK' | 'CURATED_BENCHMARK';
+  totalCompetitors: number;
+  monthlySearchVolume: number | null;
+  competitionRatio: number | null;
+  medianPriceKrw: number;
+  lower30PriceKrw: number;
+  highPriceKrw: number;
+  smeSellerRatio: number;
+  brandDominanceRatio: number;
+  entryVerdict: 'BLUE_OCEAN' | 'COMPETITIVE_OK' | 'RED_OCEAN';
+  verdictReason: string;
+  topCompetitors: MarketCompetitorSample[];
+  checkedAt: string;
+}
+
+export interface MarketRadarBenchmarkPreset {
+  id: string;
+  keyword: string;
+  categoryName: string;
+  medianPriceKrw: number;
+  lower30PriceKrw: number;
+  highPriceKrw: number;
+  estimatedMonthlySearch: number;
+  estimatedCompetitors: number;
+  smeSellerRatio: number;
+  rationale: string;
+}
+
+export interface BundleStrategyAnalysis {
+  bundleQty: number;
+  effectiveSupplyCostKrw: number;
+  recommendedPriceKrw: number;
+  coupangNetProfitKrw: number;
+  coupangNetMarginRate: number;
+  naverNetProfitKrw: number;
+  naverNetMarginRate: number;
+  passesMargin: boolean;
+}
+
+export interface ReverseSourcingMatch {
+  supplierItemNo: string;
+  title: string;
+  seoSuggestedTitle: string;
+  categoryName: string;
+  supplyPriceKrw: number;
+  supplierShippingFeeKrw: number;
+  stockQty: number;
+  avgDispatchDays: number;
+  canMergeShipping: boolean;
+  optionCount: number;
+  originCountry: string;
+  supplierName: string;
+  thumbnailUrl: string;
+  sourceUrl: string;
+  imageFormat: ImageBinaryFormat;
+  popularityRankHa: number | null;
+  rankingPosRd: number | null;
+  crossRankHit: boolean;
+  realMarketPriceKrw: number;
+  singleUnit: {
+    targetSellingPriceKrw: number;
+    coupangNetProfitKrw: number;
+    coupangNetMarginRate: number;
+    naverNetProfitKrw: number;
+    naverNetMarginRate: number;
+    passesMargin: boolean;
+  };
+  bundle2Pack: BundleStrategyAnalysis | null;
+  recommendedStrategy: 'SINGLE' | 'BUNDLE_2PK' | 'SKIP';
+  overallVerdict:
+    | 'STRONG_BUY'
+    | 'BUNDLE_RECOMMENDED'
+    | 'WATCH'
+    | 'REJECT_RED_OCEAN'
+    | 'REJECT_IMAGE_OR_RISK';
+  overallScore: number;
+  reasons: string[];
+  alreadyInCatalog: boolean;
+}
+
+export interface MarketRadarReport {
+  keyword: string;
+  signal: MarketDemandSignal;
+  matches: ReverseSourcingMatch[];
+  naverOpenApiConfigured: boolean;
+  scannedAt: string;
+}

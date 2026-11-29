@@ -17,6 +17,11 @@ import {
   evaluateSupplierItem,
 } from '../../shared/src/engines/selectionEngine.js';
 import {
+  CURATED_MARKET_BENCHMARKS,
+  evaluateReverseSourcingMatch,
+  parseMarketResearchCsv,
+} from '../../shared/src/engines/marketRadarEngine.js';
+import {
   canTransitionOrder,
   classifyAndDraftCsReply,
   resolveClaimAutomatically,
@@ -27,10 +32,13 @@ import {
 } from '../../shared/src/adapters/domemeLivePublicScraper.js';
 import {
   checkDomeggookOpenApiHealth,
+  detectImageBinaryFormat,
   fetchDomeggookMyAsset,
   fetchLiveDomeggookApiItem,
+  searchDomeggookCrossRankPopularItems,
   searchLiveDomeggookApiItems,
 } from '../../shared/src/adapters/domeggookOpenApi.js';
+import { fetchMarketDemandSignal } from '../../shared/src/adapters/naverShoppingOpenApi.js';
 import {
   hashAdminPassword,
   issueAdminSessionToken,
@@ -124,6 +132,8 @@ interface WorkerEnv {
   COUPANG_RETURN_CENTER_CODE?: string;
   NAVER_CLIENT_ID?: string;
   NAVER_CLIENT_SECRET?: string;
+  NAVER_OPENAPI_CLIENT_ID?: string;
+  NAVER_OPENAPI_CLIENT_SECRET?: string;
 }
 
 const DEFAULT_ALLOWED_ORIGINS = [
@@ -861,6 +871,7 @@ export default {
           path === '/api/admin/dashboard' ||
           path === '/api/admin/products' ||
           path === '/api/admin/sourcing/audits' ||
+          path === '/api/admin/market-radar/presets' ||
           path === '/api/admin/policy' ||
           path === '/api/admin/manuals' ||
           path === '/api/admin/adaptation'
@@ -1609,6 +1620,234 @@ export default {
           initialStatus: initSt,
         });
         return jsonResp(req, env, result);
+      }
+
+      if (pathname === '/api/admin/market-radar/presets' && req.method === 'GET') {
+        return jsonResp(req, env, {
+          presets: CURATED_MARKET_BENCHMARKS,
+          naverOpenApiConfigured: Boolean(
+            env.NAVER_OPENAPI_CLIENT_ID?.trim() && env.NAVER_OPENAPI_CLIENT_SECRET?.trim(),
+          ),
+        });
+      }
+
+      if (pathname === '/api/admin/market-radar/analyze' && req.method === 'POST') {
+        const raw = asObj(await req.json().catch(() => ({})));
+        const policy = await getPolicy(env.DB);
+        const cfg = await getConfig(env.DB, env);
+        const apiKey = env.DOMEGGOOK_API_KEY?.trim() || '';
+        const limit = Math.min(20, Math.max(1, Math.round(asNum(raw.limit, 8))));
+        const existingSet = new Set((await listProducts(env.DB)).map((p) => p.supplierItemNo));
+        const csvText = asStr(raw.csvText);
+        const tasks = csvText
+          ? parseMarketResearchCsv(csvText).slice(0, 6)
+          : [
+              {
+                keyword: asStr(raw.keyword, '무타공욕실선반'),
+                monthlySearchVolume:
+                  raw.monthlySearchVolume !== undefined ? Math.round(asNum(raw.monthlySearchVolume)) : undefined,
+                totalCompetitors:
+                  raw.totalCompetitors !== undefined ? Math.round(asNum(raw.totalCompetitors)) : undefined,
+                customMarketPriceKrw:
+                  raw.customMarketPriceKrw !== undefined ? Math.round(asNum(raw.customMarketPriceKrw)) : undefined,
+              },
+            ];
+
+        const reports = [];
+        let naverOpenApiConfigured = false;
+        let totalMatchedCount = 0;
+        let strongBuyCount = 0;
+        let bundleRecommendedCount = 0;
+
+        for (const task of tasks) {
+          const { signal, naverOpenApiConfigured: nvOk } = await fetchMarketDemandSignal({
+            keyword: task.keyword,
+            creds: {
+              clientId: env.NAVER_OPENAPI_CLIENT_ID,
+              clientSecret: env.NAVER_OPENAPI_CLIENT_SECRET,
+            },
+            customMarketPriceKrw: task.customMarketPriceKrw,
+            monthlySearchVolume: task.monthlySearchVolume,
+            totalCompetitors: task.totalCompetitors,
+          });
+          naverOpenApiConfigured = nvOk;
+
+          let ranked = apiKey
+            ? await searchDomeggookCrossRankPopularItems({
+                apiKey,
+                endpoint: cfg.endpoint,
+                market: cfg.market,
+                keyword: task.keyword,
+                limit,
+              })
+            : [];
+          if (ranked.length === 0) {
+            const pubItems = await searchLiveDomemePublicItems({ keyword: task.keyword, limit });
+            ranked = pubItems.map((item, idx) => ({
+              item,
+              popularityRankHa: idx + 1,
+              rankingPosRd: idx + 1,
+              crossRankHit: false,
+            }));
+          }
+
+          const matches = await Promise.all(
+            ranked.map(async (entry) => {
+              const imgFormat = entry.item.thumbnailUrl.startsWith('http')
+                ? await detectImageBinaryFormat(entry.item.thumbnailUrl)
+                : ('JPEG' as const);
+              return evaluateReverseSourcingMatch({
+                item: entry.item,
+                signal,
+                policy,
+                imageFormat: imgFormat,
+                popularityRankHa: entry.popularityRankHa,
+                rankingPosRd: entry.rankingPosRd,
+                alreadyInCatalog: existingSet.has(entry.item.supplierItemNo),
+              });
+            }),
+          );
+          matches.sort((a, b) => b.overallScore - a.overallScore);
+          totalMatchedCount += matches.length;
+          strongBuyCount += matches.filter((m) => m.overallVerdict === 'STRONG_BUY').length;
+          bundleRecommendedCount += matches.filter((m) => m.overallVerdict === 'BUNDLE_RECOMMENDED').length;
+          reports.push({
+            keyword: task.keyword,
+            signal,
+            matches,
+            naverOpenApiConfigured: nvOk,
+            scannedAt: new Date().toISOString(),
+          });
+        }
+
+        await emitEvent(
+          env.DB,
+          'P1_SOURCING',
+          'SUCCESS',
+          `시장 인기상품 레이더 역소싱 완료 (${reports.length}개 키워드 · ${totalMatchedCount}건)`,
+          `단품 즉시추천 ${strongBuyCount}건 / 2개입 세트 권장 ${bundleRecommendedCount}건`,
+        );
+
+        return jsonResp(req, env, {
+          reports,
+          totalMatchedCount,
+          strongBuyCount,
+          bundleRecommendedCount,
+          naverOpenApiConfigured,
+        });
+      }
+
+      if (pathname === '/api/admin/market-radar/import' && req.method === 'POST') {
+        const body = asObj(await req.json().catch(() => ({})));
+        const itemNo = asStr(body.supplierItemNo).replace(/\D/g, '');
+        if (itemNo.length < 5) {
+          return jsonResp(req, env, { error: 'VALIDATION_ERROR', message: '유효한 도매매 상품번호가 필요합니다.' }, 400);
+        }
+        const policy = await getPolicy(env.DB);
+        const cfg = await getConfig(env.DB, env);
+        const apiKey = env.DOMEGGOOK_API_KEY?.trim() || '';
+        const rawItem = apiKey
+          ? (await fetchLiveDomeggookApiItem({ apiKey, endpoint: cfg.endpoint, market: cfg.market, supplierItemNo: itemNo })) ??
+            (await fetchLiveDomemeItem(itemNo))
+          : await fetchLiveDomemeItem(itemNo);
+        if (!rawItem) {
+          return jsonResp(req, env, { error: 'NOT_FOUND', message: `도매매 상품(${itemNo})을 조회할 수 없습니다.` }, 404);
+        }
+        const bundleQty: 1 | 2 = body.bundleQty === 2 ? 2 : 1;
+        const realMarketPrice =
+          body.realMarketPriceKrw !== undefined ? Math.round(asNum(body.realMarketPriceKrw, 0)) : 0;
+        const seoTitle = asStr(body.seoTitle);
+        const initialStatus = body.initialStatus === 'PUBLISHED' ? 'PUBLISHED' : 'REVIEW_QUEUE';
+
+        const adj = structuredClone(rawItem);
+        if (bundleQty === 2) {
+          adj.supplyPriceKrw = rawItem.supplyPriceKrw * 2;
+          adj.marketReferencePriceKrw =
+            realMarketPrice > 0 ? realMarketPrice * 2 : Math.round(rawItem.marketReferencePriceKrw * 1.9);
+          adj.options = rawItem.options.map((o) => ({
+            ...o,
+            optionName: `${o.optionName} (2개입 세트)`.slice(0, 60),
+            priceDeltaKrw: o.priceDeltaKrw * 2,
+            stockQty: Math.floor(o.stockQty / 2),
+          }));
+        } else if (realMarketPrice > 0) {
+          adj.marketReferencePriceKrw = realMarketPrice;
+        }
+        if (seoTitle) adj.title = seoTitle;
+
+        const evaluation = evaluateSupplierItem(adj, policy, {
+          coupangOutboundCode: cfg.coupangOutboundCode,
+          coupangReturnCenterCode: cfg.coupangReturnCenterCode,
+        });
+        const existing = await getProduct(env.DB, adj.supplierItemNo);
+        const now = new Date().toISOString();
+        const ownPlan = evaluation.channelPlans.find((c) => c.channel === 'OWN_MALL');
+        const product: StoreProduct = {
+          id: existing?.id ?? uid('prd'),
+          catalogCode: existing?.catalogCode ?? (await nextCatalogCode(env.DB)),
+          supplierSource: 'DOMEGGOOK',
+          supplierItemNo: adj.supplierItemNo,
+          market: adj.market,
+          sourceUrl: adj.sourceUrl,
+          originalTitle: rawItem.title,
+          title: seoTitle || evaluation.compliance.sanitizedTitle,
+          categoryCode: adj.categoryCode,
+          categoryName: adj.categoryName,
+          status: initialStatus,
+          statusReason: `[시장 레이더 역소싱 · ${bundleQty === 2 ? '2개입 세트' : '단품'}] 실거래 기준가 ${adj.marketReferencePriceKrw.toLocaleString()}원 검증 적재`,
+          supplyPriceKrw: adj.supplyPriceKrw,
+          supplierShippingFeeKrw: adj.supplierShippingFeeKrw,
+          marketReferencePriceKrw: adj.marketReferencePriceKrw,
+          sellingPriceKrw: evaluation.recommendedSellingPriceKrw,
+          customerShippingFeeKrw: ownPlan?.customerShippingFeeKrw ?? policy.customerShippingFeeKrw,
+          returnShippingFeeKrw: adj.returnShippingFeeKrw,
+          remoteAreaShippingFeeKrw: adj.remoteAreaShippingFeeKrw,
+          netProfitKrw: evaluation.margin.netProfitKrw,
+          netMarginRate: evaluation.margin.netMarginRate,
+          selectionScore: evaluation.totalScore,
+          merchandising: evaluation.merchandising,
+          stockQty: adj.stockQty,
+          canMergeShipping: adj.canMergeShipping,
+          taxInvoiceAvailable: adj.taxInvoiceAvailable,
+          kcCertNumber: adj.kcCertNumber,
+          originCountry: adj.originCountry,
+          supplierId: adj.supplierId,
+          supplierName: adj.supplierName,
+          supplierGrade: adj.supplierGrade,
+          avgDispatchDays: adj.avgDispatchDays,
+          supplierReturnRate: adj.supplierReturnRate,
+          thumbnailUrl: adj.thumbnailUrl,
+          imageUrls: adj.imageUrls,
+          description: evaluation.compliance.sanitizedDescription,
+          legalNotice: evaluation.compliance.legalNoticeHtml,
+          options: adj.options.map((o) => ({
+            optionCode: o.optionCode,
+            optionName: o.optionName,
+            supplyDeltaKrw: o.priceDeltaKrw,
+            sellingDeltaKrw: Math.round((o.priceDeltaKrw * 1.45) / 100) * 100,
+            stockQty: o.stockQty,
+            active: o.active && o.stockQty > 0,
+          })),
+          keywords: adj.keywords,
+          channelPlans: evaluation.channelPlans,
+          salesCount: existing?.salesCount ?? 0,
+          returnCount: existing?.returnCount ?? 0,
+          marginBreachCount: existing?.marginBreachCount ?? 0,
+          lastSyncedAt: now,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        };
+        await upsertProduct(env.DB, product);
+        await emitEvent(
+          env.DB,
+          'P1_SOURCING',
+          'SUCCESS',
+          `[레이더 역소싱 적재] ${product.catalogCode} ${product.title}`,
+          `${bundleQty === 2 ? '2개입 세트' : '단품'} · 상태 ${initialStatus} · 순이익 ${product.netProfitKrw.toLocaleString()}원`,
+          'PRODUCT',
+          product.id,
+        );
+        return jsonResp(req, env, { product, evaluation }, 201);
       }
 
       if (pathname === '/api/admin/margin/simulate' && req.method === 'POST') {

@@ -23,6 +23,8 @@ import {
   issueAdminSessionToken,
   marginPolicyPatchSchema,
   marginSimulateSchema,
+  marketRadarAnalyzeSchema,
+  marketRadarImportSchema,
   sanitizeConfigForViewer,
   simulatorShockSchema,
   solveBestShippingAndPrice,
@@ -703,6 +705,38 @@ export function createApp(options?: {
       }
       const result = await autopilot.runAutoSourcing(parsed.data);
       res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/market-radar/presets', (_req, res) => {
+    res.json(autopilot.getMarketRadarPresets());
+  });
+
+  app.post('/api/admin/market-radar/analyze', requireAdmin, async (req, res, next) => {
+    try {
+      const parsed = marketRadarAnalyzeSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const result = await autopilot.analyzeMarketRadar(parsed.data);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/market-radar/import', requireAdmin, async (req, res, next) => {
+    try {
+      const parsed = marketRadarImportSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+        return;
+      }
+      const result = await autopilot.importMarketRadarCandidate(parsed.data);
+      res.status(201).json(result);
     } catch (err) {
       next(err);
     }

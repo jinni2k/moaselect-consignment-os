@@ -19,6 +19,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { ApiError, apiRequest } from '../../lib/apiClient';
+import { MarketRadarPanel } from './MarketRadarPanel';
 import {
   formatKrw,
   formatPercent,
@@ -249,6 +250,14 @@ export function SourcingAndProductsTab({
 
   return (
     <div className="space-y-6">
+      {/* Market-First Popular Product Radar & Reverse Sourcing */}
+      <MarketRadarPanel
+        isAuthenticated={isAuthenticated}
+        onRequireAuth={onRequireAuth}
+        onRefresh={onRefresh}
+        onNotify={onNotify}
+      />
+
       {/* 5 Wholesale Suppliers Directory */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
         <h3 className="text-sm font-extrabold text-slate-900">

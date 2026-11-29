@@ -159,3 +159,20 @@ export const simulatorShockSchema = z.object({
   ]),
   value: z.number().optional(),
 });
+
+export const marketRadarAnalyzeSchema = z.object({
+  keyword: z.string().trim().min(1).max(80).optional(),
+  csvText: z.string().max(20000).optional(),
+  customMarketPriceKrw: z.number().int().min(1000).max(5000000).optional(),
+  monthlySearchVolume: z.number().int().min(0).max(50000000).optional(),
+  totalCompetitors: z.number().int().min(0).max(50000000).optional(),
+  limit: z.number().int().min(1).max(20).default(10),
+});
+
+export const marketRadarImportSchema = z.object({
+  supplierItemNo: z.string().trim().min(5).max(30),
+  realMarketPriceKrw: z.number().int().min(1000).max(5000000).optional(),
+  seoTitle: z.string().trim().min(2).max(100).optional(),
+  bundleQty: z.union([z.literal(1), z.literal(2)]).default(1),
+  initialStatus: z.enum(['REVIEW_QUEUE', 'PUBLISHED']).default('REVIEW_QUEUE'),
+});
