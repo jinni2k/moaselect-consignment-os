@@ -428,10 +428,20 @@ export function mapOwnerclanNodeToSupplierItem(node: OwnerclanGraphqlNode): Supp
   const inferred = inferOwnerclanCategoryName(categoryContext);
   const originCountry = normalizeBuyerOriginCountry(node.origin || '중국');
   const rawLeadDays = Number(node.guaranteedShippingPeriod ?? 0);
+  // Ownerclan guaranteedShippingPeriod is the maximum safe-dispatch SLA ceiling ("안전 배송일"), not mean days.
+  // Standard domestic B2B items declare 3 days (80% of live catalog -> ~1.8d average), while 4+ days indicate delayed/overseas lead time.
   const avgDispatchDays =
-    Number.isFinite(rawLeadDays) && rawLeadDays > 0 ? Math.min(5, Math.max(0.5, rawLeadDays)) : 1.2;
+    !Number.isFinite(rawLeadDays) || rawLeadDays <= 0
+      ? 1.5
+      : rawLeadDays <= 1
+        ? 1.0
+        : rawLeadDays === 2
+          ? 1.4
+          : rawLeadDays === 3
+            ? 1.8
+            : Math.min(5, Number((rawLeadDays * 0.85).toFixed(1)));
   const kcCertRequired =
-    /(전기|전동|충전기|히터|온풍기|센서등|랜턴|청소기|가습기|선풍기|주전자|전기포트|제본기|코팅기|어린이|완구|유아|장난감)/.test(
+    /(전기|전동|충전기|히터|온풍기|센서등|랜턴|청소기|가습기|선풍기|전기주전자|전기포트|제본기|코팅기|어린이|완구|유아|장난감)/.test(
       categoryContext,
     ) && !/(거치대|가방|백|파우치|케이스|필름|매트|홀더|선반|정리|스티커|견출지)/.test(title);
 

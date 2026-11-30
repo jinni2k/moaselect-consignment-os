@@ -15,7 +15,7 @@ export const BUYER_FORBIDDEN_WHOLESALE_RE =
 export function normalizeBuyerOriginCountry(rawOrigin?: string | null): string {
   const cleaned = String(rawOrigin ?? '').trim();
   if (!cleaned) return '상세페이지 표기';
-  if (/대한민국|한국|국산|국내산/.test(cleaned)) return '대한민국';
+  if (/대한민국|한국|국산|국내산|^국내(?:[|_\s]|$)/.test(cleaned)) return '대한민국';
 
   // Domeggook ("수입산_아시아_중국") and Ownerclan ("해외|아시아|중국") return hierarchical codes
   if (cleaned.includes('_') || cleaned.includes('|')) {

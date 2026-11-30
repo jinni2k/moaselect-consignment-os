@@ -181,7 +181,7 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
     expect(mapped!.options).toHaveLength(2);
     expect(mapped!.options[1]?.priceDeltaKrw).toBe(1000);
 
-    // Electric appliances / toys should be flagged for KC verification
+    // Electric appliances / toys should be flagged for KC verification, while stovetop stainless kettles should not
     const electricMapped = mapOwnerclanNodeToSupplierItem({
       key: 'W999111',
       name: '무선 스텐 전기주전자 커피포트 1.8L',
@@ -192,6 +192,33 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
     });
     expect(electricMapped?.kcCertRequired).toBe(true);
     expect(electricMapped?.options[0]?.optionName).toBe('기본 구성');
+
+    // Live Ownerclan standard domestic SLA (guaranteedShippingPeriod=3) maps to ~1.8d avg dispatch & "국내|인천|남동구" -> "대한민국"
+    const domesticStandardMapped = mapOwnerclanNodeToSupplierItem({
+      key: 'WFT6SBC',
+      name: '스텐 IH 인덕션 물주전자 4L',
+      price: 26610,
+      status: 'available',
+      origin: '국내|인천|남동구',
+      openmarketSellable: true,
+      guaranteedShippingPeriod: 3,
+      options: [{ optionAttributes: [], price: 26610, quantity: 9999 }],
+    });
+    expect(domesticStandardMapped?.originCountry).toBe('대한민국');
+    expect(domesticStandardMapped?.avgDispatchDays).toBe(1.8);
+    expect(domesticStandardMapped?.kcCertRequired).toBe(false);
+
+    // 4+ day guaranteedShippingPeriod indicates delayed/overseas lead time (>2d policy gate)
+    const slowLeadMapped = mapOwnerclanNodeToSupplierItem({
+      key: 'W999222',
+      name: '해외 예약배송 상품',
+      price: 18000,
+      status: 'available',
+      openmarketSellable: true,
+      guaranteedShippingPeriod: 4,
+      options: [{ optionAttributes: [], price: 18000, quantity: 100 }],
+    });
+    expect(slowLeadMapped?.avgDispatchDays).toBe(3.4);
 
     const vars = buildOwnerclanCreateOrderVariables({
       ...makeSampleOrder(),
