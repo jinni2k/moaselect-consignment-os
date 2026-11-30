@@ -2538,13 +2538,96 @@ export default {
         return jsonResp(req, env, { policy: nextPolicy });
       }
 
+      const mirrorOrderToD1 = async (ord: OrderRecord) => {
+        await env.DB.prepare(
+          `INSERT INTO orders (id, order_number, idempotency_key, status, customer_phone, supplier_order_no, data_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET status = excluded.status, supplier_order_no = excluded.supplier_order_no, data_json = excluded.data_json, updated_at = excluded.updated_at`,
+        )
+          .bind(
+            ord.id,
+            ord.orderNumber,
+            ord.idempotencyKey,
+            ord.status,
+            ord.customerPhone,
+            ord.supplierOrderNo,
+            JSON.stringify(ord),
+            ord.createdAt,
+            ord.updatedAt,
+          )
+          .run();
+      };
+
+      const mirrorLedgerToD1 = async (entry: LedgerEntryRecord) => {
+        await env.DB.prepare(
+          `INSERT INTO ledger_entries (id, order_id, order_number, entry_type, data_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json`,
+        )
+          .bind(
+            entry.id,
+            entry.orderId,
+            entry.orderNumber,
+            entry.entryType,
+            JSON.stringify(entry),
+            entry.createdAt,
+          )
+          .run();
+      };
+
       if (pathname === '/api/admin/orders' && req.method === 'GET') {
+        const cfg = await getConfig(env.DB, env);
+        if (cfg.mode === 'LIVE' && fixedIpBase) {
+          try {
+            const relay = await fetch(`${fixedIpBase}/api/admin/orders`, {
+              headers: { 'x-admin-key': adminKey, Accept: 'application/json' },
+              signal: AbortSignal.timeout(8000),
+            });
+            if (relay.ok) {
+              const payload = (await relay.json()) as { orders?: OrderRecord[] };
+              const liveOrders = Array.isArray(payload.orders) ? payload.orders : [];
+              for (const ord of liveOrders.slice(0, 100)) {
+                await mirrorOrderToD1(ord);
+              }
+              return jsonResp(req, env, { orders: liveOrders });
+            }
+          } catch {
+            // Fallback to D1 cache below
+          }
+        }
         const orders = (await env.DB.prepare('SELECT data_json FROM orders ORDER BY created_at DESC LIMIT 200').all<{ data_json: string }>()).results.map((r) => JSON.parse(r.data_json));
         return jsonResp(req, env, { orders });
       }
 
       if (pathname.startsWith('/api/admin/orders/') && pathname.endsWith('/dispatch') && req.method === 'POST') {
         const orderId = decodeURIComponent(pathname.slice('/api/admin/orders/'.length, -'/dispatch'.length));
+        const cfg = await getConfig(env.DB, env);
+        if (cfg.mode === 'LIVE' && fixedIpBase) {
+          try {
+            const relay = await fetch(`${fixedIpBase}/api/admin/orders/${encodeURIComponent(orderId)}/dispatch`, {
+              method: 'POST',
+              headers: { 'x-admin-key': adminKey, 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: '{}',
+              signal: AbortSignal.timeout(20000),
+            });
+            const payload = (await relay.json().catch(() => ({}))) as { order?: OrderRecord; [k: string]: unknown };
+            if (relay.ok && payload.order) {
+              await mirrorOrderToD1(payload.order);
+              return jsonResp(req, env, payload);
+            }
+            return jsonResp(req, env, payload, relay.status || 502);
+          } catch (err) {
+            return jsonResp(
+              req,
+              env,
+              {
+                error: 'RELAY_DISPATCH_FAILED',
+                message: `고정 IP 실발주 서버 연결 오류: ${err instanceof Error ? err.message : String(err)}`,
+              },
+              502,
+            );
+          }
+        }
         const row = await env.DB.prepare('SELECT data_json FROM orders WHERE id = ? OR order_number = ?')
           .bind(orderId, orderId)
           .first<{ data_json: string }>();
@@ -2561,6 +2644,26 @@ export default {
           .run();
         await emitEvent(env.DB, 'P3_AUTO_DISPATCH', 'SUCCESS', `[수동 발주 처리] ${order.orderNumber}`, order.notes, 'ORDER', order.id);
         return jsonResp(req, env, { order });
+      }
+
+      if (pathname === '/api/admin/notifications/test' && req.method === 'POST') {
+        try {
+          const relay = await fetch(`${fixedIpBase}/api/admin/notifications/test`, {
+            method: 'POST',
+            headers: { 'x-admin-key': adminKey, 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: '{}',
+            signal: AbortSignal.timeout(12000),
+          });
+          const payload = await relay.json().catch(() => ({}));
+          return jsonResp(req, env, payload, relay.status || 502);
+        } catch (err) {
+          return jsonResp(
+            req,
+            env,
+            { ok: false, configured: false, message: `알림 릴레이 오류: ${err instanceof Error ? err.message : String(err)}` },
+            502,
+          );
+        }
       }
 
       if (pathname === '/api/admin/claims' && req.method === 'GET') {
@@ -2892,7 +2995,64 @@ export default {
 
       if (pathname === '/api/admin/autopilot/tick' && req.method === 'POST') {
         const body = (await req.json().catch(() => ({}))) as { forceConfirmDelivered?: boolean };
+        const cfg = await getConfig(env.DB, env);
         const sync = await runLiveStockAndMarginSync(env.DB, env);
+
+        if (cfg.mode === 'LIVE' && fixedIpBase) {
+          let mirroredOrders = 0;
+          let mirroredLedger = 0;
+          let gcpTick: Record<string, unknown> | null = null;
+          try {
+            const tickRes = await fetch(`${fixedIpBase}/api/admin/autopilot/tick`, {
+              method: 'POST',
+              headers: { 'x-admin-key': adminKey, 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ forceConfirmDelivered: Boolean(body.forceConfirmDelivered) }),
+              signal: AbortSignal.timeout(30000),
+            });
+            if (tickRes.ok) {
+              gcpTick = (await tickRes.json().catch(() => null)) as Record<string, unknown> | null;
+            }
+            const [ordRes, ldgRes] = await Promise.all([
+              fetch(`${fixedIpBase}/api/admin/orders`, {
+                headers: { 'x-admin-key': adminKey, Accept: 'application/json' },
+                signal: AbortSignal.timeout(10000),
+              }),
+              fetch(`${fixedIpBase}/api/admin/ledger`, {
+                headers: { 'x-admin-key': adminKey, Accept: 'application/json' },
+                signal: AbortSignal.timeout(10000),
+              }),
+            ]);
+            if (ordRes.ok) {
+              const ordPayload = (await ordRes.json().catch(() => ({}))) as { orders?: OrderRecord[] };
+              for (const ord of (ordPayload.orders ?? []).slice(0, 100)) {
+                await mirrorOrderToD1(ord);
+                mirroredOrders += 1;
+              }
+            }
+            if (ldgRes.ok) {
+              const ldgPayload = (await ldgRes.json().catch(() => ({}))) as { entries?: LedgerEntryRecord[] };
+              for (const entry of (ldgPayload.entries ?? []).slice(0, 150)) {
+                await mirrorLedgerToD1(entry);
+                mirroredLedger += 1;
+              }
+            }
+          } catch {
+            // Never fabricate fake tracking numbers in LIVE mode even if relay times out
+          }
+          const gcpFulfillment = asObj(gcpTick?.fulfillment);
+          return jsonResp(req, env, {
+            sync,
+            fulfillment: {
+              shippedCount: asNum(gcpFulfillment.shippedCount, 0),
+              deliveredCount: asNum(gcpFulfillment.deliveredCount, 0),
+              confirmedCount: asNum(gcpFulfillment.confirmedCount, 0),
+            },
+            mirroredFromGcp: { orders: mirroredOrders, ledgerEntries: mirroredLedger },
+            pruning: asObj(gcpTick?.pruning),
+          });
+        }
+
+        // SANDBOX-only mock fulfillment progression
         const orders = (await env.DB.prepare('SELECT data_json FROM orders ORDER BY created_at DESC LIMIT 100').all<{ data_json: string }>()).results.map((r) => JSON.parse(r.data_json) as OrderRecord);
         let shippedCount = 0;
         let confirmedCount = 0;

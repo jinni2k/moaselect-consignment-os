@@ -62,6 +62,9 @@ export function buildDomeggookSetOrderParams(
   creds: Pick<DomeggookCredentials, 'apiKey' | 'userId' | 'market'>,
   sId: string,
   order: OrderRecord,
+  options?: {
+    hasOptionsByItemNo?: Record<string, boolean>;
+  },
 ): URLSearchParams {
   const body = new URLSearchParams();
   body.set('ver', '4.3');
@@ -76,29 +79,33 @@ export function buildDomeggookSetOrderParams(
   body.set('om', 'json');
 
   // Official Domeggook setOrder v4.3 pipe-delimited deliinfo format:
-  // name|email|zip|addr1|addr2|mobile|phone|memo
+  // 수령인이름|이메일|우편번호|기본주소|상세주소|휴대폰번호|전화번호|배송지(상호)명
+  const customerName = sanitizePipeField(order.customerName);
   const phone = sanitizePipeField(order.customerPhone);
   const memo = sanitizePipeField(order.deliveryMemo);
   const deliinfo = [
-    sanitizePipeField(order.customerName),
+    customerName,
     sanitizePipeField(order.customerEmail),
     sanitizePipeField(order.postalCode),
     sanitizePipeField(order.address),
     sanitizePipeField(order.addressDetail),
     phone,
     phone,
-    memo,
+    customerName,
   ].join('|');
   body.set('deliinfo', deliinfo);
 
   // Official Domeggook setOrder v4.3 item[{itemNo}] format:
   // {market}||{hasOption:P|N}||{optionCode}|{qty}||{sellerMsg}||{deliveryMemo}
+  // IMPORTANT: On multi-option items, option #1 has code "00" and MUST send P||00 (not N||00).
   for (const line of order.items) {
     const itemNo = line.supplierItemNo.replace(/\D/g, '') || line.supplierItemNo;
     const rawOpt = sanitizePipeField(line.optionCode);
-    const isStandardNoOpt = !rawOpt || /^DM-\d+-STD$/i.test(rawOpt) || rawOpt === '00';
-    const hasOptFlag = isStandardNoOpt ? 'N' : 'P';
-    const optCode = isStandardNoOpt ? '00' : rawOpt;
+    const isSyntheticSingle = !rawOpt || /^DM-\d+-STD$/i.test(rawOpt) || /^STD$/i.test(rawOpt);
+    const explicitHasOpt = options?.hasOptionsByItemNo?.[itemNo];
+    const hasOptions = typeof explicitHasOpt === 'boolean' ? explicitHasOpt : !isSyntheticSingle;
+    const hasOptFlag = hasOptions ? 'P' : 'N';
+    const optCode = hasOptions ? (isSyntheticSingle ? '00' : rawOpt) : '00';
     body.set(
       `item[${itemNo}]`,
       `${creds.market}||${hasOptFlag}||${optCode}|${line.quantity}||||${memo}`,
@@ -106,6 +113,104 @@ export function buildDomeggookSetOrderParams(
   }
 
   return body;
+}
+
+export function parseDomeggookSetOrderResponse(json: Record<string, unknown>): {
+  supplierOrderNo: string;
+} {
+  if ('errors' in json && json.errors && typeof json.errors === 'object') {
+    const errObj = json.errors as Record<string, unknown>;
+    const code = String(errObj.dcode ?? errObj.code ?? '');
+    const msg = String(errObj.dmessage ?? errObj.message ?? JSON.stringify(json.errors));
+    throw new Error(`도매꾹 setOrder 실패 (${code}): ${msg}`);
+  }
+
+  const root = (json.domeggook ?? json) as Record<string, unknown>;
+  const itemsRaw = root.items;
+  const firstItem = (
+    Array.isArray(itemsRaw) ? itemsRaw[0] : itemsRaw && typeof itemsRaw === 'object' ? itemsRaw : null
+  ) as Record<string, unknown> | null;
+  const ordersRaw = root.orders;
+  const firstOrder = (
+    Array.isArray(ordersRaw) ? ordersRaw[0] : ordersRaw && typeof ordersRaw === 'object' ? ordersRaw : null
+  ) as Record<string, unknown> | null;
+
+  const candidates = [
+    root.orderNo,
+    root.no,
+    root.uid,
+    firstItem?.orderNo,
+    firstItem?.orderUid,
+    firstItem?.no,
+    firstOrder?.orderNo,
+    firstOrder?.no,
+  ];
+  for (const cand of candidates) {
+    const s = cand !== undefined && cand !== null ? String(cand).trim() : '';
+    if (s && s !== '0') {
+      return { supplierOrderNo: s };
+    }
+  }
+  throw new Error(`도매꾹 setOrder 응답에서 주문번호를 확인하지 못했습니다: ${JSON.stringify(json).slice(0, 240)}`);
+}
+
+export function parseDomeggookOrderViewResponse(
+  data: Record<string, unknown>,
+  supplierOrderNo: string,
+): SupplierTrackingInfo {
+  const root = (data.domeggook ?? data) as Record<string, unknown>;
+  const itemsRaw = root.items;
+  const itemObj = (
+    Array.isArray(itemsRaw) ? itemsRaw[0] : itemsRaw && typeof itemsRaw === 'object' ? itemsRaw : {}
+  ) as Record<string, unknown>;
+  const deli = ((itemObj.deli ?? root.deli ?? {}) as Record<string, unknown>);
+
+  const pickStr = (...vals: unknown[]): string | null => {
+    for (const v of vals) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) return String(v);
+    }
+    return null;
+  };
+
+  const tracking = pickStr(
+    deli.invoice,
+    deli.invoiceNo,
+    deli.trackingNo,
+    itemObj.deliInvoice,
+    itemObj.invoice,
+    itemObj.trackingNo,
+    root.invoice,
+    root.trackingNo,
+  );
+  const courier = pickStr(
+    deli.company,
+    deli.courierName,
+    deli.name,
+    itemObj.deliCompany,
+    itemObj.courierName,
+    root.courierName,
+  );
+
+  const statusMode = String(itemObj.statusMode ?? root.statusMode ?? '').trim().toUpperCase();
+  const rawStatus = String(itemObj.status ?? root.status ?? deli.status ?? 'PREPARING');
+
+  let status: SupplierTrackingInfo['status'] = 'PREPARING';
+  if (statusMode === 'DENYBUY' || statusMode === 'DENYSELL' || statusMode === 'WAITDENY' || /취소|CANCEL/i.test(rawStatus)) {
+    status = 'CANCELLED';
+  } else if (statusMode === 'WAITRCPT' || /DELIVERED|배송완료|구매확정/i.test(rawStatus)) {
+    status = 'DELIVERED';
+  } else if (statusMode === 'WAITOK' || /SHIPPED|배송중/i.test(rawStatus) || Boolean(tracking)) {
+    status = tracking ? 'SHIPPED' : 'PREPARING';
+  }
+
+  return {
+    supplierOrderNo,
+    status,
+    courierName: courier,
+    trackingNumber: tracking,
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 export function parseDomeggookItemNo(input: string): string | null {
@@ -337,6 +442,7 @@ export class DomeggookAdapter {
     params: {
       idempotencyKey: string;
       order: OrderRecord;
+      hasOptionsByItemNo?: Record<string, boolean>;
     },
   ): Promise<SupplierOrderDispatchResult> {
     const existing = this.sandboxOrdersByIdempotency.get(params.idempotencyKey);
@@ -355,28 +461,36 @@ export class DomeggookAdapter {
       (params.order.isRemoteArea ? params.order.remoteAreaSurchargeKrw : 0);
 
     if (creds.mode === 'LIVE' && creds.apiKey.trim() && creds.userId.trim()) {
-      const sId = await this.ensureLiveSession(creds);
-      const body = buildDomeggookSetOrderParams(creds, sId, params.order);
+      const submitSetOrder = async (sId: string): Promise<Record<string, unknown>> => {
+        const body = buildDomeggookSetOrderParams(creds, sId, params.order, {
+          hasOptionsByItemNo: params.hasOptionsByItemNo,
+        });
+        const res = await fetch(creds.endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body,
+          signal: AbortSignal.timeout(10000),
+        });
+        return (await res.json()) as Record<string, unknown>;
+      };
 
-      const res = await fetch(creds.endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body,
-        signal: AbortSignal.timeout(10000),
-      });
-      const json = (await res.json()) as Record<string, unknown>;
-      if ('errors' in json) {
-        const errObj = (json.errors ?? {}) as Record<string, unknown>;
-        const code = String(errObj.dcode ?? errObj.code ?? '');
-        const msg = String(errObj.dmessage ?? errObj.message ?? JSON.stringify(json.errors));
-        throw new Error(`도매꾹 setOrder 실패 (${code}): ${msg}`);
+      const hadCached = Boolean(this.cachedSessionId);
+      const sId = await this.ensureLiveSession(creds);
+      let json = await submitSetOrder(sId);
+
+      // If a cached session expired, refresh sId once and retry cleanly
+      if (hadCached && 'errors' in json && json.errors && typeof json.errors === 'object') {
+        const errText = JSON.stringify(json.errors);
+        if (/session|login|로그인|세션/i.test(errText) && !/403|FORBIDDEN|호출 권한/i.test(errText)) {
+          this.cachedSessionId = null;
+          const freshSid = await this.ensureLiveSession(creds);
+          json = await submitSetOrder(freshSid);
+        }
       }
-      const root = (json.domeggook ?? json) as Record<string, unknown>;
-      const orderNo = String(
-        root.orderNo ?? root.no ?? root.uid ?? `DG-LIVE-${Date.now()}`,
-      );
+
+      const parsed = parseDomeggookSetOrderResponse(json);
       return {
-        supplierOrderNo: orderNo,
+        supplierOrderNo: parsed.supplierOrderNo,
         chargedEmoneyKrw: totalSupplierCharge,
         alreadyDispatched: false,
         rawStatus: 'PREPARING',
@@ -431,44 +545,32 @@ export class DomeggookAdapter {
     advanceSimulation = true,
   ): Promise<SupplierTrackingInfo> {
     if (creds.mode === 'LIVE' && creds.apiKey.trim() && creds.userId.trim()) {
-      const sId = await this.ensureLiveSession(creds);
-      const url = new URL(creds.endpoint);
-      url.searchParams.set('ver', '4.1');
-      url.searchParams.set('mode', 'getOrderView');
-      url.searchParams.set('aid', creds.apiKey);
-      url.searchParams.set('id', creds.userId);
-      url.searchParams.set('sId', sId);
-      url.searchParams.set('for', 'buy');
-      url.searchParams.set('no', supplierOrderNo);
-      url.searchParams.set('om', 'json');
-      const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
-      const data = (await res.json()) as Record<string, unknown>;
-      const root = (data.domeggook ?? data) as Record<string, unknown>;
-      const deli = (root.deli ?? {}) as Record<string, unknown>;
-      const tracking =
-        (typeof deli.invoice === 'string' && deli.invoice.trim()) ||
-        (typeof deli.trackingNo === 'string' && deli.trackingNo.trim()) ||
-        (typeof root.trackingNo === 'string' && root.trackingNo.trim()) ||
-        null;
-      const courier =
-        (typeof deli.company === 'string' && deli.company.trim()) ||
-        (typeof deli.courierName === 'string' && deli.courierName.trim()) ||
-        (typeof root.courierName === 'string' && root.courierName.trim()) ||
-        null;
-      const rawStatus = String(root.status ?? deli.status ?? 'PREPARING');
-      const status =
-        /DELIVERED|배송완료|구매확정/i.test(rawStatus)
-          ? 'DELIVERED'
-          : tracking
-            ? 'SHIPPED'
-            : 'PREPARING';
-      return {
-        supplierOrderNo,
-        status,
-        courierName: courier,
-        trackingNumber: tracking,
-        updatedAt: new Date().toISOString(),
+      const queryOrderView = async (sId: string): Promise<Record<string, unknown>> => {
+        const url = new URL(creds.endpoint);
+        url.searchParams.set('ver', '4.1');
+        url.searchParams.set('mode', 'getOrderView');
+        url.searchParams.set('aid', creds.apiKey);
+        url.searchParams.set('id', creds.userId);
+        url.searchParams.set('sId', sId);
+        url.searchParams.set('for', 'buy');
+        url.searchParams.set('no', supplierOrderNo.replace(/\D/g, '') || supplierOrderNo);
+        url.searchParams.set('om', 'json');
+        const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
+        return (await res.json()) as Record<string, unknown>;
       };
+
+      const hadCached = Boolean(this.cachedSessionId);
+      const sId = await this.ensureLiveSession(creds);
+      let data = await queryOrderView(sId);
+      if (hadCached && 'errors' in data && data.errors && typeof data.errors === 'object') {
+        const errText = JSON.stringify(data.errors);
+        if (/session|login|로그인|세션/i.test(errText)) {
+          this.cachedSessionId = null;
+          const freshSid = await this.ensureLiveSession(creds);
+          data = await queryOrderView(freshSid);
+        }
+      }
+      return parseDomeggookOrderViewResponse(data, supplierOrderNo);
     }
 
     let state = this.sandboxOrdersByNo.get(supplierOrderNo);

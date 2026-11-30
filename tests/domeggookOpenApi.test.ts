@@ -1,11 +1,22 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildDomeggookSetLoginParams,
   mapDomeggookItemViewToSupplierItem,
   parseDomeggookMyAssetResponse,
   parseDomeggookSelectOpt,
   parseDomeggookTieredNumber,
+  type OrderRecord,
 } from '../shared/src/index.js';
+import {
+  buildDomeggookSetOrderParams,
+  parseDomeggookOrderViewResponse,
+  parseDomeggookSetOrderResponse,
+} from '../server/src/adapters/domeggookAdapter.js';
+import {
+  buildOwnerclanCreateOrderVariables,
+  parseOwnerclanOrderTrackingResponse,
+} from '../server/src/adapters/extendedPlatformAdapters.js';
+import { TelegramNotifier } from '../server/src/adapters/telegramNotifier.js';
 
 describe('Domeggook Open API v4.6 live payload parser', () => {
   it('parses scalar, string, and tiered price/shipping formats accurately', () => {
@@ -140,5 +151,177 @@ describe('Domeggook Open API v4.6 live payload parser', () => {
     expect(loginParams.get('device')).toBe('Third Party');
     expect(loginParams.get('ip')).toBe('35.212.218.148');
     expect(loginParams.get('om')).toBe('json');
+  });
+
+  it('sends P||00 for multi-option code 00 and N||00 for single-option items, and parses setOrder/getOrderView responses', () => {
+    const baseOrder: OrderRecord = {
+      id: 'ord_test_1',
+      orderNumber: 'MS-20261130-001',
+      idempotencyKey: 'idem_1',
+      salesChannel: 'COUPANG_WING',
+      status: 'PAID',
+      customerName: '홍길동',
+      customerPhone: '010-1234-5678',
+      customerEmail: 'buyer@example.com',
+      postalCode: '06236',
+      address: '서울특별시 강남구 테헤란로 123',
+      addressDetail: '101호',
+      deliveryMemo: '문 앞 보관',
+      isRemoteArea: false,
+      items: [
+        {
+          id: 'oi_1',
+          orderId: 'ord_test_1',
+          productId: 'prd_1',
+          supplierItemNo: '52012278',
+          productTitle: '세면대 선반',
+          optionCode: '00',
+          optionName: '일자형 그레이',
+          quantity: 1,
+          unitSellingPriceKrw: 16900,
+          unitSupplyPriceKrw: 7250,
+          lineRevenueKrw: 16900,
+          lineSupplyCostKrw: 7250,
+          thumbnailUrl: 'https://example.com/a.jpg',
+        },
+        {
+          id: 'oi_2',
+          orderId: 'ord_test_1',
+          productId: 'prd_2',
+          supplierItemNo: '15229512',
+          productTitle: 'PC 받침대',
+          optionCode: 'DM-15229512-STD',
+          optionName: '기본 구성',
+          quantity: 2,
+          unitSellingPriceKrw: 23900,
+          unitSupplyPriceKrw: 10900,
+          lineRevenueKrw: 47800,
+          lineSupplyCostKrw: 21800,
+          thumbnailUrl: 'https://example.com/b.jpg',
+        },
+      ],
+      itemsSubtotalKrw: 64700,
+      customerShippingFeeKrw: 3000,
+      remoteAreaSurchargeKrw: 0,
+      totalPaidKrw: 67700,
+      supplySubtotalKrw: 29050,
+      supplierShippingFeeKrw: 3000,
+      estimatedPgFeeKrw: 0,
+      estimatedChannelFeeKrw: 6900,
+      estimatedVatPayableKrw: 2100,
+      estimatedNetProfitKrw: 20000,
+      estimatedNetMarginRate: 0.3,
+      supplierOrderNo: null,
+      externalChannelOrderNo: '202611300001',
+      courierName: null,
+      trackingNumber: null,
+      slaDispatchDeadlineAt: '2026-12-02T00:00:00.000Z',
+      dispatchedAt: null,
+      shippedAt: null,
+      deliveredAt: null,
+      confirmedAt: null,
+      delayAlertSent: false,
+      notes: '',
+      createdAt: '2026-11-30T00:00:00.000Z',
+      updatedAt: '2026-11-30T00:00:00.000Z',
+    };
+
+    const params = buildDomeggookSetOrderParams(
+      { apiKey: 'aid_1', userId: 'jinni2k', market: 'supply' },
+      'sid_abc',
+      baseOrder,
+      { hasOptionsByItemNo: { '52012278': true, '15229512': false } },
+    );
+    expect(params.get('item[52012278]')).toBe('supply||P||00|1||||문 앞 보관');
+    expect(params.get('item[15229512]')).toBe('supply||N||00|2||||문 앞 보관');
+    expect(params.get('deliinfo')).toBe(
+      '홍길동|buyer@example.com|06236|서울특별시 강남구 테헤란로 123|101호|010-1234-5678|010-1234-5678|홍길동',
+    );
+
+    expect(
+      parseDomeggookSetOrderResponse({ domeggook: { items: { orderNo: '20261130999' } } }),
+    ).toEqual({ supplierOrderNo: '20261130999' });
+    expect(() => parseDomeggookSetOrderResponse({ domeggook: {} })).toThrow(/주문번호/);
+
+    const shipped = parseDomeggookOrderViewResponse(
+      {
+        domeggook: {
+          items: {
+            statusMode: 'WAITOK',
+            status: '배송중',
+            deli: { company: 'CJ대한통운', invoice: '651234567890' },
+          },
+        },
+      },
+      '20261130999',
+    );
+    expect(shipped.status).toBe('SHIPPED');
+    expect(shipped.courierName).toBe('CJ대한통운');
+    expect(shipped.trackingNumber).toBe('651234567890');
+
+    const delivered = parseDomeggookOrderViewResponse(
+      { domeggook: { items: { statusMode: 'WAITRCPT', status: '배송완료' } } },
+      '20261130999',
+    );
+    expect(delivered.status).toBe('DELIVERED');
+
+    // Ownerclan multi-attribute option split & tracking parser
+    const ocOrder: OrderRecord = {
+      ...baseOrder,
+      items: [{ ...baseOrder.items[0]!, supplierItemNo: 'OC-WFT6UZO', optionName: '순백색 유광 / 29cm' }],
+    };
+    const ocVars = buildOwnerclanCreateOrderVariables(ocOrder) as {
+      input: { products: Array<{ itemKey: string; optionAttributes: string[] }> };
+    };
+    expect(ocVars.input.products[0]).toMatchObject({
+      itemKey: 'WFT6UZO',
+      optionAttributes: ['순백색 유광', '29cm'],
+    });
+    const ocTrack = parseOwnerclanOrderTrackingResponse(
+      {
+        data: {
+          order: {
+            key: 'OC-ORD-77',
+            status: 'shipped',
+            products: [{ trackingNumber: '381234567890', shippingCompanyName: '한진택배' }],
+          },
+        },
+      },
+      'OC-ORD-77',
+    );
+    expect(ocTrack.status).toBe('SHIPPED');
+    expect(ocTrack.courierName).toBe('한진택배');
+    expect(ocTrack.trackingNumber).toBe('381234567890');
+  });
+
+  it('sends throttled Telegram alerts safely and handles unconfigured state cleanly', async () => {
+    const unconfigured = new TelegramNotifier({ botToken: '', chatId: '' });
+    const r0 = await unconfigured.sendAlert({ severity: 'INFO', title: '테스트', lines: ['내용'] });
+    expect(r0.ok).toBe(false);
+    expect(r0.configured).toBe(false);
+
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+    const notifier = new TelegramNotifier({
+      botToken: '123456:fake-test-token',
+      chatId: '7949508173',
+      fetchImpl: mockFetch as unknown as typeof fetch,
+    });
+    const r1 = await notifier.sendAlert({
+      severity: 'WARN',
+      title: '잔액 부족',
+      lines: ['잔액 50,000원'],
+      throttleKey: 'low_balance',
+      throttleMs: 60_000,
+    });
+    const r2 = await notifier.sendAlert({
+      severity: 'WARN',
+      title: '잔액 부족',
+      lines: ['잔액 50,000원'],
+      throttleKey: 'low_balance',
+      throttleMs: 60_000,
+    });
+    expect(r1.ok).toBe(true);
+    expect(r2.throttled).toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 });

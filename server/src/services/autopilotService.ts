@@ -70,6 +70,7 @@ import {
   fetchOnchannelItemDetail,
   fetchOnchannelOrderTracking,
   fetchOwnerclanItemDetail,
+  fetchOwnerclanOrderTracking,
   searchOnchannelItems,
   searchOwnerclanItems,
   type ExtendedChannelCredentials,
@@ -77,6 +78,7 @@ import {
   type ExtendedSupplierCredentials,
 } from '../adapters/extendedPlatformAdapters.js';
 import { ConsignmentDatabase, type SourcingAuditRow } from '../db/database.js';
+import { TelegramNotifier, type TelegramSendResult } from '../adapters/telegramNotifier.js';
 
 function uuid(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
@@ -86,12 +88,30 @@ export class AutopilotService {
   public readonly events = new EventEmitter();
   private schedulerHandle: NodeJS.Timeout | null = null;
   private phantomIncidentsBySource = new Map<SupplierSource, number>();
+  public readonly notifier: TelegramNotifier;
 
   constructor(
     public readonly db: ConsignmentDatabase,
     public readonly domeggook: DomeggookAdapter,
     public readonly channels: MarketplaceChannelAdapter,
-  ) {}
+    notifier?: TelegramNotifier,
+  ) {
+    this.notifier = notifier ?? new TelegramNotifier();
+  }
+
+  public async sendTestNotification(): Promise<TelegramSendResult> {
+    const cfg = this.db.getIntegrationConfig();
+    const publishedCount = this.db.listProducts({ status: 'PUBLISHED' }).length;
+    return this.notifier.sendAlert({
+      severity: 'INFO',
+      title: '실시간 주문·발주 알림 연결 확인',
+      lines: [
+        `운영 모드 ${cfg.mode}, 게시 상품 ${publishedCount}종`,
+        `도매꾹 Private API ${cfg.domeggookPrivateApiApproved ? '승인완료' : '대기'}, 이머니 잔액 ${cfg.emoneyBalanceKrw.toLocaleString()}원`,
+        '신규 주문 접수, 자동 발주 성공·실패, 송장 등록, 잔액 부족 시 즉시 알림이 전송됩니다.',
+      ],
+    });
+  }
 
   public getDomeggookCredentials(): DomeggookCredentials {
     const cfg = this.db.getIntegrationConfig();
@@ -927,11 +947,35 @@ export class AutopilotService {
     const cfg = this.db.getIntegrationConfig();
     const creds = this.getDomeggookCredentials();
 
-    // Pre-dispatch live supplier inventory & supply cost re-verification!
+    // Pre-dispatch live supplier inventory & supply cost re-verification (routed by supplierSource)!
     let liveSupplySum = 0;
     let liveShipSum = 0;
+    const hasOptionsByItemNo: Record<string, boolean> = {};
+    const extCreds = this.getExtendedSupplierCredentials();
     for (const line of order.items) {
-      const liveItem = await this.domeggook.fetchItemDetail(creds, line.supplierItemNo);
+      const lineProduct = this.db.getProductById(line.productId);
+      const lineSource = lineProduct?.supplierSource ?? 'DOMEGGOOK';
+      let liveItem: SupplierItemRaw | null = null;
+      if (creds.mode === 'LIVE' && lineSource === 'OWNERCLAN') {
+        liveItem =
+          extCreds.ownerclanEnabled && extCreds.ownerclanApiToken.trim()
+            ? await fetchOwnerclanItemDetail({
+                userId: extCreds.ownerclanUserId,
+                tokenOrPassword: extCreds.ownerclanApiToken,
+                itemKey: line.supplierItemNo,
+              })
+            : null;
+      } else if (creds.mode === 'LIVE' && lineSource === 'ONCHANNEL') {
+        liveItem =
+          extCreds.onchannelEnabled && extCreds.onchannelApiKey.trim()
+            ? await fetchOnchannelItemDetail({
+                apiKey: extCreds.onchannelApiKey,
+                productCode: line.supplierItemNo,
+              })
+            : null;
+      } else {
+        liveItem = await this.domeggook.fetchItemDetail(creds, line.supplierItemNo);
+      }
       const isPhantom = this.domeggook.isPhantomStockoutArmed(line.supplierItemNo);
       const liveOpt = liveItem?.options.find((o) => o.optionCode === line.optionCode);
 
@@ -976,10 +1020,24 @@ export class AutopilotService {
           'ORDER',
           order.id,
         );
+        void this.notifier.sendAlert({
+          severity: 'CRITICAL',
+          title: `유령재고 품절 감지 (${order.orderNumber})`,
+          lines: [
+            `채널 ${order.salesChannel}, 상품 ${line.productTitle} (${line.supplierItemNo})`,
+            `결제금액 ${order.totalPaidKrw.toLocaleString()}원. 판매채널 품절 차단 완료, 마켓 주문 취소 승인을 확인하세요.`,
+          ],
+        });
 
         const refreshed = this.db.getOrderById(order.id)!;
         return { order: refreshed, phantomStockoutClaim: claim };
       }
+
+      const numericItemNo = line.supplierItemNo.replace(/\D/g, '') || line.supplierItemNo;
+      const hasRealOpts =
+        liveItem.options.length > 1 ||
+        (liveItem.options.length === 1 && !/^(?:DM-\d+-STD|STD)$/i.test(liveItem.options[0]!.optionCode));
+      hasOptionsByItemNo[numericItemNo] = hasRealOpts;
 
       liveSupplySum += (liveItem.supplyPriceKrw + (liveOpt?.priceDeltaKrw ?? 0)) * line.quantity;
       liveShipSum = Math.max(liveShipSum, liveItem.supplierShippingFeeKrw);
@@ -1010,16 +1068,27 @@ export class AutopilotService {
         'ORDER',
         order.id,
       );
+      void this.notifier.sendAlert({
+        severity: 'CRITICAL',
+        title: `역마진 차단으로 발주 보류 (${order.orderNumber})`,
+        lines: [
+          `채널 ${order.salesChannel}, 실측 순마진 ${(liveMargin.netMarginRate * 100).toFixed(1)}%`,
+          '자동 발주가 보류되었습니다. 관제센터 또는 마켓에서 확인하세요.',
+        ],
+      });
       return { order };
     }
 
-    // Check Domeggook e-money balance
+    // Determine primary supplier source before e-money check (Domeggook e-money only gates Domeggook orders)
+    const firstProduct = order.items[0] ? this.db.getProductById(order.items[0].productId) : null;
+    const orderSupplierSource = firstProduct?.supplierSource ?? 'DOMEGGOOK';
+
     const requiredEmoney =
       order.supplySubtotalKrw +
       order.supplierShippingFeeKrw +
       (order.isRemoteArea ? order.remoteAreaSurchargeKrw : 0);
 
-    if (cfg.emoneyBalanceKrw < requiredEmoney) {
+    if (orderSupplierSource === 'DOMEGGOOK' && cfg.emoneyBalanceKrw < requiredEmoney) {
       order.status = 'AWAITING_EMONEY';
       order.notes = `도매꾹 예치금 부족(필요 ${requiredEmoney.toLocaleString()}원 / 잔액 ${cfg.emoneyBalanceKrw.toLocaleString()}원)`;
       order.updatedAt = new Date().toISOString();
@@ -1032,12 +1101,20 @@ export class AutopilotService {
         'ORDER',
         order.id,
       );
+      void this.notifier.sendAlert({
+        severity: 'CRITICAL',
+        title: `이머니 잔액 부족 발주 대기 (${order.orderNumber})`,
+        lines: [
+          `필요 금액 ${requiredEmoney.toLocaleString()}원, 현재 잔액 ${cfg.emoneyBalanceKrw.toLocaleString()}원`,
+          '도매꾹 이머니를 충전하면 다음 주기에 자동 발주가 재개됩니다.',
+        ],
+        throttleKey: `emoney_short_${order.id}`,
+        throttleMs: 2 * 60 * 60 * 1000,
+      });
       return { order };
     }
 
     // Execute idempotent supplier dispatch (routed by supplierSource)
-    const firstProduct = order.items[0] ? this.db.getProductById(order.items[0].productId) : null;
-    const orderSupplierSource = firstProduct?.supplierSource ?? 'DOMEGGOOK';
 
     let dispatchResult: {
       supplierOrderNo: string;
@@ -1080,6 +1157,11 @@ export class AutopilotService {
         order.updatedAt = new Date().toISOString();
         this.db.saveOrder(order);
         this.emitEvent('P3_AUTO_DISPATCH', 'CRITICAL', `[오너클랜 자동발주 보류] ${order.orderNumber}`, msg, 'ORDER', order.id);
+        void this.notifier.sendAlert({
+          severity: 'CRITICAL',
+          title: `오너클랜 자동발주 실패 (${order.orderNumber})`,
+          lines: [`채널 ${order.salesChannel}, 수령인 ${order.customerName}`, `사유 ${msg}`],
+        });
         return { order };
       }
     } else if (creds.mode === 'LIVE' && orderSupplierSource === 'ONCHANNEL') {
@@ -1135,6 +1217,7 @@ export class AutopilotService {
         dispatchResult = await this.domeggook.placeConsignmentOrder(creds, {
           idempotencyKey: `dispatch_${order.idempotencyKey}`,
           order,
+          hasOptionsByItemNo,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1150,23 +1233,60 @@ export class AutopilotService {
             'ORDER',
             order.id,
           );
+          void this.notifier.sendAlert({
+            severity: 'CRITICAL',
+            title: `도매꾹 권한 오류 수동발주 필요 (${order.orderNumber})`,
+            lines: [msg],
+          });
           return { order };
         }
-        throw err;
+        order.notes = `도매꾹 자동발주 실패 보류 (${msg}) — 수동 확인 필요`;
+        order.updatedAt = new Date().toISOString();
+        this.db.saveOrder(order);
+        this.emitEvent(
+          'P3_AUTO_DISPATCH',
+          'CRITICAL',
+          `[도매꾹 자동발주 실패 보류] ${order.orderNumber}`,
+          msg,
+          'ORDER',
+          order.id,
+        );
+        void this.notifier.sendAlert({
+          severity: 'CRITICAL',
+          title: `도매꾹 자동발주 실패 (${order.orderNumber})`,
+          lines: [
+            `채널 ${order.salesChannel}, 수령인 ${order.customerName}`,
+            `사유 ${msg}`,
+            '도매꾹 주문 생성이 보류되어 마켓 발주확인이 전송되지 않았습니다. 즉시 확인하세요.',
+          ],
+        });
+        return { order };
       }
     }
 
     if (!dispatchResult.alreadyDispatched) {
-      cfg.emoneyBalanceKrw = Math.max(0, cfg.emoneyBalanceKrw - dispatchResult.chargedEmoneyKrw);
-      this.db.saveIntegrationConfig(cfg);
+      if (orderSupplierSource === 'DOMEGGOOK') {
+        cfg.emoneyBalanceKrw = Math.max(0, cfg.emoneyBalanceKrw - dispatchResult.chargedEmoneyKrw);
+        this.db.saveIntegrationConfig(cfg);
 
-      if (cfg.emoneyBalanceKrw < policy.minEmoneyBalanceKrw) {
-        this.emitEvent(
-          'P3_AUTO_DISPATCH',
-          'WARN',
-          '도매꾹 e-money 안전잔고 하회 경보',
-          `현재 예치금 ${cfg.emoneyBalanceKrw.toLocaleString()}원이 최소 안전기준(${policy.minEmoneyBalanceKrw.toLocaleString()}원) 미만입니다.`,
-        );
+        if (cfg.emoneyBalanceKrw < policy.minEmoneyBalanceKrw) {
+          this.emitEvent(
+            'P3_AUTO_DISPATCH',
+            'WARN',
+            '도매꾹 e-money 안전잔고 하회 경보',
+            `현재 예치금 ${cfg.emoneyBalanceKrw.toLocaleString()}원이 최소 안전기준(${policy.minEmoneyBalanceKrw.toLocaleString()}원) 미만입니다.`,
+          );
+          void this.notifier.sendAlert({
+            severity: 'WARN',
+            title: '도매꾹 이머니 안전잔고 하회',
+            lines: [
+              `현재 잔액 ${cfg.emoneyBalanceKrw.toLocaleString()}원 (안전기준 ${policy.minEmoneyBalanceKrw.toLocaleString()}원)`,
+              '연속 주문 대비 이머니 충전을 권장합니다.',
+            ],
+            throttleKey: 'emoney_low_floor',
+            throttleMs: 6 * 60 * 60 * 1000,
+          });
+        }
       }
 
       for (const line of order.items) {
@@ -1200,6 +1320,16 @@ export class AutopilotService {
       'ORDER',
       order.id,
     );
+    void this.notifier.sendAlert({
+      severity: 'SUCCESS',
+      title: `자동 발주 완료 (${order.orderNumber})`,
+      lines: [
+        `채널 ${order.salesChannel}, 공급사 주문번호 ${dispatchResult.supplierOrderNo}`,
+        `상품 ${order.items.map((i) => `${i.productTitle} (${i.optionName} x${i.quantity})`).join(', ')}`,
+        `결제 ${order.totalPaidKrw.toLocaleString()}원, 예상 순이익 ${order.estimatedNetProfitKrw.toLocaleString()}원`,
+        `이머니 차감 ${dispatchResult.chargedEmoneyKrw.toLocaleString()}원, 잔액 ${cfg.emoneyBalanceKrw.toLocaleString()}원`,
+      ],
+    });
 
     return { order };
   }
@@ -1352,10 +1482,19 @@ export class AutopilotService {
         try {
           const firstItem = order.items[0];
           const prod = firstItem ? this.db.getProductById(firstItem.productId) : null;
+          const isOwnerclanOrder = creds.mode === 'LIVE' && prod?.supplierSource === 'OWNERCLAN';
           const isOnchannelOrder =
             creds.mode === 'LIVE' &&
             (prod?.supplierSource === 'ONCHANNEL' || /^(MO|GO)_/i.test(order.supplierOrderNo));
-          if (isOnchannelOrder) {
+          if (isOwnerclanOrder) {
+            const ext = this.getExtendedSupplierCredentials();
+            if (!ext.ownerclanEnabled || !ext.ownerclanApiToken.trim()) continue;
+            track = await fetchOwnerclanOrderTracking({
+              userId: ext.ownerclanUserId,
+              tokenOrPassword: ext.ownerclanApiToken,
+              orderKey: order.supplierOrderNo,
+            });
+          } else if (isOnchannelOrder) {
             const ext = this.getExtendedSupplierCredentials();
             if (!ext.onchannelEnabled || !ext.onchannelApiKey.trim()) continue;
             track = await fetchOnchannelOrderTracking({
@@ -1388,6 +1527,14 @@ export class AutopilotService {
             'ORDER',
             order.id,
           );
+          void this.notifier.sendAlert({
+            severity: 'SUCCESS',
+            title: `송장 자동 등록 완료 (${order.orderNumber})`,
+            lines: [
+              `채널 ${order.salesChannel}, 택배사 ${track.courierName ?? '확인중'}, 송장 ${track.trackingNumber}`,
+              pushRes.pushed ? '판매채널 송장 역전송 완료' : `송장 역전송 상태 ${pushRes.note || '재시도 예정'}`,
+            ],
+          });
         } else if (track.status === 'DELIVERED') {
           order.status = 'DELIVERED';
           order.courierName = track.courierName ?? order.courierName;
@@ -1973,6 +2120,16 @@ export class AutopilotService {
         `마켓 주문 자동 수집·발주 완료 (쿠팡 ${cpStats.ingestedCount}건 / 네이버 ${nvStats.ingestedCount}건)`,
         `공급사 자동발주 ${cpStats.dispatchedCount + nvStats.dispatchedCount}건, 마켓 발주확인 ${cpStats.acknowledgedCount + nvStats.acknowledgedCount}건 처리 완료.`,
       );
+      void this.notifier.sendAlert({
+        severity: 'INFO',
+        title: `신규 마켓 주문 수집 (쿠팡 ${cpStats.ingestedCount}건 / 네이버 ${nvStats.ingestedCount}건)`,
+        lines: [
+          `공급사 자동발주 ${cpStats.dispatchedCount + nvStats.dispatchedCount}건, 마켓 발주확인 ${cpStats.acknowledgedCount + nvStats.acknowledgedCount}건`,
+          ...ingestedOrders.slice(0, 5).map(
+            (o) => `${o.salesChannel} ${o.orderNumber} (${o.status}) ${o.totalPaidKrw.toLocaleString()}원`,
+          ),
+        ],
+      });
     }
 
     return {

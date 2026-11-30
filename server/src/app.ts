@@ -973,6 +973,15 @@ export function createApp(options?: {
     }
   });
 
+  app.post('/api/admin/notifications/test', requireAdmin, async (_req, res, next) => {
+    try {
+      const result = await autopilot.sendTestNotification();
+      res.status(result.ok ? 200 : result.configured ? 502 : 400).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.put('/api/admin/products/mirror', requireApiKeyOnly, (req, res) => {
     const product = req.body?.product;
     if (!product || typeof product !== 'object' || !product.id || !product.supplierItemNo) {

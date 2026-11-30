@@ -120,7 +120,7 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
 
     const deliinfo = params.get('deliinfo') ?? '';
     expect(deliinfo).toBe(
-      '홍길동 테스트|buyer@example.com|06134|서울특별시 강남구 테헤란로 123|101호|010-1234-5678|010-1234-5678|문 앞 보관',
+      '홍길동 테스트|buyer@example.com|06134|서울특별시 강남구 테헤란로 123|101호|010-1234-5678|010-1234-5678|홍길동 테스트',
     );
     expect(params.get('item[52012278]')).toBe('supply||P||01|2||||문 앞 보관');
     expect(params.get('item[39012841]')).toBe('supply||N||00|1||||문 앞 보관');

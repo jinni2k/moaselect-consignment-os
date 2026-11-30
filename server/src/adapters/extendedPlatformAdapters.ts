@@ -715,7 +715,13 @@ export function buildOwnerclanCreateOrderVariables(order: OrderRecord): Record<s
       },
       products: order.items.map((line) => ({
         itemKey: line.supplierItemNo.replace(/^OC-/i, ''),
-        optionAttributes: line.optionName && line.optionName !== '기본 구성' ? [line.optionName] : [],
+        optionAttributes:
+          line.optionName && line.optionName.trim() !== '기본 구성'
+            ? line.optionName
+                .split(/\s*\/\s*/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [],
         quantity: line.quantity,
       })),
       recipient: {
@@ -732,6 +738,116 @@ export function buildOwnerclanCreateOrderVariables(order: OrderRecord): Record<s
       ordererNote: order.deliveryMemo || '',
     },
   };
+}
+
+export function parseOwnerclanOrderTrackingResponse(
+  parsed: {
+    data?: {
+      order?: {
+        key?: string;
+        status?: string;
+        products?: Array<{
+          trackingNumber?: string | null;
+          shippingCompanyName?: string | null;
+          shippedDate?: number | string | null;
+        }>;
+      } | null;
+    };
+  },
+  orderKey: string,
+): {
+  supplierOrderNo: string;
+  status: 'PREPARING' | 'SHIPPED' | 'DELIVERED' | 'CANCELLED';
+  courierName: string | null;
+  trackingNumber: string | null;
+  updatedAt: string;
+} {
+  const ord = parsed.data?.order;
+  const prod = Array.isArray(ord?.products)
+    ? ord.products.find((p) => Boolean(p?.trackingNumber?.trim())) ?? ord.products[0]
+    : undefined;
+  const trackingNumber = prod?.trackingNumber?.trim() || null;
+  const courierName = prod?.shippingCompanyName?.trim() || null;
+  const rawStatus = String(ord?.status ?? '').trim().toLowerCase();
+
+  let status: 'PREPARING' | 'SHIPPED' | 'DELIVERED' | 'CANCELLED' = 'PREPARING';
+  if (/cancel|refund|deny/.test(rawStatus)) {
+    status = 'CANCELLED';
+  } else if (/deliver|complete|done/.test(rawStatus)) {
+    status = 'DELIVERED';
+  } else if (/ship|transit/.test(rawStatus) || Boolean(trackingNumber)) {
+    status = trackingNumber ? 'SHIPPED' : 'PREPARING';
+  }
+
+  return {
+    supplierOrderNo: ord?.key || orderKey,
+    status,
+    courierName,
+    trackingNumber,
+    updatedAt: nowIso(),
+  };
+}
+
+export async function fetchOwnerclanOrderTracking(params: {
+  userId: string;
+  tokenOrPassword: string;
+  orderKey: string;
+}): Promise<{
+  supplierOrderNo: string;
+  status: 'PREPARING' | 'SHIPPED' | 'DELIVERED' | 'CANCELLED';
+  courierName: string | null;
+  trackingNumber: string | null;
+  updatedAt: string;
+}> {
+  const auth = await resolveOwnerclanBearerToken({
+    userId: params.userId,
+    tokenOrPassword: params.tokenOrPassword,
+  });
+  if (!auth.ok || !auth.token) {
+    throw new Error(auth.message);
+  }
+  const query = `
+    query ($key: ID!) {
+      order(key: $key) {
+        key
+        status
+        products {
+          trackingNumber
+          shippingCompanyName
+          shippedDate
+        }
+      }
+    }
+  `;
+  const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${auth.token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({ query, variables: { key: params.orderKey } }),
+    signal: AbortSignal.timeout(10000),
+  });
+  const parsed = (await res.json().catch(() => ({}))) as {
+    data?: {
+      order?: {
+        key?: string;
+        status?: string;
+        products?: Array<{
+          trackingNumber?: string | null;
+          shippingCompanyName?: string | null;
+          shippedDate?: number | string | null;
+        }>;
+      } | null;
+    };
+    errors?: Array<{ message?: string }>;
+  };
+  if (!res.ok || parsed.errors?.length) {
+    const errMsg = parsed.errors?.[0]?.message || `HTTP ${res.status}`;
+    throw new Error(`오너클랜 주문 송장 조회 실패 (${errMsg})`);
+  }
+  return parseOwnerclanOrderTrackingResponse(parsed, params.orderKey);
 }
 
 export async function createOwnerclanOrder(params: {
@@ -780,6 +896,8 @@ export async function createOwnerclanOrder(params: {
   };
 }
 
+let cachedOwnerclanHealth: { expiresAt: number; result: SinglePlatformHealthResult } | null = null;
+
 export async function checkOwnerclanHealth(params: {
   enabled: boolean;
   userId: string;
@@ -792,6 +910,9 @@ export async function checkOwnerclanHealth(params: {
   }
   if (!params.enabled) {
     return notConnected(false, true, '오너클랜 토큰은 저장되었으나 연동 사용 스위치가 꺼져 있음');
+  }
+  if (cachedOwnerclanHealth && Date.now() < cachedOwnerclanHealth.expiresAt) {
+    return cachedOwnerclanHealth.result;
   }
 
   const auth = await resolveOwnerclanBearerToken({
@@ -839,7 +960,7 @@ export async function checkOwnerclanHealth(params: {
     }
 
     if (res.ok && parsed.data?.allItems && (!parsed.errors || parsed.errors.length === 0)) {
-      return {
+      const okResult: SinglePlatformHealthResult = {
         ok: true,
         state: 'LIVE_CONNECTED',
         configured: true,
@@ -847,6 +968,8 @@ export async function checkOwnerclanHealth(params: {
         message: `오너클랜 GraphQL v1 실연동 인증 완료 (${auth.issuedViaAuth ? 'ID/PW 자동 토큰 발급 + ' : ''}allItems 상품 조회 권한 확인)`,
         checkedAt: nowIso(),
       };
+      cachedOwnerclanHealth = { expiresAt: Date.now() + 25_000, result: okResult };
+      return okResult;
     }
 
     const errMsg = parsed.errors?.[0]?.message || `HTTP ${res.status}`;
