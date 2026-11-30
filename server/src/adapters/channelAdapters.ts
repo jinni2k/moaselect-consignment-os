@@ -531,7 +531,7 @@ export function buildNaverSmartStorePayload(
         qualityAssuranceStandard: '관련 법령 및 소비자분쟁해결기준에 따름',
         compensationProcedure: '관련 법령 및 소비자분쟁해결기준에 따름',
         troubleShootingContents: '마켓스탑 고객센터 1:1 문의',
-        itemName: safeTitle,
+        itemName: safeTitle.slice(0, 48).trim(),
         modelName: cleanModelCode,
         certificateDetails: product.kcCertNumber ?? '해당없음',
         manufacturer: '상세페이지 표기',
