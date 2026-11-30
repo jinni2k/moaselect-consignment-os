@@ -48,6 +48,27 @@ export function sanitizeBuyerFacingText(rawText: string): string {
   return cleaned;
 }
 
+const WHOLESALE_MODEL_HYPHEN_RE = /\b[A-Z]{1,5}-\d[A-Z0-9-]{2,}\b/gi;
+const WHOLESALE_MODEL_MIXED_RE =
+  /\b(?=[A-Za-z0-9+_-]{6,}\b)(?=.*[A-Za-z])(?=.*\d)(?!(?:\d+(?:cm|mm|ml|kg|mg|gb|tb|mb|mah|hz|w|v|l|ea|p|pk|pcs|set|in|inch))\b)[A-Za-z0-9+_-]+\b/gi;
+
+/**
+ * Strips raw wholesale/supplier catalog codes (e.g. DD-10685, CHAM5063320, zac6340Gr,
+ * UI50QX58, (113545)) from marketplace titles to prevent Coupang from auto-binding our
+ * listing to wholesale-clone low-price item-winner catalogs while keeping real specs
+ * (24cm, 11mm, A4, 304, 14단, 900ml).
+ */
+export function stripWholesaleCatalogCodes(rawTitle: string): string {
+  const cleaned = String(rawTitle ?? '')
+    .replace(/\(\s*\d{4,10}\s*\)/g, ' ')
+    .replace(/\[[^\]]{1,24}\]/g, ' ')
+    .replace(WHOLESALE_MODEL_HYPHEN_RE, ' ')
+    .replace(WHOLESALE_MODEL_MIXED_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || String(rawTitle ?? '').trim();
+}
+
 export function sanitizeProductTitle(rawTitle: string): string {
   let cleaned = rawTitle;
   for (const pattern of TITLE_SPAM_PATTERNS) {

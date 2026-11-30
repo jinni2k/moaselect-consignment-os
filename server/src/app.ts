@@ -689,6 +689,32 @@ export function createApp(options?: {
     res.json({ product });
   });
 
+  app.patch('/api/admin/products/:id/market-price', requireAdmin, async (req, res, next) => {
+    try {
+      const marketReferencePriceKrw = Number(req.body?.marketReferencePriceKrw);
+      if (!Number.isFinite(marketReferencePriceKrw) || marketReferencePriceKrw < 1000) {
+        res.status(400).json({
+          error: 'VALIDATION_ERROR',
+          message: '유효한 실시장가(1,000원 이상)를 입력하세요.',
+        });
+        return;
+      }
+      const result = await autopilot.applyVerifiedMarketPriceAndSync({
+        productId: String(req.params.id),
+        marketReferencePriceKrw,
+        pushLiveChannels: Boolean(req.body?.pushLiveChannels),
+        autoPauseIfBreached:
+          typeof req.body?.autoPauseIfBreached === 'boolean'
+            ? req.body.autoPauseIfBreached
+            : true,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get('/api/admin/sourcing/audits', requireAdmin, (_req, res) => {
     res.json({
       audits: db.listSourcingAudits(80),

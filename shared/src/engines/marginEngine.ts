@@ -335,6 +335,26 @@ export function solvePriceForTarget(params: SolvePriceParams): number {
   return candidate;
 }
 
+export function applyCompetitiveCeilingEnding(
+  maxPriceKrw: number,
+  ending: PsychologicalEnding,
+): number {
+  const floor100 = Math.floor(Math.max(100, maxPriceKrw) / 100) * 100;
+  if (ending === 'NONE') {
+    return Math.floor(Math.max(100, maxPriceKrw));
+  }
+  if (ending === 'ROUND_100') {
+    return floor100;
+  }
+  // END_900: largest ...900 price <= maxPriceKrw (e.g., 32,480 -> 31,900; 53,830 -> 52,900)
+  const baseThousand = Math.floor(floor100 / 1000) * 1000;
+  const candidate = baseThousand + 900;
+  if (candidate <= floor100) {
+    return candidate;
+  }
+  return Math.max(900, baseThousand - 100);
+}
+
 export function solveBestShippingAndPrice(params: {
   supplyPriceKrw: number;
   supplierShippingFeeKrw: number;
@@ -361,11 +381,14 @@ export function solveBestShippingAndPrice(params: {
   });
 
   const effectiveCustomerShipping =
-    paidShippingPrice >= params.policy.freeShippingThresholdKrw
+    paidShippingPrice >= params.policy.freeShippingThresholdKrw ||
+    (params.supplierShippingFeeKrw === 0 &&
+      paidShippingPrice + params.policy.customerShippingFeeKrw >=
+        params.policy.freeShippingThresholdKrw)
       ? 0
       : params.policy.customerShippingFeeKrw;
 
-  const finalPrice =
+  let finalPrice =
     effectiveCustomerShipping === 0
       ? solvePriceForTarget({
           supplyPriceKrw: params.supplyPriceKrw,
@@ -379,7 +402,7 @@ export function solveBestShippingAndPrice(params: {
         })
       : paidShippingPrice;
 
-  const margin = calculateMarginBreakdown({
+  let margin = calculateMarginBreakdown({
     sellingPriceKrw: finalPrice,
     customerShippingFeeKrw: effectiveCustomerShipping,
     supplyPriceKrw: params.supplyPriceKrw,
@@ -391,6 +414,55 @@ export function solveBestShippingAndPrice(params: {
     channelFeeRateOverride: params.channelFeeRateOverride,
     policy: params.policy,
   });
+
+  // Competitive step-down: if target margin pushes price above real market price,
+  // try stepping down to beat/match marketReferencePriceKrw while still clearing minNetMarginRate & minNetProfitKrw.
+  if (
+    params.marketReferencePriceKrw > 0 &&
+    finalPrice > params.marketReferencePriceKrw
+  ) {
+    const minSafePrice = solvePriceForTarget({
+      supplyPriceKrw: params.supplyPriceKrw,
+      supplierShippingFeeKrw: params.supplierShippingFeeKrw,
+      customerShippingFeeKrw: effectiveCustomerShipping,
+      taxInvoiceAvailable: params.taxInvoiceAvailable,
+      categoryName: params.categoryName,
+      salesChannel: params.salesChannel,
+      policy: params.policy,
+      targetMarginRate: params.policy.minNetMarginRate,
+      minProfitKrw: params.policy.minNetProfitKrw,
+      channelFeeRateOverride: params.channelFeeRateOverride,
+    });
+    const maxAllowedMarket = Math.floor(
+      params.marketReferencePriceKrw * params.policy.maxMarketPriceRatio,
+    );
+    if (minSafePrice <= maxAllowedMarket) {
+      const underWinner = applyCompetitiveCeilingEnding(
+        params.marketReferencePriceKrw,
+        params.policy.psychologicalEnding,
+      );
+      const competitivePrice = Math.max(
+        minSafePrice,
+        Math.min(finalPrice, underWinner >= minSafePrice ? underWinner : minSafePrice),
+      );
+      const competitiveMargin = calculateMarginBreakdown({
+        sellingPriceKrw: competitivePrice,
+        customerShippingFeeKrw: effectiveCustomerShipping,
+        supplyPriceKrw: params.supplyPriceKrw,
+        supplierShippingFeeKrw: params.supplierShippingFeeKrw,
+        marketReferencePriceKrw: params.marketReferencePriceKrw,
+        taxInvoiceAvailable: params.taxInvoiceAvailable,
+        categoryName: params.categoryName,
+        salesChannel: params.salesChannel,
+        channelFeeRateOverride: params.channelFeeRateOverride,
+        policy: params.policy,
+      });
+      if (competitiveMargin.isMarginSafe) {
+        finalPrice = competitivePrice;
+        margin = competitiveMargin;
+      }
+    }
+  }
 
   return {
     sellingPriceKrw: finalPrice,

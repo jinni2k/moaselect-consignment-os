@@ -699,7 +699,7 @@ export interface MarketCompetitorSample {
 export interface MarketDemandSignal {
   keyword: string;
   categoryName: string;
-  source: 'NAVER_SHOPPING_API' | 'USER_BENCHMARK' | 'CURATED_BENCHMARK';
+  source: 'NAVER_SHOPPING_API' | 'ENURI_LIVE_MARKET' | 'USER_BENCHMARK' | 'CURATED_BENCHMARK';
   totalCompetitors: number;
   monthlySearchVolume: number | null;
   competitionRatio: number | null;

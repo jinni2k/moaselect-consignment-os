@@ -6,6 +6,7 @@ import {
   isRealExternalProductId,
   normalizeBuyerOriginCountry,
   sanitizeBuyerFacingText,
+  stripWholesaleCatalogCodes,
   type AdapterMode,
   type ChannelListingPlan,
   type ChannelUploadMode,
@@ -311,7 +312,7 @@ export function buildCoupangWingProductPayload(
     '';
   const displayCategoryCode =
     options?.displayCategoryCodeOverride || Number(plan.displayCategoryCode) || 77832;
-  const safeTitle = product.title.slice(0, 100);
+  const safeTitle = stripWholesaleCatalogCodes(sanitizeBuyerFacingText(product.title)).slice(0, 100);
   const rawOptions =
     product.options.length > 0
       ? product.options
@@ -459,7 +460,7 @@ export function buildNaverSmartStorePayload(
     : (NAVER_LEAF_CATEGORY_IDS[product.categoryName] ?? '50004540');
   const asPhone = creds?.asContactPhone?.trim() || process.env.SELLER_CS_PHONE?.trim() || '';
   const asPhoneDigits = asPhone.replace(/\D/g, '') || asPhone;
-  const safeTitle = product.title.slice(0, 100);
+  const safeTitle = stripWholesaleCatalogCodes(sanitizeBuyerFacingText(product.title)).slice(0, 100);
   const salePrice = roundToTen(plan.recommendedSellingPriceKrw);
   const isKoreaOrigin =
     product.originCountry.includes('대한민국') ||
@@ -1119,7 +1120,22 @@ export class MarketplaceChannelAdapter {
           } else {
             const messages: string[] = [];
             let allOk = true;
-            for (const vid of vids) {
+            const detailItems = detail.items ?? [];
+            const activeOptions = product.options.filter((o) => o.active && o.stockQty > 0);
+            const optionList = activeOptions.length > 0 ? activeOptions : product.options;
+            const cleanCatalogCode = product.catalogCode.replace(/\s+/g, '') || 'MS-STD';
+            for (let idx = 0; idx < vids.length; idx += 1) {
+              const vid = vids[idx]!;
+              const detailItem = detailItems.find((it) => it.vendorItemId === vid) ?? detailItems[idx];
+              const matchedOpt =
+                optionList.find(
+                  (o) =>
+                    detailItem?.externalVendorSku &&
+                    detailItem.externalVendorSku === `${cleanCatalogCode}-${o.optionCode}`.replace(/\s+/g, ''),
+                ) ?? optionList[idx];
+              const optDelta = matchedOpt?.sellingDeltaKrw ?? 0;
+              const optSalePrice = roundToTen(wingPlan.recommendedSellingPriceKrw + optDelta);
+              const optStockQty = matchedOpt ? Math.max(0, matchedOpt.stockQty) : product.stockQty;
               if (action === 'OUT_OF_STOCK') {
                 const qRes = await updateCoupangVendorItemQuantity(auth, vid, 0);
                 const sRes = await stopCoupangVendorItemSale(auth, vid);
@@ -1133,22 +1149,22 @@ export class MarketplaceChannelAdapter {
                 const pRes = await updateCoupangVendorItemPrice(
                   auth,
                   vid,
-                  wingPlan.recommendedSellingPriceKrw,
+                  optSalePrice,
                   true,
                 );
-                const qRes = await updateCoupangVendorItemQuantity(auth, vid, product.stockQty);
+                const qRes = await updateCoupangVendorItemQuantity(auth, vid, optStockQty);
                 if (!pRes.ok || !qRes.ok) allOk = false;
                 messages.push(
-                  `${vid}:${wingPlan.recommendedSellingPriceKrw}원(${pRes.ok ? 'OK' : pRes.status})`,
+                  `${vid}:${optSalePrice}원(${pRes.ok ? 'OK' : pRes.status})`,
                 );
               } else if (action === 'RESTOCK') {
-                const qRes = await updateCoupangVendorItemQuantity(auth, vid, product.stockQty);
+                const qRes = await updateCoupangVendorItemQuantity(auth, vid, optStockQty);
                 const rRes =
                   product.status === 'PUBLISHED'
                     ? await resumeCoupangVendorItemSale(auth, vid)
                     : { ok: true, status: 200 };
                 if (!qRes.ok || !rRes.ok) allOk = false;
-                messages.push(`${vid}:재고${product.stockQty}+재개(${rRes.ok ? 'OK' : rRes.status})`);
+                messages.push(`${vid}:재고${optStockQty}+재개(${rRes.ok ? 'OK' : rRes.status})`);
               }
             }
             result.coupang.ok = allOk;

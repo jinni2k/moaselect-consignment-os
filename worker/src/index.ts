@@ -758,38 +758,54 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
       continue;
     }
 
+    const effectiveMarketRefKrw =
+      product.marketReferencePriceKrw > 0 &&
+      product.marketReferencePriceKrw < live.marketReferencePriceKrw
+        ? product.marketReferencePriceKrw
+        : live.marketReferencePriceKrw;
+    const effectiveLive: SupplierItemRaw = {
+      ...live,
+      marketReferencePriceKrw: effectiveMarketRefKrw,
+    };
+    updated.marketReferencePriceKrw = effectiveMarketRefKrw;
+
     const currentMargin = calculateMarginBreakdown({
       sellingPriceKrw: updated.sellingPriceKrw,
       customerShippingFeeKrw: updated.customerShippingFeeKrw,
-      supplyPriceKrw: live.supplyPriceKrw,
-      supplierShippingFeeKrw: live.supplierShippingFeeKrw,
-      marketReferencePriceKrw: live.marketReferencePriceKrw,
-      taxInvoiceAvailable: live.taxInvoiceAvailable,
-      categoryName: live.categoryName,
+      supplyPriceKrw: effectiveLive.supplyPriceKrw,
+      supplierShippingFeeKrw: effectiveLive.supplierShippingFeeKrw,
+      marketReferencePriceKrw: effectiveMarketRefKrw,
+      taxInvoiceAvailable: effectiveLive.taxInvoiceAvailable,
+      categoryName: effectiveLive.categoryName,
       salesChannel: 'OWN_MALL',
       policy,
     });
 
-    updated.channelPlans = preserveRealExternalChannelIds(
-      buildChannelListingPlans(live, policy, true, {
+    const refreshedPlans = preserveRealExternalChannelIds(
+      buildChannelListingPlans(effectiveLive, policy, true, {
         coupangOutboundCode: cfg.coupangOutboundCode,
         coupangReturnCenterCode: cfg.coupangReturnCenterCode,
       }),
       product.channelPlans,
     );
+    updated.channelPlans =
+      updated.status === 'PAUSED_MARGIN_BREACH'
+        ? refreshedPlans.map((cp) => ({ ...cp, status: 'BLOCKED_MARGIN' }))
+        : refreshedPlans;
 
     if (!currentMargin.isAboveHardFloor) {
       const solved = solveBestShippingAndPrice({
-        supplyPriceKrw: live.supplyPriceKrw,
-        supplierShippingFeeKrw: live.supplierShippingFeeKrw,
-        marketReferencePriceKrw: live.marketReferencePriceKrw,
-        taxInvoiceAvailable: live.taxInvoiceAvailable,
-        categoryName: live.categoryName,
+        supplyPriceKrw: effectiveLive.supplyPriceKrw,
+        supplierShippingFeeKrw: effectiveLive.supplierShippingFeeKrw,
+        marketReferencePriceKrw: effectiveMarketRefKrw,
+        taxInvoiceAvailable: effectiveLive.taxInvoiceAvailable,
+        categoryName: effectiveLive.categoryName,
         salesChannel: 'OWN_MALL',
         policy,
       });
       if (policy.autoRepriceEnabled && solved.margin.isMarginSafe) {
         updated.sellingPriceKrw = solved.sellingPriceKrw;
+        updated.customerShippingFeeKrw = solved.customerShippingFeeKrw;
         updated.netProfitKrw = solved.margin.netProfitKrw;
         updated.netMarginRate = solved.margin.netMarginRate;
         if (product.status !== 'REVIEW_QUEUE') {
@@ -799,7 +815,7 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
       } else if (policy.autoPauseOnMarginBreach) {
         updated.status = 'PAUSED_MARGIN_BREACH';
         updated.statusReason = `마진 방어선 위반 자동 중지 (${currentMargin.breachReason ?? '최소 마진 미달'})`;
-        updated.channelPlans = updated.channelPlans.map((cp) => ({ ...cp, status: 'BLOCKED_MARGIN' }));
+        updated.channelPlans = refreshedPlans.map((cp) => ({ ...cp, status: 'BLOCKED_MARGIN' }));
         pausedMarginCount += 1;
       }
     } else if (updated.status === 'OUT_OF_STOCK' && live.stockQty >= policy.minStockThreshold) {

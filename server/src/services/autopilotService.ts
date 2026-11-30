@@ -14,6 +14,7 @@ import {
   escapeCsvCell,
   evaluateReverseSourcingMatch,
   evaluateSupplierItem,
+  fetchLiveRetailMarketReferenceKrw,
   fetchMarketDemandSignal,
   isRealExternalProductId,
   isRemotePostalCode,
@@ -457,6 +458,34 @@ export class AutopilotService {
       );
     }
 
+    // LIVE sourcing gate: replace fabricated wholesale reference prices (supply * 2.15)
+    // with real Korean open-market retail prices (Naver Shopping OpenAPI or live Enuri)
+    // before 6-gate screening so structurally unprofitable red-ocean items are blocked upfront.
+    const cfg = this.db.getIntegrationConfig();
+    if (cfg.mode === 'LIVE' && rawItems.length > 0) {
+      const nvCreds = {
+        clientId: process.env.NAVER_OPENAPI_CLIENT_ID,
+        clientSecret: process.env.NAVER_OPENAPI_CLIENT_SECRET,
+      };
+      const concurrency = 4;
+      for (let i = 0; i < rawItems.length; i += concurrency) {
+        const batch = rawItems.slice(i, i + concurrency);
+        await Promise.all(
+          batch.map(async (raw) => {
+            const snap = await fetchLiveRetailMarketReferenceKrw({
+              title: raw.title,
+              keywords: raw.keywords,
+              categoryName: raw.categoryName,
+              creds: nvCreds,
+            }).catch(() => null);
+            if (snap && snap.lower30PriceKrw >= 1000) {
+              raw.marketReferencePriceKrw = snap.lower30PriceKrw;
+            }
+          }),
+        );
+      }
+    }
+
     return this.evaluateAndUpsertSupplierItems(rawItems, {
       initialStatus: params.initialStatus,
       sourceLabel,
@@ -643,21 +672,44 @@ export class AutopilotService {
         continue;
       }
 
-      // 2. Recalculate current margin with live wholesale price & shipping
+      // 2. Preserve real verified marketReferencePriceKrw (never let wholesale adapter's
+      // fabricated supply * 2.15 estimate inflate an already verified lower retail price).
+      const effectiveMarketRefKrw =
+        product.marketReferencePriceKrw > 0 &&
+        product.marketReferencePriceKrw < live.marketReferencePriceKrw
+          ? product.marketReferencePriceKrw
+          : live.marketReferencePriceKrw;
+      const effectiveLive: SupplierItemRaw = {
+        ...live,
+        marketReferencePriceKrw: effectiveMarketRefKrw,
+      };
+      updated.marketReferencePriceKrw = effectiveMarketRefKrw;
+
+      // Recalculate current margin with live wholesale price, shipping & verified market price
       const currentMargin = calculateMarginBreakdown({
         sellingPriceKrw: updated.sellingPriceKrw,
         customerShippingFeeKrw: updated.customerShippingFeeKrw,
-        supplyPriceKrw: live.supplyPriceKrw,
-        supplierShippingFeeKrw: live.supplierShippingFeeKrw,
-        marketReferencePriceKrw: live.marketReferencePriceKrw,
-        taxInvoiceAvailable: live.taxInvoiceAvailable,
-        categoryName: live.categoryName,
+        supplyPriceKrw: effectiveLive.supplyPriceKrw,
+        supplierShippingFeeKrw: effectiveLive.supplierShippingFeeKrw,
+        marketReferencePriceKrw: effectiveMarketRefKrw,
+        taxInvoiceAvailable: effectiveLive.taxInvoiceAvailable,
+        categoryName: effectiveLive.categoryName,
+        salesChannel: 'OWN_MALL',
+        policy,
+      });
+
+      const solved = solveBestShippingAndPrice({
+        supplyPriceKrw: effectiveLive.supplyPriceKrw,
+        supplierShippingFeeKrw: effectiveLive.supplierShippingFeeKrw,
+        marketReferencePriceKrw: effectiveMarketRefKrw,
+        taxInvoiceAvailable: effectiveLive.taxInvoiceAvailable,
+        categoryName: effectiveLive.categoryName,
         salesChannel: 'OWN_MALL',
         policy,
       });
 
       const refreshedPlans = preserveRealExternalChannelIds(
-        buildChannelListingPlans(live, policy, true, {
+        buildChannelListingPlans(effectiveLive, policy, true, {
           coupangOutboundCode: cfg.coupangOutboundCode,
           coupangReturnCenterCode: cfg.coupangReturnCenterCode,
         }),
@@ -665,18 +717,26 @@ export class AutopilotService {
       );
       updated.channelPlans = refreshedPlans;
 
-      if (!currentMargin.isAboveHardFloor) {
-        // Attempt auto-repricing within market competitiveness limit
-        const solved = solveBestShippingAndPrice({
-          supplyPriceKrw: live.supplyPriceKrw,
-          supplierShippingFeeKrw: live.supplierShippingFeeKrw,
-          marketReferencePriceKrw: live.marketReferencePriceKrw,
-          taxInvoiceAvailable: live.taxInvoiceAvailable,
-          categoryName: live.categoryName,
-          salesChannel: 'OWN_MALL',
-          policy,
-        });
+      const prevCpPrice =
+        product.channelPlans.find((c) => c.channel === 'COUPANG_WING')?.recommendedSellingPriceKrw ?? 0;
+      const nextCpPrice =
+        refreshedPlans.find((c) => c.channel === 'COUPANG_WING')?.recommendedSellingPriceKrw ?? 0;
+      const prevNvPrice =
+        product.channelPlans.find((c) => c.channel === 'NAVER_SMARTSTORE')?.recommendedSellingPriceKrw ?? 0;
+      const nextNvPrice =
+        refreshedPlans.find((c) => c.channel === 'NAVER_SMARTSTORE')?.recommendedSellingPriceKrw ?? 0;
+      const priceDroppedMeaningfully =
+        updated.status === 'PUBLISHED' &&
+        (Math.abs(updated.sellingPriceKrw - solved.sellingPriceKrw) >= 1000 ||
+          (prevCpPrice > 0 && Math.abs(prevCpPrice - nextCpPrice) >= 1000) ||
+          (prevNvPrice > 0 && Math.abs(prevNvPrice - nextNvPrice) >= 1000));
 
+      const needsRepriceOrPause =
+        !currentMargin.isAboveHardFloor ||
+        (updated.status === 'PUBLISHED' &&
+          currentMargin.marketPriceRatio > policy.maxMarketPriceRatio);
+
+      if (needsRepriceOrPause) {
         if (policy.autoRepriceEnabled && solved.margin.isMarginSafe) {
           const oldPrice = updated.sellingPriceKrw;
           updated.sellingPriceKrw = solved.sellingPriceKrw;
@@ -686,13 +746,13 @@ export class AutopilotService {
           if (product.status !== 'REVIEW_QUEUE') {
             updated.status = 'PUBLISHED';
           }
-          updated.statusReason = `원가 변동 자동 재가격(${oldPrice.toLocaleString()}원 → ${solved.sellingPriceKrw.toLocaleString()}원, 순마진 ${(solved.margin.netMarginRate * 100).toFixed(1)}%)`;
+          updated.statusReason = `자동 재가격(${oldPrice.toLocaleString()}원 → ${solved.sellingPriceKrw.toLocaleString()}원, 순마진 ${(solved.margin.netMarginRate * 100).toFixed(1)}%)`;
           repricedCount += 1;
           this.emitEvent(
             'P2_MARGIN_GUARD',
             'INFO',
-            `[마진 자동 방어 재가격] ${updated.catalogCode}`,
-            `공급원가 변동 감지. 시장가 한도 내에서 ${oldPrice.toLocaleString()}원 → ${solved.sellingPriceKrw.toLocaleString()}원으로 자동 인상해 순마진 ${(solved.margin.netMarginRate * 100).toFixed(1)}%를 방어했습니다.`,
+            `[마진·시중가 자동 재가격] ${updated.catalogCode}`,
+            `공급원가·실시장가 변동 반영. ${oldPrice.toLocaleString()}원 → ${solved.sellingPriceKrw.toLocaleString()}원으로 재가격해 순마진 ${(solved.margin.netMarginRate * 100).toFixed(1)}%를 유지했습니다.`,
             'PRODUCT',
             updated.id,
           );
@@ -712,16 +772,38 @@ export class AutopilotService {
             'P2_MARGIN_GUARD',
             'CRITICAL',
             `[역마진 서킷브레이커 발동] ${updated.catalogCode} 판매 자동 중지`,
-            `공급원가 상승(${live.supplyPriceKrw.toLocaleString()}원)으로 목표 마진과 시중가 한도를 동시 충족 불가. 7대 채널 판매를 즉시 중지했습니다.`,
+            `공급원가(${effectiveLive.supplyPriceKrw.toLocaleString()}원) 대비 실시장가(${effectiveMarketRefKrw.toLocaleString()}원)에서 최소 마진 확보 불가. 7대 채널 판매를 즉시 중지했습니다.`,
             'PRODUCT',
             updated.id,
           );
           await pushGuardToLiveChannels(updated, 'PAUSE_MARGIN');
         }
+      } else if (policy.autoRepriceEnabled && priceDroppedMeaningfully && solved.margin.isMarginSafe) {
+        const oldPrice = updated.sellingPriceKrw;
+        updated.sellingPriceKrw = solved.sellingPriceKrw;
+        updated.customerShippingFeeKrw = solved.customerShippingFeeKrw;
+        updated.netProfitKrw = solved.margin.netProfitKrw;
+        updated.netMarginRate = solved.margin.netMarginRate;
+        updated.statusReason = `정책·시중가 연동 재가격(${oldPrice.toLocaleString()}원 → ${solved.sellingPriceKrw.toLocaleString()}원, 순마진 ${(solved.margin.netMarginRate * 100).toFixed(1)}%)`;
+        repricedCount += 1;
+        this.emitEvent(
+          'P2_MARGIN_GUARD',
+          'INFO',
+          `[경쟁력 가격 재동기화] ${updated.catalogCode}`,
+          `현실 마진 정책 반영으로 ${oldPrice.toLocaleString()}원 → ${solved.sellingPriceKrw.toLocaleString()}원(쿠팡 ${nextCpPrice.toLocaleString()}원 · 네이버 ${nextNvPrice.toLocaleString()}원) 하향 재동기화 완료.`,
+          'PRODUCT',
+          updated.id,
+        );
+        await pushGuardToLiveChannels(updated, 'REPRICE');
       } else {
         updated.netProfitKrw = currentMargin.netProfitKrw;
         updated.netMarginRate = currentMargin.netMarginRate;
-        if (updated.status === 'OUT_OF_STOCK' && live.stockQty >= policy.minStockThreshold) {
+        if (updated.status === 'PAUSED_MARGIN_BREACH') {
+          updated.channelPlans = refreshedPlans.map((cp) => ({
+            ...cp,
+            status: 'BLOCKED_MARGIN',
+          }));
+        } else if (updated.status === 'OUT_OF_STOCK' && live.stockQty >= policy.minStockThreshold) {
           updated.status = 'PUBLISHED';
           updated.statusReason = `재입고 자동 복구 (재고 ${live.stockQty}개, 순마진 ${(currentMargin.netMarginRate * 100).toFixed(1)}%)`;
           restockedCount += 1;
@@ -748,6 +830,148 @@ export class AutopilotService {
       restockedCount,
       channelPushedCount,
     };
+  }
+
+  public async applyVerifiedMarketPriceAndSync(params: {
+    productId: string;
+    marketReferencePriceKrw: number;
+    pushLiveChannels?: boolean;
+    autoPauseIfBreached?: boolean;
+    reason?: string;
+  }): Promise<{
+    product: StoreProduct;
+    action: 'REPRICE' | 'PAUSE_MARGIN' | 'NONE';
+    channelPush: Awaited<ReturnType<MarketplaceChannelAdapter['pushLiveChannelInventoryGuard']>> | null;
+  }> {
+    const existing = this.db.getProductById(params.productId);
+    if (!existing) {
+      throw new Error(`상품을 찾을 수 없습니다: ${params.productId}`);
+    }
+    const policy = this.db.getMarginPolicy();
+    const cfg = this.db.getIntegrationConfig();
+    const updated: StoreProduct = structuredClone(existing);
+    updated.marketReferencePriceKrw = Math.max(1000, Math.round(params.marketReferencePriceKrw));
+    updated.updatedAt = new Date().toISOString();
+
+    const pseudoRaw: SupplierItemRaw = {
+      supplierSource: updated.supplierSource,
+      supplierItemNo: updated.supplierItemNo,
+      market: updated.market,
+      title: updated.title,
+      categoryCode: updated.categoryCode,
+      categoryName: updated.categoryName,
+      supplyPriceKrw: updated.supplyPriceKrw,
+      marketReferencePriceKrw: updated.marketReferencePriceKrw,
+      minOrderQty: 1,
+      stockQty: updated.stockQty,
+      canUseImage: true,
+      taxInvoiceAvailable: updated.taxInvoiceAvailable,
+      kcCertRequired: Boolean(updated.kcCertNumber),
+      kcCertNumber: updated.kcCertNumber,
+      originCountry: updated.originCountry,
+      shippingType: updated.supplierShippingFeeKrw === 0 ? 'FREE' : 'PAID',
+      supplierShippingFeeKrw: updated.supplierShippingFeeKrw,
+      canMergeShipping: updated.canMergeShipping,
+      remoteAreaShippingFeeKrw: updated.remoteAreaShippingFeeKrw,
+      returnShippingFeeKrw: updated.returnShippingFeeKrw,
+      supplierId: updated.supplierId,
+      supplierName: updated.supplierName,
+      supplierGrade: (['PLATINUM', 'GOLD', 'SILVER', 'BASIC'].includes(updated.supplierGrade)
+        ? updated.supplierGrade
+        : 'GOLD') as SupplierItemRaw['supplierGrade'],
+      avgDispatchDays: updated.avgDispatchDays,
+      supplierReturnRate: updated.supplierReturnRate,
+      demandScore: 84,
+      thumbnailUrl: updated.thumbnailUrl,
+      imageUrls: updated.imageUrls,
+      detailImageUrls: updated.detailImageUrls,
+      videoUrls: updated.videoUrls,
+      detailDescription: updated.description,
+      options: updated.options.map((o) => ({
+        optionCode: o.optionCode,
+        optionName: o.optionName,
+        priceDeltaKrw: o.supplyDeltaKrw,
+        stockQty: o.stockQty,
+        active: o.active,
+      })),
+      keywords: updated.keywords,
+      sourceUrl: updated.sourceUrl,
+      fetchedAt: updated.updatedAt,
+    };
+
+    const nextPlans = preserveRealExternalChannelIds(
+      buildChannelListingPlans(pseudoRaw, policy, true, {
+        coupangOutboundCode: cfg.coupangOutboundCode,
+        coupangReturnCenterCode: cfg.coupangReturnCenterCode,
+      }),
+      existing.channelPlans,
+    );
+    const ownSolved = solveBestShippingAndPrice({
+      supplyPriceKrw: updated.supplyPriceKrw,
+      supplierShippingFeeKrw: updated.supplierShippingFeeKrw,
+      marketReferencePriceKrw: updated.marketReferencePriceKrw,
+      taxInvoiceAvailable: updated.taxInvoiceAvailable,
+      categoryName: updated.categoryName,
+      salesChannel: 'OWN_MALL',
+      policy,
+    });
+    const cpPlan = nextPlans.find((c) => c.channel === 'COUPANG_WING');
+    const nvPlan = nextPlans.find((c) => c.channel === 'NAVER_SMARTSTORE');
+
+    // A live open-market product is viable only if Coupang (highest fee) or both core channels pass margin safety
+    const coreViable = Boolean(cpPlan?.status === 'SYNCED' && nvPlan?.status === 'SYNCED');
+    let action: 'REPRICE' | 'PAUSE_MARGIN' | 'NONE' = 'NONE';
+
+    if (!coreViable && params.autoPauseIfBreached !== false) {
+      updated.status = 'PAUSED_MARGIN_BREACH';
+      updated.marginBreachCount += 1;
+      updated.statusReason =
+        params.reason?.trim() ||
+        `실시장가(${updated.marketReferencePriceKrw.toLocaleString()}원) 대비 원가 경쟁 불가(${cpPlan?.blockedReasons[0] ?? '최소 마진 미달'}) → 판매중지`;
+      updated.channelPlans = nextPlans.map((cp) => ({
+        ...cp,
+        status: 'BLOCKED_MARGIN',
+      }));
+      updated.netProfitKrw = cpPlan?.estimatedNetProfitKrw ?? ownSolved.margin.netProfitKrw;
+      updated.netMarginRate = cpPlan?.estimatedNetMarginRate ?? ownSolved.margin.netMarginRate;
+      action = 'PAUSE_MARGIN';
+    } else {
+      updated.sellingPriceKrw = ownSolved.sellingPriceKrw;
+      updated.customerShippingFeeKrw = ownSolved.customerShippingFeeKrw;
+      updated.netProfitKrw = ownSolved.margin.netProfitKrw;
+      updated.netMarginRate = ownSolved.margin.netMarginRate;
+      updated.channelPlans = nextPlans;
+      if (params.reason?.trim()) {
+        updated.statusReason = params.reason.trim();
+      } else {
+        updated.statusReason = `실시장가(${updated.marketReferencePriceKrw.toLocaleString()}원) 기준 경쟁 가격 재동기화 (쿠팡 ${cpPlan?.recommendedSellingPriceKrw.toLocaleString()}원 · 네이버 ${nvPlan?.recommendedSellingPriceKrw.toLocaleString()}원)`;
+      }
+      action = 'REPRICE';
+    }
+
+    this.db.upsertProduct(updated);
+
+    let channelPush: Awaited<
+      ReturnType<MarketplaceChannelAdapter['pushLiveChannelInventoryGuard']>
+    > | null = null;
+    if (params.pushLiveChannels) {
+      channelPush = await this.channels.pushLiveChannelInventoryGuard({
+        product: updated,
+        action,
+        coupangCreds: this.getCoupangCredentials(),
+        naverCreds: this.getNaverCredentials(),
+      });
+      this.emitEvent(
+        'P2_MARGIN_GUARD',
+        action === 'PAUSE_MARGIN' ? 'WARN' : 'INFO',
+        `[실시장가 기반 ${action}] ${updated.catalogCode}`,
+        `실시장가 ${updated.marketReferencePriceKrw.toLocaleString()}원 반영 · 쿠팡(${channelPush.coupang.message}) / 네이버(${channelPush.naver.message})`,
+        'PRODUCT',
+        updated.id,
+      );
+    }
+
+    return { product: updated, action, channelPush };
   }
 
   // =========================================================================
