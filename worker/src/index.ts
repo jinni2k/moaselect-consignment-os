@@ -478,8 +478,18 @@ async function upsertProduct(db: D1Database, p: StoreProduct): Promise<void> {
 }
 
 async function nextCatalogCode(db: D1Database): Promise<string> {
-  const row = await db.prepare('SELECT COUNT(*) as cnt FROM products').first<{ cnt: number }>();
-  return `NO. ${String(Number(row?.cnt ?? 0) + 1).padStart(3, '0')}`;
+  const res = await db.prepare('SELECT catalog_code FROM products').all<{ catalog_code: string }>();
+  let maxNum = 0;
+  for (const row of res.results ?? []) {
+    const match = String(row.catalog_code ?? '').match(/(\d+)/);
+    if (match) {
+      const num = Number(match[1]);
+      if (Number.isFinite(num) && num > maxNum) {
+        maxNum = num;
+      }
+    }
+  }
+  return `NO. ${String(maxNum + 1).padStart(3, '0')}`;
 }
 
 async function runLiveDomemeSourcing(

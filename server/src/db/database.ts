@@ -453,9 +453,18 @@ export class ConsignmentDatabase {
   }
 
   public nextCatalogCode(): string {
-    const row = this.db.prepare('SELECT COUNT(*) as cnt FROM products').get() as { cnt?: number };
-    const nextNum = Number(row?.cnt ?? 0) + 1;
-    return `NO. ${String(nextNum).padStart(3, '0')}`;
+    const rows = this.db.prepare('SELECT catalog_code FROM products').all() as Array<{ catalog_code?: string }>;
+    let maxNum = 0;
+    for (const row of rows) {
+      const match = String(row.catalog_code ?? '').match(/(\d+)/);
+      if (match) {
+        const num = Number(match[1]);
+        if (Number.isFinite(num) && num > maxNum) {
+          maxNum = num;
+        }
+      }
+    }
+    return `NO. ${String(maxNum + 1).padStart(3, '0')}`;
   }
 
   public upsertProduct(product: StoreProduct): StoreProduct {

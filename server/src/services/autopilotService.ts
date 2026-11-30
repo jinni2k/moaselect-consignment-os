@@ -2476,8 +2476,7 @@ export class AutopilotService {
     const now = new Date().toISOString();
     const ownPlan = evaluation.channelPlans.find((c) => c.channel === 'OWN_MALL');
     const finalStatus = params.initialStatus ?? 'REVIEW_QUEUE';
-    const nextCatalogNo =
-      existing?.catalogCode ?? `NO. ${String(this.db.listProducts().length + 1).padStart(3, '0')}`;
+    const nextCatalogNo = existing?.catalogCode ?? this.db.nextCatalogCode();
 
     const product: StoreProduct = {
       id: existing?.id ?? uuid('prd'),

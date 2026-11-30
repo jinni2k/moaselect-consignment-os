@@ -430,4 +430,28 @@ describe('Pre-Launch QA Security, Compliance, Parity & Marketplace Payload Regre
       runtime.db.close();
     }
   });
+
+  it('allocates strictly monotonic catalog_code values even when numeric gaps exist', async () => {
+    const runtime = createApp({ dbPath: ':memory:', enableRateLimit: false });
+    try {
+      await runtime.autopilot.bootstrapIfEmpty();
+      const first = runtime.db.listProducts()[0]!;
+      const maxBefore = Math.max(
+        ...runtime.db.listProducts().map((p) => Number(String(p.catalogCode).match(/(\d+)/)?.[1] ?? 0)),
+      );
+      // Insert a product with a gap (e.g. maxBefore + 5) to simulate deleted intermediate rows
+      const gapNum = maxBefore + 5;
+      runtime.db.upsertProduct({
+        ...first,
+        id: 'prd_gap_test',
+        catalogCode: `NO. ${String(gapNum).padStart(3, '0')}`,
+        supplierItemNo: 'GAP-TEST-001',
+      });
+      const allocated = runtime.db.nextCatalogCode();
+      expect(allocated).toBe(`NO. ${String(gapNum + 1).padStart(3, '0')}`);
+    } finally {
+      runtime.autopilot.stopScheduler();
+      runtime.db.close();
+    }
+  });
 });
