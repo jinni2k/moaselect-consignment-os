@@ -6,6 +6,7 @@ import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
+import { getMediaMirrorDir } from './adapters/mediaMirror.js';
 import {
   CHANNEL_FEE_PROFILES,
   CONSIGNMENT_EXCEPTION_PLAYBOOK,
@@ -247,6 +248,15 @@ export function createApp(options?: {
       timestamp: new Date().toISOString(),
     });
   });
+
+  app.use(
+    '/api/media',
+    express.static(getMediaMirrorDir(), {
+      maxAge: '365d',
+      immutable: true,
+      fallthrough: false,
+    }),
+  );
 
   app.get('/api/assets/product/:itemNo.svg', (req, res) => {
     const rawItemNo = String(req.params.itemNo ?? '').replace(/[^a-zA-Z0-9_-]/g, '');

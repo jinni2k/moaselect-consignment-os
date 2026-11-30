@@ -11,6 +11,7 @@ import {
   type ChannelUploadMode,
   type StoreProduct,
 } from '../../../shared/src/index.js';
+import { mirrorProductImagesForCoupang } from './mediaMirror.js';
 import {
   checkNaverCommerceHealth,
   confirmNaverProductOrders,
@@ -684,7 +685,8 @@ export class MarketplaceChannelAdapter {
         () => null,
       );
 
-      const payload = buildCoupangWingProductPayload(product, plan, effectiveCreds, {
+      const coupangProduct = await mirrorProductImagesForCoupang(product);
+      const payload = buildCoupangWingProductPayload(coupangProduct, plan, effectiveCreds, {
         uploadMode,
         outboundPlace,
         returnCenter,
