@@ -480,7 +480,7 @@
       "source": "OWNERCLAN",
       "name": "오너클랜 (Ownerclan)",
       "url": "https://ownerclan.com/",
-      "apiPortalUrl": "https://ownerclan.com/V2/service/api-center-guest-view.php",
+      "apiPortalUrl": "https://ownerclan.com/V2/service/api-center-main.php",
       "apiProtocol": "GraphQL B2B API (api.ownerclan.com/v1/graphql - allItems, item, createOrder)",
       "stockSyncSupport": "WEBHOOK_AND_API",
       "strengths": "위탁판매 전용 플랫폼, 100% 낱개 발송, 실시간 품절/옵션 변경 웹훅 지원",
@@ -500,19 +500,19 @@
       "source": "ONCHANNEL",
       "name": "온채널 (Onchannel)",
       "url": "https://www.onch3.co.kr/",
-      "apiPortalUrl": "https://www.onch3.co.kr/",
-      "apiProtocol": "REST Open API (상품·옵션·재고·송장 자동 연동)",
+      "apiPortalUrl": "https://api.onch3.co.kr/openapi",
+      "apiProtocol": "REST Open API v0.1 (api.onch3.co.kr/openapi - Bearer JWT, 상품·판매신청·재고·발주·송장)",
       "stockSyncSupport": "REALTIME_API",
       "strengths": "제조사·브랜드 직공급 비중이 높아 마진 방어와 품질·KC인증 신뢰도 우수",
-      "stockoutRiskNote": "시즌성 인기 상품 일시 품절 시 자동 판매중지 후 재입고 자동 복구",
+      "stockoutRiskNote": "상품상태(1~5)·옵션상태(1~3) 실시간 조회로 품절·단종 즉시 차단 및 재입고 자동 복구 (단일 고정 IP 35.212.218.148 화이트리스트 필요, CIDR 불가)",
       "defaultShippingFeeKrw": 3000,
       "taxInvoiceSupported": true,
       "connected": false,
       "connectionState": "NOT_CONNECTED",
-      "connectionMessage": "API 계정·키 미등록 (API 통합 설정 탭에서 등록 가능)",
+      "connectionMessage": "Open API Bearer JWT 미등록 (마이페이지 > 온채널 API 관리 승인 후 발급)",
       "requiredCredentialFields": [
         "온채널 회원 ID",
-        "온채널 연동 API Key"
+        "온채널 Open API Bearer JWT"
       ],
       "phantomStockoutIncidents": 0
     },

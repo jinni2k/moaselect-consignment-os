@@ -65,8 +65,12 @@ import {
 } from '../adapters/domeggookAdapter.js';
 import {
   checkAllExtendedPlatformsHealth,
+  createOnchannelOrder,
   createOwnerclanOrder,
+  fetchOnchannelItemDetail,
+  fetchOnchannelOrderTracking,
   fetchOwnerclanItemDetail,
+  searchOnchannelItems,
   searchOwnerclanItems,
   type ExtendedChannelCredentials,
   type ExtendedIntegrationsHealthBundle,
@@ -408,9 +412,23 @@ export class AutopilotService {
         limit: params.limit ?? 24,
       });
       rawItems = res.items;
+    } else if (source === 'ONCHANNEL') {
+      sourceLabel = '온채널 Open API v0.1';
+      const ext = this.getExtendedSupplierCredentials();
+      if (!ext.onchannelEnabled || !ext.onchannelApiKey.trim()) {
+        throw new Error(
+          '온채널 Open API Bearer JWT 토큰이 등록되지 않았습니다. API 통합 설정에서 JWT를 저장·활성화하거나 하단 CSV 일괄 소싱을 이용하세요.',
+        );
+      }
+      const res = await searchOnchannelItems({
+        apiKey: ext.onchannelApiKey,
+        keyword: params.keyword,
+        itemCode: params.supplierItemUrlOrNo,
+        limit: params.limit ?? 15,
+      });
+      rawItems = res.items;
     } else {
-      const labels: Record<Exclude<SupplierSource, 'DOMEGGOOK' | 'OWNERCLAN'>, string> = {
-        ONCHANNEL: '온채널',
+      const labels: Record<Exclude<SupplierSource, 'DOMEGGOOK' | 'OWNERCLAN' | 'ONCHANNEL'>, string> = {
         DOMETOPIA: '도매토피아',
         ZENTRADE: '젠트레이드',
       };
@@ -551,6 +569,16 @@ export class AutopilotService {
           userId: extCreds.ownerclanUserId,
           tokenOrPassword: extCreds.ownerclanApiToken,
           itemKey: product.supplierItemNo,
+        });
+      } else if (
+        product.supplierSource === 'ONCHANNEL' &&
+        extCreds.onchannelEnabled &&
+        extCreds.onchannelApiKey.trim()
+      ) {
+        checkedCount += 1;
+        live = await fetchOnchannelItemDetail({
+          apiKey: extCreds.onchannelApiKey,
+          productCode: product.supplierItemNo,
         });
       }
       if (!live) continue;
@@ -1054,6 +1082,41 @@ export class AutopilotService {
         this.emitEvent('P3_AUTO_DISPATCH', 'CRITICAL', `[오너클랜 자동발주 보류] ${order.orderNumber}`, msg, 'ORDER', order.id);
         return { order };
       }
+    } else if (creds.mode === 'LIVE' && orderSupplierSource === 'ONCHANNEL') {
+      const ext = this.getExtendedSupplierCredentials();
+      if (!ext.onchannelEnabled || !ext.onchannelApiKey.trim()) {
+        order.notes = '온채널 Open API JWT 미등록 — 온채널 웹사이트에서 수동 발주 필요';
+        order.updatedAt = new Date().toISOString();
+        this.db.saveOrder(order);
+        this.emitEvent(
+          'P3_AUTO_DISPATCH',
+          'WARN',
+          `[온채널 수동 발주 대기] ${order.orderNumber}`,
+          order.notes,
+          'ORDER',
+          order.id,
+        );
+        return { order };
+      }
+      try {
+        const oc = await createOnchannelOrder({
+          apiKey: ext.onchannelApiKey,
+          order,
+        });
+        dispatchResult = {
+          supplierOrderNo: oc.supplierOrderNo,
+          chargedEmoneyKrw: requiredEmoney,
+          alreadyDispatched: false,
+          rawStatus: oc.rawStatus,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        order.notes = `온채널 자동 발주 보류 (${msg}) — 온채널 웹에서 수동 발주 확인 필요`;
+        order.updatedAt = new Date().toISOString();
+        this.db.saveOrder(order);
+        this.emitEvent('P3_AUTO_DISPATCH', 'CRITICAL', `[온채널 자동발주 보류] ${order.orderNumber}`, msg, 'ORDER', order.id);
+        return { order };
+      }
     } else if (creds.mode === 'LIVE' && orderSupplierSource !== 'DOMEGGOOK') {
       order.notes = `${orderSupplierSource} 공급처 상품 — 파트너 직접 발주 API 승인 전까지 해당 도매 사이트에서 수동 발주 필요`;
       order.updatedAt = new Date().toISOString();
@@ -1287,7 +1350,21 @@ export class AutopilotService {
 
         let track;
         try {
-          track = await this.domeggook.pollOrderTracking(creds, order.supplierOrderNo, true);
+          const firstItem = order.items[0];
+          const prod = firstItem ? this.db.getProductById(firstItem.productId) : null;
+          const isOnchannelOrder =
+            creds.mode === 'LIVE' &&
+            (prod?.supplierSource === 'ONCHANNEL' || /^(MO|GO)_/i.test(order.supplierOrderNo));
+          if (isOnchannelOrder) {
+            const ext = this.getExtendedSupplierCredentials();
+            if (!ext.onchannelEnabled || !ext.onchannelApiKey.trim()) continue;
+            track = await fetchOnchannelOrderTracking({
+              apiKey: ext.onchannelApiKey,
+              orderCode: order.supplierOrderNo,
+            });
+          } else {
+            track = await this.domeggook.pollOrderTracking(creds, order.supplierOrderNo, true);
+          }
         } catch {
           continue;
         }

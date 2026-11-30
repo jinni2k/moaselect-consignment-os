@@ -4,6 +4,7 @@ import {
   DEFAULT_MARGIN_POLICY,
   buildChannelListingPlans,
   buildSupplierCsvTemplate,
+  integrationConfigUpdateSchema,
   parseSupplierCatalogCsv,
   parseZentradeXmlItems,
   preserveRealExternalChannelIds,
@@ -11,12 +12,17 @@ import {
 } from '../shared/src/index.js';
 import { buildDomeggookSetOrderParams } from '../server/src/adapters/domeggookAdapter.js';
 import {
+  ONCHANNEL_OPENAPI_ENDPOINTS,
   OWNERCLAN_ALL_ITEMS_QUERY,
   OWNERCLAN_HEALTH_QUERY,
   OWNERCLAN_ITEMS_BY_KEYS_QUERY,
   OWNERCLAN_ITEM_DETAIL_QUERY,
+  buildOnchannelOrderPayload,
   buildOwnerclanCreateOrderVariables,
+  mapOnchannelProductDetailToSupplierItem,
   mapOwnerclanNodeToSupplierItem,
+  normalizeOnchannelBearerToken,
+  normalizeOnchannelProductCode,
 } from '../server/src/adapters/extendedPlatformAdapters.js';
 import { createApp } from '../server/src/app.js';
 
@@ -254,6 +260,144 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
     expect(input.products[0]?.optionAttributes).toEqual(['그레이']);
   });
 
+  it('maps Onchannel Open API v0.1 product details, enforces stock/KC/minor gates, builds order payload, and validates long JWTs', () => {
+    // 1. Endpoint paths match official Onchannel OpenAPI 3.0.0 spec (api.onch3.co.kr/openapi)
+    expect(ONCHANNEL_OPENAPI_ENDPOINTS.memberPoint).toBe('/openapi/common/member/point');
+    expect(ONCHANNEL_OPENAPI_ENDPOINTS.forbiddenWords).toBe('/openapi/common/forbidden/words');
+    expect(ONCHANNEL_OPENAPI_ENDPOINTS.sellerProductList).toBe('/openapi/seller/product');
+    expect(ONCHANNEL_OPENAPI_ENDPOINTS.sellerProductApply).toBe('/openapi/seller/product/apply');
+    expect(ONCHANNEL_OPENAPI_ENDPOINTS.sellerOrderRegist).toBe('/openapi/seller/order/regist');
+
+    // 2. Token & product code normalization
+    expect(normalizeOnchannelBearerToken('Bearer eyJ.abc.def ')).toBe('eyJ.abc.def');
+    expect(normalizeOnchannelProductCode('ch1894996')).toBe('CH1894996');
+    expect(normalizeOnchannelProductCode('ONCH-CH1894996')).toBe('CH1894996');
+    expect(normalizeOnchannelProductCode('1894996')).toBe('CH1894996');
+    expect(normalizeOnchannelProductCode('https://api.onch3.co.kr/openapi/seller/product/CH1894996')).toBe('CH1894996');
+
+    // 3. Minor-banned items (prd_char1 === 'Y') must be blocked
+    expect(
+      mapOnchannelProductDetailToSupplierItem({
+        prd_code: 'CH999001',
+        product_nm: '미성년자 구매불가 상품',
+        prd_char1: 'Y',
+        prd_state: 1,
+        options: [{ num: 1001, option_nm: '기본', option_price: 12000, option_sec: 1, amount: 50 }],
+      }),
+    ).toBeNull();
+
+    // 4. Active domestic manufacturer product with gosi_info, extends_info, and sold-out option filtering
+    const mapped = mapOnchannelProductDetailToSupplierItem({
+      id: 1894996,
+      prd_code: 'CH1894996',
+      supp_sec: 1,
+      jejo_code: 'MFR_KR_01',
+      product_nm: '스테인리스 밀폐 반찬통 5종 세트',
+      prd_char1: 'N',
+      prd_state: 1,
+      sec_tax: 'N',
+      subject: '밀폐용기, 반찬통, 주방수납',
+      img_url: 'http://cdn.onch3.co.kr/ch1894996.jpg',
+      cate_first: '주방용품',
+      cate_second: '보관용기',
+      extends_info: {
+        send_type: '묶음배송',
+        send_price: 3000,
+        jeju_send_price: 4000,
+        etc_send_price: 5000,
+      },
+      options: [
+        { num: 22266199, option_nm: '5종 세트 실버', option_price: 11200, disc_price: 29900, recom_cus_price: 34900, option_sec: 1, amount: 80 },
+        { num: 22266200, option_nm: '5종 세트 화이트', option_price: 12200, disc_price: 31900, recom_cus_price: 35900, option_sec: 3, amount: 45 },
+      ],
+      gosi_info: {
+        제조국: '대한민국',
+        인증번호: 'CB064R1234-5678',
+      },
+    });
+    expect(mapped).not.toBeNull();
+    expect(mapped!.supplierSource).toBe('ONCHANNEL');
+    expect(mapped!.supplierItemNo).toBe('CH1894996');
+    expect(mapped!.supplierGrade).toBe('PLATINUM');
+    expect(mapped!.originCountry).toBe('대한민국');
+    expect(mapped!.kcCertNumber).toBe('CB064R1234-5678');
+    expect(mapped!.kcCertRequired).toBe(true);
+    expect(mapped!.thumbnailUrl).toBe('https://cdn.onch3.co.kr/ch1894996.jpg');
+    expect(mapped!.supplierShippingFeeKrw).toBe(3000);
+    expect(mapped!.remoteAreaShippingFeeKrw).toBe(5000);
+    expect(mapped!.canMergeShipping).toBe(true);
+    expect(mapped!.marketReferencePriceKrw).toBe(35900);
+    expect(mapped!.stockQty).toBe(80);
+    expect(mapped!.options[0]?.optionCode).toBe('22266199');
+    expect(mapped!.options[0]?.active).toBe(true);
+    expect(mapped!.options[1]?.stockQty).toBe(0);
+    expect(mapped!.options[1]?.active).toBe(false);
+
+    // 5. Temporarily out-of-stock product (prd_state === 4) forces stockQty=0 for kill-switch safety
+    const oosMapped = mapOnchannelProductDetailToSupplierItem({
+      prd_code: 'CH1894997',
+      product_nm: '접이식 캠핑 테이블',
+      prd_state: 4,
+      options: [{ num: 22266301, option_nm: '블랙', option_price: 15000, option_sec: 1, amount: 120 }],
+    });
+    expect(oosMapped?.stockQty).toBe(0);
+    expect(oosMapped?.options[0]?.stockQty).toBe(0);
+
+    // 6. Children's product keeps kcCertRequired=true even with "매트" in title
+    const childMat = mapOnchannelProductDetailToSupplierItem({
+      prd_code: 'CH1894998',
+      product_nm: '어린이 놀이방 폴더 매트',
+      prd_state: 1,
+      options: [{ num: 22266401, option_nm: '아이보리', option_price: 22000, option_sec: 1, amount: 30 }],
+    });
+    expect(childMat?.kcCertRequired).toBe(true);
+
+    // 7. buildOnchannelOrderPayload matches OpenAPI 3.0 POST /openapi/seller/order/regist
+    const payload = buildOnchannelOrderPayload({
+      ...makeSampleOrder(),
+      items: [
+        {
+          ...makeSampleOrder().items[0]!,
+          supplierItemNo: 'CH1894996',
+          optionCode: '22266199',
+          quantity: 2,
+        },
+      ],
+    });
+    expect(payload).toEqual({
+      product_code: 'CH1894996',
+      recv_name: '홍길동|테스트',
+      recv_tell: '010-1234-5678',
+      recv_mobile: '010-1234-5678',
+      zipcode: '06134',
+      address: '서울특별시 강남구 테헤란로 123',
+      address_detail: '101호',
+      comment: '문 앞 | 보관',
+      sale_code: 'MS-20261129-0001',
+      site_name: 'COUPANG_WING',
+      options: [{ id: 22266199, qty: 2 }],
+    });
+
+    // Rejects non-numeric option codes before calling live order API
+    expect(() =>
+      buildOnchannelOrderPayload({
+        ...makeSampleOrder(),
+        items: [{ ...makeSampleOrder().items[0]!, supplierItemNo: 'CH1894996', optionCode: 'DEFAULT' }],
+      }),
+    ).toThrow(/정수형 옵션 ID/);
+
+    // 8. Zod schema accepts long Bearer JWTs (>200 chars, up to 2000 chars)
+    const longJwt = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.${'a'.repeat(420)}.${'b'.repeat(86)}`;
+    const parsedCfg = integrationConfigUpdateSchema.parse({
+      onchannelEnabled: true,
+      onchannelApiKey: longJwt,
+      ownerclanEnabled: true,
+      ownerclanApiToken: longJwt,
+    });
+    expect(parsedCfg.onchannelApiKey).toBe(longJwt);
+    expect(parsedCfg.ownerclanApiToken).toBe(longJwt);
+  });
+
   it('parses Onchannel CSV, Dometopia TSV, and Zentrade XML catalogs accurately', () => {
     const onchCsv = buildSupplierCsvTemplate('ONCHANNEL');
     const parsedOnch = parseSupplierCatalogCsv(onchCsv, 'ONCHANNEL');
@@ -297,12 +441,18 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
   it('imports CSV/XML products via API, preserves real external IDs on refresh, and rejects unconfigured Ownerclan API sourcing honestly', async () => {
     const runtime = createApp({ dbPath: ':memory:', adminApiKey: 'multi-key', enableRateLimit: false });
     try {
-      // 1. Unconfigured OWNERCLAN direct API sourcing returns explicit error instead of silently sourcing Domeggook
+      // 1. Unconfigured OWNERCLAN & ONCHANNEL direct API sourcing return explicit errors instead of silently sourcing Domeggook
       const ocErr = await request(runtime.app)
         .post('/api/admin/sourcing/run')
         .set('x-admin-key', 'multi-key')
         .send({ supplierSource: 'OWNERCLAN', keyword: '거치대' });
       expect(ocErr.status).toBeGreaterThanOrEqual(400);
+
+      const onchErr = await request(runtime.app)
+        .post('/api/admin/sourcing/run')
+        .set('x-admin-key', 'multi-key')
+        .send({ supplierSource: 'ONCHANNEL', keyword: '거치대' });
+      expect(onchErr.status).toBeGreaterThanOrEqual(400);
 
       // 2. Import ONCHANNEL CSV into REVIEW_QUEUE
       const csvRes = await request(runtime.app)

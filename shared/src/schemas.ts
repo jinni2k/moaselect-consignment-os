@@ -148,10 +148,10 @@ export const integrationConfigUpdateSchema = z.object({
   // Additional 4 Wholesale Suppliers
   ownerclanEnabled: z.boolean().optional(),
   ownerclanUserId: z.string().trim().max(100).optional(),
-  ownerclanApiToken: z.string().trim().max(500).optional(),
+  ownerclanApiToken: z.string().trim().max(2000).optional(),
   onchannelEnabled: z.boolean().optional(),
   onchannelUserId: z.string().trim().max(100).optional(),
-  onchannelApiKey: z.string().trim().max(200).optional(),
+  onchannelApiKey: z.string().trim().max(2000).optional(),
   dometopiaEnabled: z.boolean().optional(),
   dometopiaUserId: z.string().trim().max(100).optional(),
   dometopiaApiKey: z.string().trim().max(200).optional(),

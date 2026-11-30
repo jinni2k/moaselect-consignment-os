@@ -1038,7 +1038,7 @@ export function SourcingAndProductsTab({
                 >
                   <option value="DOMEGGOOK">도매꾹·도매매 (Open API)</option>
                   <option value="OWNERCLAN">오너클랜 (GraphQL API)</option>
-                  <option value="ONCHANNEL">온채널 (CSV/DB 소싱)</option>
+                  <option value="ONCHANNEL">온채널 (Open API v0.1)</option>
                   <option value="DOMETOPIA">도매토피아 (CSV/DB 소싱)</option>
                   <option value="ZENTRADE">젠트레이드 (XML/CSV 소싱)</option>
                 </select>
@@ -1058,7 +1058,9 @@ export function SourcingAndProductsTab({
                   placeholder={
                     selectedSupplier === 'OWNERCLAN'
                       ? '오너클랜 상품코드(key) 직접 소싱'
-                      : '도매꾹 URL 또는 상품번호 직접 소싱'
+                      : selectedSupplier === 'ONCHANNEL'
+                        ? '온채널 상품코드(CH...) 직접 소싱'
+                        : '도매꾹 URL 또는 상품번호 직접 소싱'
                   }
                   className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs focus:border-[#0F4C3A] focus:outline-none"
                 />

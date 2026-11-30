@@ -659,10 +659,12 @@ export function ManualsAndAdaptationTab({
               title: '온채널',
               configured: Boolean(config.onchannelApiKeyConfigured && config.onchannelEnabled),
               ok: Boolean(diagnostics.extended?.suppliers.ONCHANNEL.ok),
-              partial: false,
+              partial: diagnostics.extended?.suppliers.ONCHANNEL.state === 'PARTIAL_APPROVAL_PENDING',
               message:
                 diagnostics.extended?.suppliers.ONCHANNEL.message ||
-                (config.onchannelApiKeyConfigured ? 'API 키 등록됨 (파트너 IP 승인 확인)' : 'API 키 미등록'),
+                (config.onchannelApiKeyConfigured
+                  ? 'Open API JWT 등록됨 (단일 IP 35.212.218.148 승인 확인)'
+                  : 'Open API Bearer JWT 미등록'),
             },
             {
               title: '도매토피아',
@@ -989,15 +991,23 @@ export function ManualsAndAdaptationTab({
             {/* Onchannel */}
             <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-extrabold text-slate-800">2-3. 온채널 (B2B Open API)</span>
+                <span className="text-xs font-extrabold text-slate-800">2-3. 온채널 (Open API v0.1 REST)</span>
                 <div className="flex items-center gap-3">
                   <a
-                    href="https://www.onch3.co.kr/"
+                    href="https://onchannelnotice.oopy.io/3684b16e-2bf1-8011-88c9-e0a1c7d30797"
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0F4C3A] underline underline-offset-2"
                   >
-                    가입·발급 <ExternalLink className="h-3 w-3" />
+                    Open API 가이드 <ExternalLink className="h-3 w-3" />
+                  </a>
+                  <a
+                    href="https://api.onch3.co.kr/openapi"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-600 underline underline-offset-2"
+                  >
+                    Swagger 문서 <ExternalLink className="h-3 w-3" />
                   </a>
                   <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-bold text-slate-700">
                     <input
@@ -1022,17 +1032,22 @@ export function ManualsAndAdaptationTab({
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-bold text-slate-600">
-                    온채널 API Key ({config.onchannelApiKeyConfigured ? '등록됨' : '미등록'})
+                    온채널 Open API Bearer JWT ({config.onchannelApiKeyConfigured ? '등록됨' : '미등록'})
                   </label>
                   <input
                     type="password"
                     value={apiForm.onchannelApiKey}
                     onChange={(e) => setApiForm({ ...apiForm, onchannelApiKey: e.target.value })}
-                    placeholder={config.onchannelApiKeyConfigured ? '변경 시에만 입력' : '연동 API Key 입력'}
+                    placeholder={config.onchannelApiKeyConfigured ? '변경 시에만 입력' : '승인 후 발급된 Bearer JWT 입력'}
                     className="h-9 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
                   />
                 </div>
               </div>
+              <p className="text-[11px] leading-relaxed text-slate-500">
+                마이페이지 &gt; 온채널 API 관리에서 사용 승인(영업일 3일 이내) 후 Bearer JWT를 입력하세요. 고정 IP{' '}
+                <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[10px] font-bold text-slate-800">35.212.218.148</code>{' '}
+                단일 등록만 지원(CIDR 불가)하며, 쿠팡 다중 API 충돌 방지를 위해 온채널 내장 쿠팡 마켓 연동은 꺼 두세요.
+              </p>
             </div>
 
             {/* Dometopia */}
@@ -1478,7 +1493,7 @@ export function ManualsAndAdaptationTab({
           {[
             { name: '도매꾹·도매매', connected: config.apiKeyConfigured, status: config.apiKeyConfigured ? (config.domeggookPrivateApiApproved ? '실연동 완료' : '조회연동 · 발주 승인대기') : '미등록', url: 'https://openapi.domeggook.com/main/index', docs: 'Open API 조회 + Private 구매권한 승인 + 이머니 충전' },
             { name: '오너클랜', connected: Boolean(config.ownerclanTokenConfigured && config.ownerclanEnabled), status: config.ownerclanTokenConfigured ? '키 등록됨' : '미연동', url: 'https://ownerclan.com/V2/service/api-center-main.php', docs: '운영 판매사 API 신청 완료 · ID/비밀번호 자동 JWT 발급' },
-            { name: '온채널', connected: Boolean(config.onchannelApiKeyConfigured && config.onchannelEnabled), status: config.onchannelApiKeyConfigured ? '키 등록됨' : '미연동', url: 'https://www.onch3.co.kr/', docs: '사업자회원 승인 + B2B 연동 API 키' },
+            { name: '온채널', connected: Boolean(config.onchannelApiKeyConfigured && config.onchannelEnabled), status: config.onchannelApiKeyConfigured ? '키 등록됨' : '승인 신청 필요', url: 'https://api.onch3.co.kr/openapi', docs: 'Open API v0.1 Bearer JWT · 단일 IP 35.212.218.148 · 판매신청 필수' },
             { name: '도매토피아', connected: Boolean(config.dometopiaApiKeyConfigured && config.dometopiaEnabled), status: config.dometopiaApiKeyConfigured ? '키 등록됨' : '미연동', url: 'https://www.dometopia.com/', docs: '사업자회원 + 도매 DB 연동 키 신청' },
             { name: '젠트레이드', connected: Boolean(config.zentradeApiKeyConfigured && config.zentradeEnabled), status: config.zentradeApiKeyConfigured ? '키 등록됨' : '미연동', url: 'https://www.zentrade.co.kr/', docs: '사업자회원 + XML/JSON 공급 연동 신청' },
             { name: '쿠팡 윙 (WING)', connected: Boolean(config.coupangWingEnabled && config.coupangAccessKeyConfigured), status: config.coupangAccessKeyConfigured ? '실연동 완료' : '미연동', url: 'https://wing.coupang.com/', docs: 'Access/Secret Key + 출고지·반품지 코드 + IP 35.212.218.148' },

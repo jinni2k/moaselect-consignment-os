@@ -937,19 +937,710 @@ async function checkPartnerWholesaleHost(params: {
   }
 }
 
+// =========================================================================
+// ONCHANNEL REST OPEN API v0.1 CLIENT (https://api.onch3.co.kr/openapi)
+// =========================================================================
+
+export const ONCHANNEL_API_BASE = 'https://api.onch3.co.kr';
+export const ONCHANNEL_OPENAPI_ENDPOINTS = {
+  memberPoint: '/openapi/common/member/point',
+  forbiddenWords: '/openapi/common/forbidden/words',
+  sellerProductList: '/openapi/seller/product',
+  sellerProductDetail: '/openapi/seller/product/{code}',
+  sellerProductApply: '/openapi/seller/product/apply',
+  sellerOrderList: '/openapi/seller/order',
+  sellerOrderDetail: '/openapi/seller/order/{code}',
+  sellerOrderRegist: '/openapi/seller/order/regist',
+} as const;
+
+export interface OnchannelOpenApiEnvelope<T = unknown> {
+  status?: number;
+  meta?: { timestamp?: string; api_type?: string };
+  result?: T;
+  error?: { code?: number; message?: string };
+}
+
+export interface OnchannelSellerProductListItem {
+  id?: number;
+  channel?: number;
+  product_code?: string;
+  name?: string;
+  status?: number; // 1: 정상판매, 2: 단종, 3: 판매중단, 4: 일시품절, 5: 품절
+  created_at?: string;
+  updated_at?: string;
+  options?: Array<{
+    id?: number;
+    status?: number; // 1: 정상(재입고), 2: 단종, 3: 품절
+    name?: string;
+    qty?: number;
+  }>;
+}
+
+export interface OnchannelSellerProductDetail {
+  id?: number;
+  prd_code?: string;
+  supp_sec?: number; // 1: 제조사, 2: 벤더사, 3: 수입사
+  jejo_code?: string;
+  product_nm?: string;
+  prd_char1?: string; // Y: 미성년자 판매금지, N: 판매가능
+  trans_info?: string;
+  trans_nm?: string;
+  prd_state?: number; // 1: 정상판매, 2: 단종, 3: 판매중단, 4: 일시품절, 5: 품절
+  prd_channel?: number;
+  etc_comment?: string | null;
+  return_comment?: string | null;
+  sec_tax?: string; // Y / 면세 vs N / 과세
+  subject?: string;
+  contents?: string;
+  img_url?: string;
+  img_nm_550?: string;
+  img_nm_300?: string;
+  img_nm_130?: string;
+  mem_view_check?: string;
+  cate_num?: number;
+  store_code?: string;
+  cate_first?: string;
+  cate_second?: string;
+  cate_third?: string;
+  cate_fourth?: string;
+  extends_info?: {
+    send_type?: string;
+    quantity?: number;
+    send_price?: number;
+    jeju_send_price?: number;
+    etc_send_price?: number;
+  };
+  options?: Array<{
+    num?: number;
+    option_nm?: string;
+    option_price?: number;
+    disc_price?: number;
+    recom_cus_price?: number;
+    option_sec?: number; // 1: 정상(재입고), 2: 단종, 3: 품절
+    amount?: number;
+  }>;
+  gosi_info?: Record<string, unknown> | null;
+}
+
+export function normalizeOnchannelBearerToken(raw: string): string {
+  return raw.trim().replace(/^Bearer\s+/i, '').trim();
+}
+
+export function normalizeOnchannelProductCode(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const chMatch = trimmed.match(/\b(CH\d{4,})\b/i);
+  if (chMatch) return chMatch[1]!.toUpperCase();
+  const stripped = trimmed.replace(/^ONCH-/i, '').trim();
+  if (/^\d{4,}$/.test(stripped)) return `CH${stripped}`;
+  return stripped.toUpperCase();
+}
+
+function extractOnchannelGosiSignals(gosi: Record<string, unknown> | null | undefined): {
+  originRaw: string | null;
+  kcCertNumber: string | null;
+} {
+  if (!gosi || typeof gosi !== 'object') {
+    return { originRaw: null, kcCertNumber: null };
+  }
+  let originRaw: string | null = null;
+  let kcCertNumber: string | null = null;
+  const kcRegex = /\b(?:[A-Z]{2}\d{5}-\d{4,6}[A-Z]?|CB\d{3}[A-Z]\d{4}-\d{4}|R-[A-Z]{1,3}-[A-Za-z0-9-]+)\b/;
+
+  const walk = (obj: Record<string, unknown>, depth = 0): void => {
+    if (depth > 4) return;
+    for (const [k, v] of Object.entries(obj)) {
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        walk(v as Record<string, unknown>, depth + 1);
+        continue;
+      }
+      const val = String(v ?? '').trim();
+      if (!val) continue;
+      if (!originRaw && /(원산지|제조국|origin|country)/i.test(k)) {
+        originRaw = val;
+      }
+      if (!kcCertNumber) {
+        const m = val.match(kcRegex);
+        if (m) kcCertNumber = m[0];
+      }
+    }
+  };
+  walk(gosi);
+  return { originRaw, kcCertNumber };
+}
+
+export function mapOnchannelProductDetailToSupplierItem(
+  detail: OnchannelSellerProductDetail,
+  listItem?: OnchannelSellerProductListItem,
+): SupplierItemRaw | null {
+  const prdCode = normalizeOnchannelProductCode(detail.prd_code || listItem?.product_code || '');
+  const title = String(detail.product_nm || listItem?.name || '').trim();
+  if (!prdCode || !title) {
+    return null;
+  }
+  // Minor-banned / adult-restricted items are strictly blocked
+  if (String(detail.prd_char1 ?? '').trim().toUpperCase() === 'Y') {
+    return null;
+  }
+
+  const prdState = Number(detail.prd_state ?? listItem?.status ?? 1);
+  const isProductActive = prdState === 1;
+  const rawOptions = Array.isArray(detail.options) ? detail.options : [];
+  const positivePrices = rawOptions
+    .map((o) => Math.round(Number(o.option_price ?? 0)))
+    .filter((p) => Number.isFinite(p) && p > 0);
+  const activePrices = rawOptions
+    .filter((o) => Number(o.option_sec ?? 1) === 1 && Number(o.amount ?? 0) > 0)
+    .map((o) => Math.round(Number(o.option_price ?? 0)))
+    .filter((p) => Number.isFinite(p) && p > 0);
+  const basePrice = activePrices.length > 0 ? Math.min(...activePrices) : positivePrices.length > 0 ? Math.min(...positivePrices) : 0;
+  if (!Number.isFinite(basePrice) || basePrice <= 0) {
+    return null;
+  }
+
+  const options: SupplierItemRaw['options'] =
+    rawOptions.length > 0
+      ? rawOptions.slice(0, 20).map((opt, idx) => {
+          const optPrice = Math.round(Number(opt.option_price ?? basePrice));
+          const optSec = Number(opt.option_sec ?? 1);
+          const rawQty = Math.max(0, Math.round(Number(opt.amount ?? 0)));
+          const effectiveQty = isProductActive && optSec === 1 ? rawQty : 0;
+          return {
+            optionCode: String(opt.num ?? idx + 1),
+            optionName: String(opt.option_nm ?? (rawOptions.length === 1 ? '기본 구성' : `옵션 ${idx + 1}`))
+              .trim()
+              .slice(0, 60),
+            priceDeltaKrw: Math.max(-basePrice, optPrice - basePrice),
+            stockQty: effectiveQty,
+            active: effectiveQty > 0,
+          };
+        })
+      : [
+          {
+            optionCode: '1',
+            optionName: '기본 구성',
+            priceDeltaKrw: 0,
+            stockQty: isProductActive ? 100 : 0,
+            active: isProductActive,
+          },
+        ];
+
+  const totalStock = isProductActive ? options.reduce((sum, o) => sum + o.stockQty, 0) : 0;
+  const rawSendPrice = detail.extends_info?.send_price;
+  const shippingFeeKrw =
+    rawSendPrice !== undefined && Number.isFinite(Number(rawSendPrice))
+      ? Math.max(0, Math.round(Number(rawSendPrice)))
+      : 3000;
+  const remoteAreaShippingFeeKrw = Math.max(
+    3000,
+    Math.round(Number(detail.extends_info?.jeju_send_price ?? 0)),
+    Math.round(Number(detail.extends_info?.etc_send_price ?? 0)),
+  );
+  const canMergeShipping = !/개별/.test(String(detail.extends_info?.send_type ?? ''));
+
+  const maxRecom = Math.max(0, ...rawOptions.map((o) => Math.round(Number(o.recom_cus_price ?? 0))));
+  const maxDisc = Math.max(0, ...rawOptions.map((o) => Math.round(Number(o.disc_price ?? 0))));
+  const fallbackRefPrice = Math.round((basePrice * 2.45 + shippingFeeKrw * 1.2) / 100) * 100;
+  const marketReferencePriceKrw = Math.max(
+    fallbackRefPrice,
+    maxRecom > basePrice ? maxRecom : 0,
+    maxDisc > basePrice ? maxDisc : 0,
+  );
+
+  const rawImages = [detail.img_url, detail.img_nm_550, detail.img_nm_300, detail.img_nm_130]
+    .map((u) => String(u ?? '').trim().replace(/^http:\/\//i, 'https://'))
+    .filter((u) => u.startsWith('https://'));
+  const extracted = extractMediaFromSupplierHtml(detail.contents ?? '', {
+    canUseImage: true,
+    maxDetailImages: 10,
+  });
+  const thumbnailUrl = rawImages[0] ?? `/api/assets/product/${encodeURIComponent(prdCode)}.svg`;
+  const detailImageUrls = Array.from(new Set([...rawImages.slice(1), ...extracted.detailImageUrls])).slice(0, 10);
+
+  const categoryContext = `${title} ${detail.cate_first ?? ''} ${detail.cate_second ?? ''} ${detail.cate_third ?? ''} ${detail.cate_fourth ?? ''}`;
+  const inferred = inferOwnerclanCategoryName(categoryContext);
+  const gosiSignals = extractOnchannelGosiSignals(detail.gosi_info);
+  const originCountry = normalizeBuyerOriginCountry(gosiSignals.originRaw || '기타');
+  const isChildProduct = /(어린이|유아|아동|영유아|완구|장난감|키즈|베이비)/.test(categoryContext);
+  const isElectricOrAppliance =
+    /(전기|전동|충전기|히터|온풍기|센서등|랜턴|청소기|가습기|선풍기|전기주전자|전기포트|제본기|코팅기)/.test(
+      categoryContext,
+    ) && !/(거치대|가방|백|파우치|케이스|필름|매트|홀더|선반|정리|스티커|견출지)/.test(title);
+  const kcCertRequired = isChildProduct || isElectricOrAppliance || Boolean(gosiSignals.kcCertNumber);
+  const taxFree = /^(Y|면세)$/i.test(String(detail.sec_tax ?? '').trim());
+  const supplierLabel =
+    detail.supp_sec === 1 ? '온채널 제조사 직공급' : detail.supp_sec === 3 ? '온채널 수입사 직공급' : '온채널 공급사';
+
+  const keywordPool = String(detail.subject ?? '')
+    .split(/[/,\s]+/)
+    .concat(title.replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/))
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2 && w.length <= 12);
+
+  return {
+    supplierSource: 'ONCHANNEL',
+    supplierItemNo: prdCode,
+    market: 'supply',
+    title,
+    categoryCode: String(detail.store_code || inferred.code),
+    categoryName: inferred.name,
+    supplyPriceKrw: basePrice,
+    marketReferencePriceKrw,
+    minOrderQty: 1,
+    stockQty: totalStock,
+    canUseImage: true,
+    taxInvoiceAvailable: !taxFree,
+    kcCertRequired,
+    kcCertNumber: gosiSignals.kcCertNumber,
+    originCountry,
+    shippingType: shippingFeeKrw === 0 ? 'FREE' : 'PAID',
+    supplierShippingFeeKrw: shippingFeeKrw,
+    canMergeShipping,
+    remoteAreaShippingFeeKrw,
+    returnShippingFeeKrw: Math.max(3000, shippingFeeKrw),
+    supplierId: detail.jejo_code?.trim() || 'onchannel_b2b',
+    supplierName: supplierLabel,
+    supplierGrade: detail.supp_sec === 1 ? 'PLATINUM' : 'GOLD',
+    avgDispatchDays: 1.5,
+    supplierReturnRate: 0.015,
+    demandScore: 86,
+    thumbnailUrl,
+    imageUrls: [thumbnailUrl, ...detailImageUrls.slice(0, 6)],
+    detailImageUrls,
+    videoUrls: extracted.videoUrls,
+    imageWidthPx: 1000,
+    imageHeightPx: 1000,
+    hasWhiteBackground: true,
+    hasImageWatermark: false,
+    detailDescription: `${title}. 제조국 ${originCountry}. 결제 확인 후 평일 기준 순차 출고됩니다.`,
+    options,
+    keywords: Array.from(new Set(keywordPool)).slice(0, 8),
+    sourceUrl: detail.id
+      ? `https://www.onch3.co.kr/dbcenter_renewal/dbcenter_view.html?num=${encodeURIComponent(String(detail.id))}`
+      : 'https://www.onch3.co.kr/',
+    fetchedAt: nowIso(),
+  };
+}
+
+async function onchannelRequest<T>(params: {
+  apiKey: string;
+  path: string;
+  method?: 'GET' | 'POST';
+  body?: Record<string, unknown>;
+  timeoutMs?: number;
+}): Promise<{ httpStatus: number; ok: boolean; envelope: OnchannelOpenApiEnvelope<T> }> {
+  const token = normalizeOnchannelBearerToken(params.apiKey);
+  const res = await fetch(`${ONCHANNEL_API_BASE}${params.path}`, {
+    method: params.method ?? 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+      ...(params.body ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(params.body ? { body: JSON.stringify(params.body) } : {}),
+    signal: AbortSignal.timeout(params.timeoutMs ?? 12000),
+  });
+  const text = await res.text();
+  let envelope: OnchannelOpenApiEnvelope<T> = {};
+  try {
+    envelope = JSON.parse(text) as OnchannelOpenApiEnvelope<T>;
+  } catch {
+    envelope = { status: res.status, error: { code: res.status, message: text.slice(0, 180) || `HTTP ${res.status}` } };
+  }
+  const logicalOk = res.ok && !envelope.error && (envelope.status === undefined || envelope.status < 400);
+  return { httpStatus: res.status, ok: logicalOk, envelope };
+}
+
+export async function fetchOnchannelItemDetail(params: {
+  apiKey: string;
+  productCode: string;
+  listItem?: OnchannelSellerProductListItem;
+}): Promise<SupplierItemRaw | null> {
+  const token = normalizeOnchannelBearerToken(params.apiKey);
+  const code = normalizeOnchannelProductCode(params.productCode);
+  if (!token || !code) return null;
+  try {
+    const { ok, envelope } = await onchannelRequest<OnchannelSellerProductDetail>({
+      apiKey: token,
+      path: `/openapi/seller/product/${encodeURIComponent(code)}`,
+      timeoutMs: 12000,
+    });
+    if (!ok || !envelope.result || typeof envelope.result !== 'object') {
+      return null;
+    }
+    return mapOnchannelProductDetailToSupplierItem(envelope.result, params.listItem);
+  } catch {
+    return null;
+  }
+}
+
+export async function applyOnchannelProductSale(params: {
+  apiKey: string;
+  productCode: string;
+}): Promise<{ ok: boolean; alreadyApplied: boolean; message: string }> {
+  const code = normalizeOnchannelProductCode(params.productCode);
+  if (!code) {
+    return { ok: false, alreadyApplied: false, message: '유효한 온채널 상품코드(CH...)가 아닙니다.' };
+  }
+  const { httpStatus, ok, envelope } = await onchannelRequest<{ prd_code?: string }>({
+    apiKey: params.apiKey,
+    path: ONCHANNEL_OPENAPI_ENDPOINTS.sellerProductApply,
+    method: 'POST',
+    body: { prd_code: code },
+    timeoutMs: 10000,
+  });
+  if (ok) {
+    return { ok: true, alreadyApplied: false, message: `온채널 상품(${code}) 판매신청 완료` };
+  }
+  if (httpStatus === 409) {
+    return { ok: true, alreadyApplied: true, message: `온채널 상품(${code}) 기존 판매신청 완료 상태` };
+  }
+  const errMsg = envelope.error?.message || `HTTP ${httpStatus}`;
+  return { ok: false, alreadyApplied: false, message: `온채널 판매신청 실패 (${errMsg})` };
+}
+
+export async function checkOnchannelForbiddenWords(params: {
+  apiKey: string;
+  keywords: string;
+  category?: string;
+}): Promise<{ ok: boolean; total: number; matches: Array<{ id: string; keyword: string; reason: string; categorys: string }> }> {
+  const qs = new URLSearchParams({ keywords: params.keywords.trim() });
+  if (params.category?.trim()) qs.set('category', params.category.trim());
+  const { ok, envelope } = await onchannelRequest<{
+    total?: number;
+    datas?: Array<{ id?: string; keyword?: string; reason?: string; categorys?: string }>;
+  }>({
+    apiKey: params.apiKey,
+    path: `${ONCHANNEL_OPENAPI_ENDPOINTS.forbiddenWords}?${qs.toString()}`,
+    timeoutMs: 8000,
+  });
+  if (!ok || !envelope.result) {
+    return { ok: false, total: 0, matches: [] };
+  }
+  const datas = Array.isArray(envelope.result.datas) ? envelope.result.datas : [];
+  return {
+    ok: true,
+    total: Number(envelope.result.total ?? datas.length),
+    matches: datas.map((d) => ({
+      id: String(d.id ?? ''),
+      keyword: String(d.keyword ?? ''),
+      reason: String(d.reason ?? ''),
+      categorys: String(d.categorys ?? ''),
+    })),
+  };
+}
+
+export async function searchOnchannelItems(params: {
+  apiKey: string;
+  keyword?: string;
+  itemCode?: string;
+  limit?: number;
+}): Promise<{ items: SupplierItemRaw[]; message: string }> {
+  const token = normalizeOnchannelBearerToken(params.apiKey);
+  if (!token) {
+    throw new Error('온채널 Open API Bearer JWT 토큰이 등록되지 않았습니다.');
+  }
+
+  const limit = Math.min(30, Math.max(1, params.limit ?? 15));
+  const cleanCode = normalizeOnchannelProductCode(params.itemCode ?? '');
+  if (cleanCode) {
+    const single = await fetchOnchannelItemDetail({ apiKey: token, productCode: cleanCode });
+    return {
+      items: single ? [single] : [],
+      message: single
+        ? `온채널 Open API 단건 상품(${cleanCode}) 조회 완료`
+        : `온채널 상품(${cleanCode})을 조회할 수 없습니다 (판매신청 완료 여부·상품코드 확인 필요).`,
+    };
+  }
+
+  const kwTokens = (params.keyword ?? '')
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length >= 1);
+  const pageSize = kwTokens.length > 0 ? 100 : Math.min(100, Math.max(20, limit * 2));
+  const maxPages = kwTokens.length > 0 ? 3 : 1;
+  const candidates: OnchannelSellerProductListItem[] = [];
+  let scannedTotal = 0;
+
+  for (let page = 1; page <= maxPages; page += 1) {
+    const qs = new URLSearchParams({
+      page: String(page),
+      page_size: String(pageSize),
+      status: '1', // 1: 정상판매
+    });
+    const { httpStatus, ok, envelope } = await onchannelRequest<{
+      items?: OnchannelSellerProductListItem[];
+      total_cnt?: number;
+      last_page?: number;
+      _pager?: { has_more?: boolean };
+    }>({
+      apiKey: token,
+      path: `${ONCHANNEL_OPENAPI_ENDPOINTS.sellerProductList}?${qs.toString()}`,
+      timeoutMs: 12000,
+    });
+
+    if (!ok) {
+      const errMsg = envelope.error?.message || `HTTP ${httpStatus}`;
+      if (httpStatus === 403 || /ip|권한|승인/i.test(errMsg)) {
+        throw new Error(
+          `온채널 Open API 승인 또는 고정 IP(35.212.218.148) 화이트리스트 대기 중 (${errMsg})`,
+        );
+      }
+      throw new Error(`온채널 상품 리스트 조회 실패 (${errMsg})`);
+    }
+
+    const pageItems = Array.isArray(envelope.result?.items) ? envelope.result.items : [];
+    scannedTotal += pageItems.length;
+    for (const row of pageItems) {
+      if (Number(row.status ?? 1) !== 1 || !row.product_code) continue;
+      if (kwTokens.length > 0) {
+        const hay = String(row.name ?? '').toLowerCase();
+        if (!kwTokens.some((tok) => hay.includes(tok))) continue;
+      }
+      candidates.push(row);
+      if (candidates.length >= limit * 2) break;
+    }
+    if (candidates.length >= limit * 2 || !envelope.result?._pager?.has_more) break;
+  }
+
+  const mapped: SupplierItemRaw[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < candidates.length && mapped.length < limit; i += 4) {
+    const batch = candidates.slice(i, i + 4);
+    const details = await Promise.all(
+      batch.map((c) =>
+        fetchOnchannelItemDetail({
+          apiKey: token,
+          productCode: c.product_code!,
+          listItem: c,
+        }),
+      ),
+    );
+    for (const item of details) {
+      if (!item || item.stockQty <= 0 || seen.has(item.supplierItemNo)) continue;
+      seen.add(item.supplierItemNo);
+      mapped.push(item);
+      if (mapped.length >= limit) break;
+    }
+  }
+
+  return {
+    items: mapped,
+    message: `온채널 Open API v0.1 실상품 ${mapped.length}건 조회 완료 (정상판매 목록 ${scannedTotal}건 스캔)`,
+  };
+}
+
+export interface OnchannelCreateOrderPayload {
+  product_code: string;
+  recv_name: string;
+  recv_tell: string;
+  recv_mobile: string;
+  zipcode: string;
+  address: string;
+  address_detail: string;
+  comment: string;
+  sale_code: string;
+  site_name: string;
+  options: Array<{ id: number; qty: number }>;
+}
+
+export function buildOnchannelOrderPayload(order: OrderRecord): OnchannelCreateOrderPayload {
+  const firstLine = order.items[0];
+  if (!firstLine) {
+    throw new Error('온채널 발주 대상 주문 품목이 비어 있습니다.');
+  }
+  const productCode = normalizeOnchannelProductCode(firstLine.supplierItemNo);
+  if (!productCode) {
+    throw new Error(`유효하지 않은 온채널 상품코드: ${firstLine.supplierItemNo}`);
+  }
+  const options = order.items.map((line) => {
+    const numericId = Number(String(line.optionCode ?? '').replace(/\D/g, ''));
+    if (!Number.isInteger(numericId) || numericId <= 0) {
+      throw new Error(
+        `온채널 주문 생성에 정수형 옵션 ID(num)가 필요합니다 (현재 optionCode: "${line.optionCode}")`,
+      );
+    }
+    return {
+      id: numericId,
+      qty: Math.max(1, Math.round(line.quantity)),
+    };
+  });
+  return {
+    product_code: productCode,
+    recv_name: order.customerName.trim(),
+    recv_tell: order.customerPhone.trim(),
+    recv_mobile: order.customerPhone.trim(),
+    zipcode: order.postalCode.trim(),
+    address: order.address.trim(),
+    address_detail: (order.addressDetail ?? '').trim(),
+    comment: (order.deliveryMemo || '문 앞 배송 부탁드립니다.').trim(),
+    sale_code: order.orderNumber.trim(),
+    site_name: order.salesChannel,
+    options,
+  };
+}
+
+export async function createOnchannelOrder(params: {
+  apiKey: string;
+  order: OrderRecord;
+}): Promise<{ supplierOrderNo: string; rawStatus: string }> {
+  const token = normalizeOnchannelBearerToken(params.apiKey);
+  if (!token) {
+    throw new Error('온채널 Open API Bearer JWT 토큰이 등록되지 않았습니다.');
+  }
+  const payload = buildOnchannelOrderPayload(params.order);
+  // Ensure the item is registered under seller 판매신청 (200 ok or 409 already applied)
+  const applyRes = await applyOnchannelProductSale({
+    apiKey: token,
+    productCode: payload.product_code,
+  });
+  if (!applyRes.ok) {
+    throw new Error(applyRes.message);
+  }
+
+  const { httpStatus, ok, envelope } = await onchannelRequest<{ order_code?: string }>({
+    apiKey: token,
+    path: ONCHANNEL_OPENAPI_ENDPOINTS.sellerOrderRegist,
+    method: 'POST',
+    body: payload as unknown as Record<string, unknown>,
+    timeoutMs: 12000,
+  });
+  if (!ok || !envelope.result?.order_code) {
+    const errMsg = envelope.error?.message || `HTTP ${httpStatus}`;
+    throw new Error(`온채널 주문 생성 실패 (${errMsg})`);
+  }
+  return {
+    supplierOrderNo: envelope.result.order_code,
+    rawStatus: 'PREPARING',
+  };
+}
+
+export async function fetchOnchannelOrderTracking(params: {
+  apiKey: string;
+  orderCode: string;
+}): Promise<{ status: 'PREPARING' | 'SHIPPED' | 'DELIVERED' | 'CANCELLED'; courierName: string | null; trackingNumber: string | null }> {
+  const token = normalizeOnchannelBearerToken(params.apiKey);
+  const code = params.orderCode.trim();
+  if (!token || !code) {
+    return { status: 'PREPARING', courierName: null, trackingNumber: null };
+  }
+  const { ok, envelope } = await onchannelRequest<{
+    status?: number; // 1: 입금확인, 2: 배송준비중, 3: 배송완료, 4: 취소반품, 5: 부분환불
+    detail_status?: string;
+    deliverys?: Array<{ name?: string; tracking_number?: string; created_at?: string }>;
+  }>({
+    apiKey: token,
+    path: `/openapi/seller/order/${encodeURIComponent(code)}`,
+    timeoutMs: 10000,
+  });
+  if (!ok || !envelope.result) {
+    return { status: 'PREPARING', courierName: null, trackingNumber: null };
+  }
+  const delivery = Array.isArray(envelope.result.deliverys) ? envelope.result.deliverys[0] : undefined;
+  const courierName = delivery?.name?.trim() || null;
+  const trackingNumber = delivery?.tracking_number?.trim() || null;
+  const statusCode = Number(envelope.result.status ?? 1);
+  const detailStatus = String(envelope.result.detail_status ?? '');
+  if (statusCode === 4 || statusCode === 5) {
+    return { status: 'CANCELLED', courierName, trackingNumber };
+  }
+  if (statusCode === 3 && /배송완료/.test(detailStatus)) {
+    return { status: 'DELIVERED', courierName, trackingNumber };
+  }
+  if (trackingNumber || statusCode === 3 || /발송/.test(detailStatus)) {
+    return { status: 'SHIPPED', courierName, trackingNumber };
+  }
+  return { status: 'PREPARING', courierName: null, trackingNumber: null };
+}
+
 export async function checkOnchannelHealth(params: {
   enabled: boolean;
   userId: string;
   apiKey: string;
 }): Promise<SinglePlatformHealthResult> {
-  return checkPartnerWholesaleHost({
-    label: '온채널',
-    enabled: params.enabled,
-    userId: params.userId,
-    apiKey: params.apiKey,
-    probeUrl: 'https://www.onch3.co.kr/',
-    onboardingNote: '온채널은 마이페이지 마켓 연동 + 상품 DB CSV/엑셀 일괄 소싱 즉시 지원, OMS 직접 API는 제휴 협의 필요',
-  });
+  const token = normalizeOnchannelBearerToken(params.apiKey);
+  const configured = Boolean(token);
+  if (!configured) {
+    return notConnected(
+      params.enabled,
+      false,
+      '온채널 Open API Bearer JWT 미등록 (마이페이지 > 온채널 API 관리 승인 후 발급)',
+    );
+  }
+  if (!params.enabled) {
+    return notConnected(false, true, '온채널 Open API JWT는 저장되었으나 연동 사용 스위치가 꺼져 있음');
+  }
+
+  try {
+    const pointRes = await onchannelRequest<Record<string, unknown> | Array<Record<string, unknown>>>({
+      apiKey: token,
+      path: ONCHANNEL_OPENAPI_ENDPOINTS.memberPoint,
+      timeoutMs: 10000,
+    });
+    if (!pointRes.ok) {
+      const errMsg = pointRes.envelope.error?.message || `HTTP ${pointRes.httpStatus}`;
+      if (pointRes.httpStatus === 403 || /ip|승인|권한/i.test(errMsg)) {
+        return {
+          ok: false,
+          state: 'PARTIAL_APPROVAL_PENDING',
+          configured: true,
+          enabled: true,
+          message: `온채널 Open API 권한 또는 고정 IP(35.212.218.148) 화이트리스트 승인 대기 중 (${errMsg})`,
+          checkedAt: nowIso(),
+        };
+      }
+      return {
+        ok: false,
+        state: 'CONFIGURED_UNVERIFIED',
+        configured: true,
+        enabled: true,
+        message: `온채널 Open API Bearer JWT 인증 실패 (${errMsg})`,
+        checkedAt: nowIso(),
+      };
+    }
+
+    const listRes = await onchannelRequest<{ total_cnt?: number }>({
+      apiKey: token,
+      path: `${ONCHANNEL_OPENAPI_ENDPOINTS.sellerProductList}?page=1&page_size=1&status=1`,
+      timeoutMs: 10000,
+    });
+    const rawPointObj = Array.isArray(pointRes.envelope.result)
+      ? pointRes.envelope.result[0]
+      : pointRes.envelope.result;
+    const rawPointVal =
+      rawPointObj && typeof rawPointObj === 'object'
+        ? Number(
+            (rawPointObj as Record<string, unknown>).point ??
+              (rawPointObj as Record<string, unknown>).mem_point ??
+              (rawPointObj as Record<string, unknown>).balance ??
+              NaN,
+          )
+        : NaN;
+    const pointText = Number.isFinite(rawPointVal) ? `포인트 ${rawPointVal.toLocaleString()}원` : '회원 포인트 인증 확인';
+    const countText =
+      listRes.ok && typeof listRes.envelope.result?.total_cnt === 'number'
+        ? `, 판매신청 상품 ${listRes.envelope.result.total_cnt.toLocaleString()}건`
+        : '';
+
+    return {
+      ok: true,
+      state: 'LIVE_CONNECTED',
+      configured: true,
+      enabled: true,
+      message: `온채널 Open API v0.1 실연동 인증 완료 (${pointText}${countText})`,
+      checkedAt: nowIso(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      state: 'CONFIGURED_UNVERIFIED',
+      configured: true,
+      enabled: true,
+      message: `온채널 Open API 연결 오류 (${err instanceof Error ? err.message : String(err)})`,
+      checkedAt: nowIso(),
+    };
+  }
 }
 
 export async function checkDometopiaHealth(params: {
