@@ -122,6 +122,7 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
 
   it('maps Ownerclan GraphQL product nodes and createOrder mutation variables cleanly', () => {
     // Verify live-introspected Ownerclan Production Seller GraphQL schema compliance
+    expect(OWNERCLAN_HEALTH_QUERY).toContain('allOrders(first: 1)');
     expect(OWNERCLAN_HEALTH_QUERY).toContain('status: available');
     expect(OWNERCLAN_HEALTH_QUERY).toContain('dateFrom: $dateFrom');
     expect(OWNERCLAN_ALL_ITEMS_QUERY).toContain('openmarketSellable: true');
@@ -207,6 +208,18 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
     expect(domesticStandardMapped?.originCountry).toBe('대한민국');
     expect(domesticStandardMapped?.avgDispatchDays).toBe(1.8);
     expect(domesticStandardMapped?.kcCertRequired).toBe(false);
+
+    // Children's products must NEVER be exempted by electronics-accessory words like "매트"
+    const childMatMapped = mapOwnerclanNodeToSupplierItem({
+      key: 'WFT6SRJ',
+      name: '캐릭터매트 캐릭터돗자리 어린이돗자리 유아돗자리 파크론 포켓매트 x 90cm',
+      price: 18800,
+      status: 'available',
+      openmarketSellable: true,
+      guaranteedShippingPeriod: 3,
+      options: [{ optionAttributes: [], price: 18800, quantity: 9999 }],
+    });
+    expect(childMatMapped?.kcCertRequired).toBe(true);
 
     // 4+ day guaranteedShippingPeriod indicates delayed/overseas lead time (>2d policy gate)
     const slowLeadMapped = mapOwnerclanNodeToSupplierItem({
