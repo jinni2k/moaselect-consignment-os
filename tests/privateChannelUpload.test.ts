@@ -9,6 +9,7 @@ import {
 import {
   buildCoupangWingProductPayload,
   buildNaverSmartStorePayload,
+  resolveMarketplaceThumbnailUrl,
 } from '../server/src/adapters/channelAdapters.js';
 import { createApp } from '../server/src/app.js';
 
@@ -119,6 +120,22 @@ function makeProduct(raw: SupplierItemRaw, status: StoreProduct['status'] = 'REV
 }
 
 describe('Private Draft Marketplace Upload & Automated Marketplace Order Loop', () => {
+  it('upgrades Domeggook _img_330 thumbnails to _img_760 high-res URLs for Coupang/Naver compliance', () => {
+    expect(
+      resolveMarketplaceThumbnailUrl(
+        'https://cdn1.domeggook.com/upload/item/2021/06/16/abc_img_330?hash=1234',
+      ),
+    ).toBe('https://cdn1.domeggook.com/upload/item/2021/06/16/abc_img_760?hash=1234');
+    expect(
+      resolveMarketplaceThumbnailUrl(
+        'https://cdn1.domeggook.com/upload/item/2024/11/28/xyz_img_760?hash=5678',
+      ),
+    ).toBe('https://cdn1.domeggook.com/upload/item/2024/11/28/xyz_img_760?hash=5678');
+    expect(
+      resolveMarketplaceThumbnailUrl('https://cdn.ownerclan.com/product/sample_330.jpg'),
+    ).toBe('https://cdn.ownerclan.com/product/sample_330.jpg');
+  });
+
   it('enforces non-selling PRIVATE_DRAFT invariants on both Coupang Wing and Naver SmartStore payloads', () => {
     const raw = makeRawItem();
     const product = makeProduct(raw, 'REVIEW_QUEUE');

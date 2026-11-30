@@ -124,6 +124,19 @@ function roundToTen(krw: number): number {
   return Math.max(100, Math.round(krw / 10) * 10);
 }
 
+/**
+ * Upgrades Domeggook CDN 330x330 thumbnails (_img_330) to 760x760 (_img_760)
+ * so Coupang WING (min 500x500px) and Naver SmartStore accept representative images cleanly.
+ */
+export function resolveMarketplaceThumbnailUrl(url: string): string {
+  const trimmed = String(url ?? '').trim();
+  if (!trimmed) return trimmed;
+  if (/^https?:\/\/[^/]*domeggook\.com\/.*_img_330(?=[?#]|$)/i.test(trimmed)) {
+    return trimmed.replace(/_img_330(?=[?#]|$)/i, '_img_760');
+  }
+  return trimmed;
+}
+
 function buildCoupangItemAttributes(
   optName: string,
   optIdx: number,
@@ -285,9 +298,10 @@ export function buildCoupangWingProductPayload(
   const deliveryCompanyCode =
     outPlace?.deliverCode?.trim() || ret?.deliverCode?.trim() || 'CJGLS';
 
+  const marketplaceThumbUrl = resolveMarketplaceThumbnailUrl(product.thumbnailUrl);
   const { html: coupangRichHtml } = buildStoreProductRichDetail(product, {
     target: 'COUPANG',
-    representativeImageUrl: product.thumbnailUrl,
+    representativeImageUrl: marketplaceThumbUrl,
   });
   const cleanModelCode = product.catalogCode.replace(/\s+/g, '') || 'MS-STD';
 
@@ -358,7 +372,7 @@ export function buildCoupangWingProductPayload(
           {
             imageOrder: 0,
             imageType: 'REPRESENTATION',
-            vendorPath: product.thumbnailUrl,
+            vendorPath: marketplaceThumbUrl,
           },
         ],
         contents: [
@@ -437,9 +451,10 @@ export function buildNaverSmartStorePayload(
   const naverShoppingRegistration = !isPrivateDraft;
 
   const cleanModelCode = product.catalogCode.replace(/\s+/g, '') || 'MS-STD';
+  const marketplaceThumbUrl = resolveMarketplaceThumbnailUrl(product.thumbnailUrl);
   const { html: naverRichHtml } = buildStoreProductRichDetail(product, {
     target: 'NAVER',
-    representativeImageUrl: product.thumbnailUrl,
+    representativeImageUrl: marketplaceThumbUrl,
   });
 
   const detailAttribute: Record<string, unknown> = {
@@ -501,7 +516,7 @@ export function buildNaverSmartStorePayload(
       name: safeTitle,
       detailContent: naverRichHtml,
       images: {
-        representativeImage: { url: product.thumbnailUrl },
+        representativeImage: { url: marketplaceThumbUrl },
       },
       salePrice,
       stockQuantity: Math.max(1, product.stockQty),
@@ -800,20 +815,21 @@ export class MarketplaceChannelAdapter {
         ? plan.externalProductId!.trim()
         : null;
 
+      const naverThumbUrl = resolveMarketplaceThumbnailUrl(product.thumbnailUrl);
       let liveRes: Awaited<ReturnType<typeof registerNaverSmartStoreProductLive>>;
       if (existingNaverId) {
         const updatedNaver = await updateNaverSmartStoreProductLive(
           naverAuth,
           existingNaverId,
           payload,
-          product.thumbnailUrl,
+          naverThumbUrl,
           { privateDraft: uploadMode === 'PRIVATE_DRAFT' },
         );
         if (!updatedNaver.ok && updatedNaver.status === 404) {
           liveRes = await registerNaverSmartStoreProductLive(
             naverAuth,
             payload,
-            product.thumbnailUrl,
+            naverThumbUrl,
             { privateDraft: uploadMode === 'PRIVATE_DRAFT' },
           );
         } else {
@@ -823,7 +839,7 @@ export class MarketplaceChannelAdapter {
         liveRes = await registerNaverSmartStoreProductLive(
           naverAuth,
           payload,
-          product.thumbnailUrl,
+          naverThumbUrl,
           { privateDraft: uploadMode === 'PRIVATE_DRAFT' },
         );
       }

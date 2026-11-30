@@ -294,6 +294,34 @@ export async function uploadNaverProductImage(
   return json.images?.[0]?.url ?? null;
 }
 
+async function uploadNaverDetailContentImages(
+  accessToken: string,
+  detailHtml: string,
+  representativeImageUrl?: string,
+  uploadedRepUrl?: string,
+): Promise<string> {
+  let html = detailHtml;
+  if (representativeImageUrl && uploadedRepUrl && html.includes(representativeImageUrl)) {
+    html = html.split(representativeImageUrl).join(uploadedRepUrl);
+  }
+  const matches = Array.from(html.matchAll(/<img\b[^>]*\bsrc=["'](https?:\/\/[^"']+)["']/gi));
+  const uniqueExternal = Array.from(
+    new Set(
+      matches
+        .map((m) => m[1]!)
+        .filter((u) => !/pstatic\.net|naver\.net/i.test(u) && u !== uploadedRepUrl),
+    ),
+  ).slice(0, 6);
+
+  for (const extUrl of uniqueExternal) {
+    const cdnUrl = await uploadNaverProductImage(accessToken, extUrl).catch(() => null);
+    if (cdnUrl) {
+      html = html.split(extUrl).join(cdnUrl);
+    }
+  }
+  return html;
+}
+
 export async function getNaverOriginProduct(
   creds: NaverCommerceAuthInput,
   originProductNo: string,
@@ -489,16 +517,20 @@ export async function updateNaverSmartStoreProductLive(
     if (naverImg) {
       uploadedUrl = naverImg;
       origin.images = { representativeImage: { url: naverImg } };
-      let existingDetail = String(origin.detailContent ?? '');
-      if (existingDetail.includes(representativeImageUrl)) {
-        existingDetail = existingDetail.split(representativeImageUrl).join(naverImg);
-      }
-      origin.detailContent = existingDetail;
     } else if (existingImages) {
       origin.images = existingImages;
     }
   } else if (existingImages) {
     origin.images = existingImages;
+  }
+
+  if (typeof origin.detailContent === 'string' && origin.detailContent.includes('<img')) {
+    origin.detailContent = await uploadNaverDetailContentImages(
+      accessToken,
+      origin.detailContent,
+      representativeImageUrl,
+      uploadedUrl,
+    );
   }
 
   bodyPayload.originProduct = origin;
@@ -594,9 +626,6 @@ export async function registerNaverSmartStoreProductLive(
     const origin = (bodyPayload.originProduct ?? {}) as Record<string, unknown>;
     origin.images = { representativeImage: { url: naverImg } };
     let existingDetail = String(origin.detailContent ?? '');
-    if (existingDetail.includes(representativeImageUrl)) {
-      existingDetail = existingDetail.split(representativeImageUrl).join(naverImg);
-    }
     if (!existingDetail.includes('<div') && !existingDetail.includes('<img')) {
       const escapedText = existingDetail
         .replace(/&/g, '&amp;')
@@ -605,7 +634,12 @@ export async function registerNaverSmartStoreProductLive(
         .replace(/\n/g, '<br/>');
       origin.detailContent = `<div style="max-width:860px;margin:0 auto;font-family:sans-serif;line-height:1.7;"><div style="text-align:center;margin-bottom:24px;"><img src="${naverImg}" alt="상품 대표 이미지" style="max-width:100%;height:auto;" /></div><div style="padding:16px;background:#f8fafc;border-radius:8px;font-size:14px;color:#1e293b;">${escapedText}</div></div>`;
     } else {
-      origin.detailContent = existingDetail;
+      origin.detailContent = await uploadNaverDetailContentImages(
+        accessToken,
+        existingDetail,
+        representativeImageUrl,
+        naverImg,
+      );
     }
     bodyPayload.originProduct = origin;
   }

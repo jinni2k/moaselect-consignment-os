@@ -2723,6 +2723,9 @@ export class AutopilotService {
       .catch(() => null);
 
     if (liveRaw) {
+      if (liveRaw.thumbnailUrl && liveRaw.thumbnailUrl.startsWith('http')) {
+        product.thumbnailUrl = liveRaw.thumbnailUrl;
+      }
       if (liveRaw.detailImageUrls && liveRaw.detailImageUrls.length > 0) {
         product.detailImageUrls = liveRaw.detailImageUrls;
         product.imageUrls = [product.thumbnailUrl, ...liveRaw.detailImageUrls.slice(0, 6)];
