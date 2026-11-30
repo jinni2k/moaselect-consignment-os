@@ -4,6 +4,7 @@ import {
   DEFAULT_MARGIN_POLICY,
   buildChannelListingPlans,
   buildMarketSearchQuery,
+  channelSyncRequestSchema,
   fetchMarketDemandSignal,
   parseEnuriSearchHtml,
   solveBestShippingAndPrice,
@@ -405,5 +406,32 @@ describe('Competitive Market Pricing, Live Retail Price Feed & Coupang Catalog P
     } finally {
       runtime.autopilot.stopScheduler();
     }
+  });
+
+  it('promotes END_900 supplier-free items reaching 49,900 KRW to FREE shipping (NO. 052 regression)', () => {
+    const solved = solveBestShippingAndPrice({
+      supplyPriceKrw: 34310,
+      supplierShippingFeeKrw: 0,
+      marketReferencePriceKrw: 53830,
+      taxInvoiceAvailable: true,
+      categoryName: '주방·생활용품',
+      salesChannel: 'COUPANG_WING',
+      policy: ENTRY_POLICY,
+    });
+    expect(solved.customerShippingFeeKrw).toBe(0);
+    expect(solved.sellingPriceKrw).toBe(50900);
+    expect(solved.sellingPriceKrw).toBeLessThan(53830);
+    expect(solved.margin.isMarginSafe).toBe(true);
+    expect(solved.margin.netMarginRate).toBeGreaterThanOrEqual(0.16);
+  });
+
+  it('parses productIds array in channelSyncRequestSchema to prevent unintended bulk uploads', () => {
+    const parsed = channelSyncRequestSchema.parse({
+      productIds: ['prd_7404dee03bbd'],
+      channels: ['NAVER_SMARTSTORE'],
+      uploadMode: 'DRY_RUN',
+    });
+    expect(parsed.productIds).toEqual(['prd_7404dee03bbd']);
+    expect(parsed.productId).toBeUndefined();
   });
 });

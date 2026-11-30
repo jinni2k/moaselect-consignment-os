@@ -380,11 +380,16 @@ export function solveBestShippingAndPrice(params: {
     channelFeeRateOverride: params.channelFeeRateOverride,
   });
 
+  const freeShippingNearThreshold = Math.max(
+    0,
+    params.policy.freeShippingThresholdKrw -
+      (params.policy.psychologicalEnding === 'END_900' ? 100 : 0),
+  );
   const effectiveCustomerShipping =
     paidShippingPrice >= params.policy.freeShippingThresholdKrw ||
     (params.supplierShippingFeeKrw === 0 &&
       paidShippingPrice + params.policy.customerShippingFeeKrw >=
-        params.policy.freeShippingThresholdKrw)
+        freeShippingNearThreshold)
       ? 0
       : params.policy.customerShippingFeeKrw;
 

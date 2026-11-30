@@ -122,6 +122,7 @@ export const sourcingCsvImportSchema = z.object({
 
 export const channelSyncRequestSchema = z.object({
   productId: z.string().trim().min(1).optional(),
+  productIds: z.array(z.string().trim().min(1)).min(1).optional(),
   uploadMode: channelUploadModeSchema.default('DRY_RUN'),
   channels: z.array(z.enum(['COUPANG_WING', 'NAVER_SMARTSTORE'])).min(1).optional(),
 });

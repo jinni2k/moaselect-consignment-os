@@ -2561,6 +2561,7 @@ export class AutopilotService {
       | string
       | {
           productId?: string;
+          productIds?: string[];
           uploadMode?: ChannelUploadMode;
           channels?: Array<'COUPANG_WING' | 'NAVER_SMARTSTORE'>;
         },
@@ -2604,9 +2605,18 @@ export class AutopilotService {
         : ['COUPANG_WING', 'NAVER_SMARTSTORE'],
     );
 
-    const products = opts.productId
-      ? ([this.db.getProductById(opts.productId)].filter(Boolean) as StoreProduct[])
-      : this.db.listProducts({ status: 'PUBLISHED' });
+    const requestedIds = Array.from(
+      new Set([
+        ...(opts.productId ? [opts.productId] : []),
+        ...(opts.productIds ?? []),
+      ]),
+    );
+    const products =
+      requestedIds.length > 0
+        ? (requestedIds
+            .map((id) => this.db.getProductById(id))
+            .filter(Boolean) as StoreProduct[])
+        : this.db.listProducts({ status: 'PUBLISHED' });
 
     const wingCreds = this.getCoupangCredentials();
     const naverCreds = this.getNaverCredentials();

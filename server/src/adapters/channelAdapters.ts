@@ -1134,7 +1134,15 @@ export class MarketplaceChannelAdapter {
                     detailItem.externalVendorSku === `${cleanCatalogCode}-${o.optionCode}`.replace(/\s+/g, ''),
                 ) ?? optionList[idx];
               const optDelta = matchedOpt?.sellingDeltaKrw ?? 0;
-              const optSalePrice = roundToTen(wingPlan.recommendedSellingPriceKrw + optDelta);
+              const liveIsFreeShipping =
+                String(detail.rawData?.deliveryChargeType ?? '').toUpperCase() === 'FREE';
+              const freeShipCompensation =
+                liveIsFreeShipping && wingPlan.customerShippingFeeKrw > 0
+                  ? wingPlan.customerShippingFeeKrw
+                  : 0;
+              const optSalePrice = roundToTen(
+                wingPlan.recommendedSellingPriceKrw + freeShipCompensation + optDelta,
+              );
               const optStockQty = matchedOpt ? Math.max(0, matchedOpt.stockQty) : product.stockQty;
               if (action === 'OUT_OF_STOCK') {
                 const qRes = await updateCoupangVendorItemQuantity(auth, vid, 0);
