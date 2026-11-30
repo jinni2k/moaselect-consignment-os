@@ -353,6 +353,7 @@ export function buildCoupangWingProductPayload(
   const { html: coupangRichHtml } = buildStoreProductRichDetail(product, {
     target: 'COUPANG',
     representativeImageUrl: marketplaceThumbUrl,
+    detailImageUrlOverrides: product.detailImageUrls,
   });
   const cleanModelCode = product.catalogCode.replace(/\s+/g, '') || 'MS-STD';
 

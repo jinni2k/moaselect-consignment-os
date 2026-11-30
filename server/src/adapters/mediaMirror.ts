@@ -118,7 +118,12 @@ export async function mirrorProductImagesForCoupang(
     }
   }
 
-  const rawDetails = Array.isArray(product.detailImageUrls) ? product.detailImageUrls : [];
+  const rawDetails = Array.from(
+    new Set([
+      ...(Array.isArray(product.detailImageUrls) ? product.detailImageUrls : []),
+      ...(Array.isArray(product.imageUrls) ? product.imageUrls.slice(1) : []),
+    ]),
+  );
   const nextDetails: string[] = [];
   for (const detailUrl of rawDetails.slice(0, 12)) {
     if (!needsCoupangMediaMirror(detailUrl)) {
@@ -136,6 +141,8 @@ export async function mirrorProductImagesForCoupang(
   return {
     ...product,
     thumbnailUrl: nextThumb,
+    imageUrls: [nextThumb, ...nextDetails.slice(0, 6)],
     detailImageUrls: nextDetails,
+    pageBlueprint: undefined,
   };
 }
