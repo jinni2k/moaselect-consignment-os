@@ -2979,6 +2979,7 @@ export default {
               const cash = asNum(asset.emoneyCashKrw, 0);
               const total = asNum(asset.emoneyTotalKrw, 0);
               cfg.emoneyBalanceKrw = cash > 0 ? cash : total;
+              cfg.domeggookPrivateApiApproved = true;
               await setKv(env.DB, 'integration_config', cfg);
               await emitEvent(
                 env.DB,
@@ -3002,6 +3003,7 @@ export default {
         });
         if (asset.ok && asset.source === 'LIVE_PRIVATE_API') {
           cfg.emoneyBalanceKrw = asset.emoneyCashKrw > 0 ? asset.emoneyCashKrw : asset.emoneyTotalKrw;
+          cfg.domeggookPrivateApiApproved = true;
           await setKv(env.DB, 'integration_config', cfg);
           await emitEvent(
             env.DB,

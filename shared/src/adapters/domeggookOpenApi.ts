@@ -394,9 +394,29 @@ export async function checkDomeggookOpenApiHealth(params: {
   }
 }
 
+export function buildDomeggookSetLoginParams(params: {
+  apiKey: string;
+  userId: string;
+  userPw: string;
+  ip?: string;
+}): URLSearchParams {
+  return new URLSearchParams({
+    ver: '4.1',
+    mode: 'setLogin',
+    aid: params.apiKey.trim(),
+    id: params.userId.trim(),
+    pw: params.userPw.trim(),
+    om: 'json',
+    loginKeep: 'on',
+    ip: (params.ip || '35.212.218.148').trim(),
+    device: 'Third Party',
+  });
+}
+
 export function parseDomeggookMyAssetResponse(
   payload: Record<string, unknown>,
   checkedAt = new Date().toISOString(),
+  operationLabel = 'getMyAsset',
 ): DomeggookAssetResult {
   if (payload.errors && typeof payload.errors === 'object') {
     const err = asRecord(payload.errors);
@@ -415,7 +435,7 @@ export function parseDomeggookMyAssetResponse(
       checkedAt,
       message: isForbidden
         ? '도매꾹 Private API 권한 승인 대기 중 (403 FORBIDDEN). 승인 완료 즉시 getMyAsset 실잔액이 자동 동기화됩니다.'
-        : `도매꾹 getMyAsset 오류(${code || dcode}): ${msg}`,
+        : `도매꾹 ${operationLabel} 오류(${code || dcode}): ${msg}`,
     };
   }
 
@@ -469,13 +489,10 @@ export async function fetchDomeggookMyAsset(params: {
   try {
     let sId = params.sessionId?.trim() || '';
     if (!sId) {
-      const loginBody = new URLSearchParams({
-        ver: '4.5',
-        mode: 'setLogin',
-        aid: apiKey,
-        id: userId,
-        pw: userPw,
-        om: 'json',
+      const loginBody = buildDomeggookSetLoginParams({
+        apiKey,
+        userId,
+        userPw,
       });
       const loginRes = await fetch(endpoint, {
         method: 'POST',
@@ -485,7 +502,7 @@ export async function fetchDomeggookMyAsset(params: {
       });
       const loginJson = asRecord(await loginRes.json());
       if (loginJson.errors) {
-        return parseDomeggookMyAssetResponse(loginJson, checkedAt);
+        return parseDomeggookMyAssetResponse(loginJson, checkedAt, 'setLogin');
       }
       const root = asRecord(loginJson.domeggook ?? loginJson);
       sId = String(root.sId ?? '').trim();

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  buildDomeggookSetLoginParams,
   checkDomeggookOpenApiHealth,
   fetchDomeggookMyAsset,
   fetchLiveDomeggookApiItem,
@@ -534,13 +535,10 @@ export class DomeggookAdapter {
     if (this.cachedSessionId) {
       return this.cachedSessionId;
     }
-    const body = new URLSearchParams({
-      ver: '4.5',
-      mode: 'setLogin',
-      aid: creds.apiKey,
-      id: creds.userId,
-      pw: creds.userPw,
-      om: 'json',
+    const body = buildDomeggookSetLoginParams({
+      apiKey: creds.apiKey,
+      userId: creds.userId,
+      userPw: creds.userPw,
     });
     const res = await fetch(creds.endpoint, {
       method: 'POST',

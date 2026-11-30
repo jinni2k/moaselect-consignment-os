@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildDomeggookSetLoginParams,
   mapDomeggookItemViewToSupplierItem,
   parseDomeggookMyAssetResponse,
   parseDomeggookSelectOpt,
@@ -127,5 +128,17 @@ describe('Domeggook Open API v4.6 live payload parser', () => {
     expect(pendingAsset.source).toBe('PENDING_APPROVAL');
     expect(pendingAsset.pendingPrivateApiApproval).toBe(true);
     expect(pendingAsset.message).toContain('getMyAsset');
+
+    const loginParams = buildDomeggookSetLoginParams({
+      apiKey: 'aid_123',
+      userId: 'jinni2k',
+      userPw: 'pw_test',
+    });
+    expect(loginParams.get('ver')).toBe('4.1');
+    expect(loginParams.get('mode')).toBe('setLogin');
+    expect(loginParams.get('loginKeep')).toBe('on');
+    expect(loginParams.get('device')).toBe('Third Party');
+    expect(loginParams.get('ip')).toBe('35.212.218.148');
+    expect(loginParams.get('om')).toBe('json');
   });
 });
