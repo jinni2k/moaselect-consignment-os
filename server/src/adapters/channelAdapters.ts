@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  BUYER_FORBIDDEN_WHOLESALE_RE,
   NAVER_LEAF_CATEGORY_IDS,
   buildStoreProductRichDetail,
   isRealExternalProductId,
@@ -137,6 +138,49 @@ export function resolveMarketplaceThumbnailUrl(url: string): string {
   return trimmed;
 }
 
+/**
+ * Sanitizes Coupang WING searchTags: removes wholesale terms, strips disallowed
+ * punctuation (such as middle dots '·', slashes, parentheses), enforces 2..20 chars,
+ * and falls back to clean title tokens when needed.
+ */
+export function sanitizeCoupangSearchTags(keywords: string[], fallbackTitle = ''): string[] {
+  const wholesaleRe = new RegExp(BUYER_FORBIDDEN_WHOLESALE_RE.source, 'i');
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  const pushClean = (raw: string) => {
+    if (!raw || wholesaleRe.test(raw)) return;
+    const cleaned = sanitizeBuyerFacingText(raw)
+      .replace(/[^가-힣a-zA-Z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 20)
+      .trim();
+    if (cleaned.length < 2 || wholesaleRe.test(cleaned)) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(cleaned);
+  };
+
+  for (const kw of keywords) {
+    if (!kw || wholesaleRe.test(kw)) continue;
+    // Split compound category tokens like "디지털·PC주변" into valid clean tags
+    for (const part of kw.split(/[·/,|]+/)) {
+      pushClean(part);
+    }
+  }
+
+  if (out.length < 3 && fallbackTitle) {
+    for (const tok of sanitizeBuyerFacingText(fallbackTitle).split(/\s+/)) {
+      pushClean(tok);
+      if (out.length >= 6) break;
+    }
+  }
+
+  return out.slice(0, 10);
+}
+
 function buildCoupangItemAttributes(
   optName: string,
   optIdx: number,
@@ -160,7 +204,13 @@ function buildCoupangItemAttributes(
   return targets.map((attr) => {
     const typeName = attr.attributeTypeName;
     if (attr.dataType === 'NUMBER') {
-      const unit = attr.basicUnit && attr.basicUnit !== '없음' ? attr.basicUnit : (attr.usableUnits[0] ?? '개');
+      const validUsable = attr.usableUnits.filter((u) => u && u !== '없음');
+      const unit =
+        attr.basicUnit &&
+        attr.basicUnit !== '없음' &&
+        (validUsable.length === 0 || validUsable.includes(attr.basicUnit))
+          ? attr.basicUnit
+          : (validUsable[0] ?? '개');
       const numVal = optIdx === 0 ? 1 : 1;
       return {
         attributeTypeName: typeName,
@@ -365,7 +415,7 @@ export function buildCoupangWingProductPayload(
         barcode: '',
         emptyBarcode: true,
         emptyBarcodeReason: '자체 관리 상품으로 바코드 미부여',
-        searchTags: product.keywords.map((k) => sanitizeBuyerFacingText(k)).filter(Boolean).slice(0, 10),
+        searchTags: sanitizeCoupangSearchTags(product.keywords, product.title),
         attributes: buildCoupangItemAttributes(opt.optionName, idx, options?.categoryMeta),
         certifications,
         images: [

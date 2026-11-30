@@ -10,6 +10,7 @@ import {
   buildCoupangWingProductPayload,
   buildNaverSmartStorePayload,
   resolveMarketplaceThumbnailUrl,
+  sanitizeCoupangSearchTags,
 } from '../server/src/adapters/channelAdapters.js';
 import { createApp } from '../server/src/app.js';
 
@@ -134,6 +135,69 @@ describe('Private Draft Marketplace Upload & Automated Marketplace Order Loop', 
     expect(
       resolveMarketplaceThumbnailUrl('https://cdn.ownerclan.com/product/sample_330.jpg'),
     ).toBe('https://cdn.ownerclan.com/product/sample_330.jpg');
+  });
+
+  it('sanitizes Coupang searchTags by stripping middle-dot/special chars and wholesale terms, and honors usableUnits', () => {
+    const tags = sanitizeCoupangSearchTags(
+      ['노트북거치대', '디지털·PC주변', '위탁판매', '도매매'],
+      '노트북 거치대 테이블 각도조절 스탠드',
+    );
+    expect(tags).toContain('노트북거치대');
+    expect(tags).toContain('디지털');
+    expect(tags).toContain('PC주변');
+    expect(tags.some((t) => /[·/(),]/.test(t))).toBe(false);
+    expect(tags.some((t) => /위탁|도매/.test(t))).toBe(false);
+
+    const product = makeProduct(makeRawItem({ keywords: ['캠핑테이블', '수납·정리', '위탁판매', '도매매'] }), 'PUBLISHED');
+    const wingPlan = product.channelPlans.find((c) => c.channel === 'COUPANG_WING')!;
+    const cpPayload = buildCoupangWingProductPayload(
+      product,
+      wingPlan,
+      {
+        mode: 'LIVE',
+        enabled: true,
+        vendorId: 'A00185260',
+        vendorUserId: 'jinni2k',
+        accessKey: 'acc',
+        secretKey: 'sec',
+        outboundShippingPlaceCode: '24490704',
+        returnCenterCode: '1002577858',
+      },
+      {
+        uploadMode: 'LIVE_PUBLIC',
+        categoryMeta: {
+          displayCategoryCode: 81881,
+          attributes: [
+            {
+              attributeTypeName: '색상',
+              required: 'MANDATORY',
+              exposed: 'EXPOSED',
+              dataType: 'STRING',
+              basicUnit: '없음',
+              usableUnits: [],
+              attributeValues: [],
+            },
+            {
+              attributeTypeName: '단 수',
+              required: 'MANDATORY',
+              exposed: 'EXPOSED',
+              dataType: 'NUMBER',
+              basicUnit: '개',
+              usableUnits: ['단'],
+              attributeValues: [],
+            },
+          ],
+          noticeCategories: [],
+          certifications: [{ certificationType: 'NOT_REQUIRED', name: '인증대상아님', required: 'OPTIONAL' }],
+        },
+      },
+    );
+    const item0 = (cpPayload.items as Array<Record<string, unknown>>)[0]!;
+    expect(item0.attributes).toEqual([
+      { attributeTypeName: '색상', attributeValueName: '매트블랙' },
+      { attributeTypeName: '단 수', attributeValueName: '1단' },
+    ]);
+    expect((item0.searchTags as string[]).some((t) => t.includes('·') || t.includes('도매'))).toBe(false);
   });
 
   it('enforces non-selling PRIVATE_DRAFT invariants on both Coupang Wing and Naver SmartStore payloads', () => {
