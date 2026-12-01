@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_MARGIN_POLICY,
   buildChannelListingPlans,
@@ -17,12 +17,15 @@ import {
   OWNERCLAN_HEALTH_QUERY,
   OWNERCLAN_ITEMS_BY_KEYS_QUERY,
   OWNERCLAN_ITEM_DETAIL_QUERY,
+  OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY,
   buildOnchannelOrderPayload,
   buildOwnerclanCreateOrderVariables,
+  checkOwnerclanHealth,
   mapOnchannelProductDetailToSupplierItem,
   mapOwnerclanNodeToSupplierItem,
   normalizeOnchannelBearerToken,
   normalizeOnchannelProductCode,
+  resetOwnerclanHealthCacheForTest,
 } from '../server/src/adapters/extendedPlatformAdapters.js';
 import { createApp } from '../server/src/app.js';
 
@@ -490,6 +493,86 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
     } finally {
       runtime.autopilot.stopScheduler();
       runtime.db.close();
+    }
+  });
+
+  it('falls back to lightweight allOrders probe on allItems timeout and deduplicates concurrent Ownerclan health checks', async () => {
+    const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQ5OTk5OTk5OTl9.sig';
+    const originalFetch = globalThis.fetch;
+
+    try {
+      // 1) Primary allItems query times out -> fallback allOrders(first: 1) succeeds
+      resetOwnerclanHealthCacheForTest();
+      const queriesSeen: string[] = [];
+      globalThis.fetch = vi.fn(async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string };
+        queriesSeen.push(body.query ?? '');
+        if (queriesSeen.length === 1) {
+          const timeoutErr = new Error('The operation was aborted due to timeout');
+          timeoutErr.name = 'TimeoutError';
+          throw timeoutErr;
+        }
+        return new Response(
+          JSON.stringify({ data: { allOrders: { edges: [] } } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const fallbackRes = await checkOwnerclanHealth({
+        enabled: true,
+        userId: 'seller_test',
+        token: fakeJwt,
+      });
+      expect(fallbackRes.ok).toBe(true);
+      expect(fallbackRes.state).toBe('LIVE_CONNECTED');
+      expect(queriesSeen).toHaveLength(2);
+      expect(queriesSeen[0]).toContain('allItems(');
+      expect(queriesSeen[1]).toBe(OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY);
+
+      // 2) Auth/permission error must NOT fall back and must report PARTIAL_APPROVAL_PENDING
+      resetOwnerclanHealthCacheForTest();
+      let authCalls = 0;
+      globalThis.fetch = vi.fn(async () => {
+        authCalls += 1;
+        return new Response(
+          JSON.stringify({ errors: [{ message: 'Not authorized to access allItems' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const authErrRes = await checkOwnerclanHealth({
+        enabled: true,
+        userId: 'seller_test',
+        token: fakeJwt,
+      });
+      expect(authErrRes.ok).toBe(false);
+      expect(authErrRes.state).toBe('PARTIAL_APPROVAL_PENDING');
+      expect(authCalls).toBe(1);
+
+      // 3) Concurrent calls coalesce into a single upstream GraphQL fetch
+      resetOwnerclanHealthCacheForTest();
+      let concurrentCalls = 0;
+      globalThis.fetch = vi.fn(async () => {
+        concurrentCalls += 1;
+        await new Promise((r) => setTimeout(r, 30));
+        return new Response(
+          JSON.stringify({ data: { allOrders: { edges: [] }, allItems: { edges: [] } } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const [r1, r2, r3] = await Promise.all([
+        checkOwnerclanHealth({ enabled: true, userId: 'seller_test', token: fakeJwt }),
+        checkOwnerclanHealth({ enabled: true, userId: 'seller_test', token: fakeJwt }),
+        checkOwnerclanHealth({ enabled: true, userId: 'seller_test', token: fakeJwt }),
+      ]);
+      expect(r1.ok).toBe(true);
+      expect(r2.ok).toBe(true);
+      expect(r3.ok).toBe(true);
+      expect(concurrentCalls).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetOwnerclanHealthCacheForTest();
     }
   });
 });

@@ -3220,7 +3220,7 @@ export default {
         try {
           const relayRes = await fetch(`${fixedIpBase}/api/admin/integrations`, {
             headers: { 'x-admin-key': adminKey, Accept: 'application/json' },
-            signal: AbortSignal.timeout(12000),
+            signal: AbortSignal.timeout(20000),
           });
           if (relayRes.ok) {
             const relayed = (await relayRes.json()) as Record<string, unknown>;

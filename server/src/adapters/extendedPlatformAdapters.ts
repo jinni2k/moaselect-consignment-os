@@ -119,7 +119,11 @@ export function buildEsmJwtToken(params: {
 const OWNERCLAN_AUTH_URL = 'https://auth.ownerclan.com/auth';
 const OWNERCLAN_GRAPHQL_URL = 'https://api.ownerclan.com/v1/graphql';
 const OWNERCLAN_HOUR_MS = 60 * 60 * 1000;
-const OWNERCLAN_HEALTH_WINDOW_MS = 3 * OWNERCLAN_HOUR_MS;
+const OWNERCLAN_HEALTH_WINDOW_MS = 30 * 60 * 1000;
+const OWNERCLAN_HEALTH_CACHE_TTL_MS = 120_000;
+const OWNERCLAN_HEALTH_RATE_LIMIT_GRACE_MS = 10 * 60 * 1000;
+const OWNERCLAN_HEALTH_PRIMARY_TIMEOUT_MS = 8_500;
+const OWNERCLAN_HEALTH_FALLBACK_TIMEOUT_MS = 8_000;
 const OWNERCLAN_SEARCH_WINDOWS_HOURS: ReadonlyArray<readonly [number, number]> = [
   [0, 6],
   [6, 24],
@@ -315,6 +319,19 @@ export const OWNERCLAN_HEALTH_QUERY = `
         node {
           key
           name
+          status
+        }
+      }
+    }
+  }
+`;
+
+export const OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY = `
+  query {
+    allOrders(first: 1) {
+      edges {
+        node {
+          key
           status
         }
       }
@@ -897,6 +914,53 @@ export async function createOwnerclanOrder(params: {
 }
 
 let cachedOwnerclanHealth: { expiresAt: number; result: SinglePlatformHealthResult } | null = null;
+let lastSuccessfulOwnerclanHealth: { verifiedAt: number; result: SinglePlatformHealthResult } | null = null;
+let inFlightOwnerclanHealth: Promise<SinglePlatformHealthResult> | null = null;
+
+export function resetOwnerclanHealthCacheForTest(): void {
+  cachedOwnerclanHealth = null;
+  lastSuccessfulOwnerclanHealth = null;
+  inFlightOwnerclanHealth = null;
+}
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return /abort|timeout/i.test(String(err));
+  return err.name === 'AbortError' || err.name === 'TimeoutError' || /abort|timeout/i.test(err.message);
+}
+
+interface OwnerclanHealthGraphqlPayload {
+  data?: {
+    allOrders?: { edges?: Array<{ node?: { key?: string; status?: string } }> };
+    allItems?: { edges?: Array<{ node?: { key?: string } }> };
+  };
+  errors?: Array<{ message?: string }>;
+}
+
+async function runOwnerclanHealthQuery(
+  token: string,
+  query: string,
+  variables: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<{ res: Response; parsed: OwnerclanHealthGraphqlPayload }> {
+  const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({ query, variables }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await res.text();
+  let parsed: OwnerclanHealthGraphqlPayload = {};
+  try {
+    parsed = JSON.parse(text) as OwnerclanHealthGraphqlPayload;
+  } catch {
+    parsed = {};
+  }
+  return { res, parsed };
+}
 
 export async function checkOwnerclanHealth(params: {
   enabled: boolean;
@@ -914,92 +978,141 @@ export async function checkOwnerclanHealth(params: {
   if (cachedOwnerclanHealth && Date.now() < cachedOwnerclanHealth.expiresAt) {
     return cachedOwnerclanHealth.result;
   }
-
-  const auth = await resolveOwnerclanBearerToken({
-    userId: params.userId,
-    tokenOrPassword: rawToken,
-  });
-  if (!auth.ok || !auth.token) {
-    return {
-      ok: false,
-      state: 'CONFIGURED_UNVERIFIED',
-      configured: true,
-      enabled: true,
-      message: auth.message,
-      checkedAt: nowIso(),
-    };
+  if (inFlightOwnerclanHealth) {
+    return inFlightOwnerclanHealth;
   }
 
-  try {
-    const nowMs = Date.now();
-    const res = await fetch(OWNERCLAN_GRAPHQL_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${auth.token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({
-        query: OWNERCLAN_HEALTH_QUERY,
-        variables: {
+  const probe = (async (): Promise<SinglePlatformHealthResult> => {
+    const auth = await resolveOwnerclanBearerToken({
+      userId: params.userId,
+      tokenOrPassword: rawToken,
+    });
+    if (!auth.ok || !auth.token) {
+      return {
+        ok: false,
+        state: 'CONFIGURED_UNVERIFIED',
+        configured: true,
+        enabled: true,
+        message: auth.message,
+        checkedAt: nowIso(),
+      };
+    }
+
+    const handleGraphqlError = (res: Response, parsed: OwnerclanHealthGraphqlPayload): SinglePlatformHealthResult => {
+      const errMsg = parsed.errors?.[0]?.message || `HTTP ${res.status}`;
+      if (/not authorized|access denied/i.test(errMsg)) {
+        return {
+          ok: false,
+          state: 'PARTIAL_APPROVAL_PENDING',
+          configured: true,
+          enabled: true,
+          message: `오너클랜 로그인은 완료되었으나 판매사 API 권한 승인 대기 중 (${errMsg}) — 오너클랜 고객센터(1:1 문의)에 API 사용 승인 요청 필요`,
+          checkedAt: nowIso(),
+        };
+      }
+      if (
+        res.ok &&
+        /too many requests/i.test(errMsg) &&
+        lastSuccessfulOwnerclanHealth &&
+        Date.now() - lastSuccessfulOwnerclanHealth.verifiedAt < OWNERCLAN_HEALTH_RATE_LIMIT_GRACE_MS
+      ) {
+        const rateLimitedOk: SinglePlatformHealthResult = {
+          ...lastSuccessfulOwnerclanHealth.result,
+          checkedAt: nowIso(),
+        };
+        cachedOwnerclanHealth = { expiresAt: Date.now() + 30_000, result: rateLimitedOk };
+        return rateLimitedOk;
+      }
+      return {
+        ok: false,
+        state: 'CONFIGURED_UNVERIFIED',
+        configured: true,
+        enabled: true,
+        message: `오너클랜 GraphQL 인증 실패 (${errMsg}) — 오너클랜 API 센터 토큰 만료·권한 확인 필요`,
+        checkedAt: nowIso(),
+      };
+    };
+
+    try {
+      const nowMs = Date.now();
+      const { res, parsed } = await runOwnerclanHealthQuery(
+        auth.token,
+        OWNERCLAN_HEALTH_QUERY,
+        {
           dateFrom: nowMs - OWNERCLAN_HEALTH_WINDOW_MS,
           dateTo: nowMs,
         },
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const text = await res.text();
-    let parsed: {
-      data?: { allItems?: { edges?: Array<{ node?: { key?: string } }> } };
-      errors?: Array<{ message?: string }>;
-    } = {};
-    try {
-      parsed = JSON.parse(text) as typeof parsed;
-    } catch {
-      parsed = {};
-    }
+        OWNERCLAN_HEALTH_PRIMARY_TIMEOUT_MS,
+      );
 
-    if (res.ok && parsed.data?.allItems && (!parsed.errors || parsed.errors.length === 0)) {
-      const okResult: SinglePlatformHealthResult = {
-        ok: true,
-        state: 'LIVE_CONNECTED',
-        configured: true,
-        enabled: true,
-        message: `오너클랜 GraphQL v1 실연동 인증 완료 (${auth.issuedViaAuth ? 'ID/PW 자동 토큰 발급 + ' : ''}allItems 상품 조회 권한 확인)`,
-        checkedAt: nowIso(),
-      };
-      cachedOwnerclanHealth = { expiresAt: Date.now() + 25_000, result: okResult };
-      return okResult;
-    }
+      if (res.ok && parsed.data?.allItems && (!parsed.errors || parsed.errors.length === 0)) {
+        const okResult: SinglePlatformHealthResult = {
+          ok: true,
+          state: 'LIVE_CONNECTED',
+          configured: true,
+          enabled: true,
+          message: `오너클랜 GraphQL v1 실연동 인증 완료 (${auth.issuedViaAuth ? 'ID/PW 자동 토큰 발급 + ' : ''}allItems 상품 조회 권한 확인)`,
+          checkedAt: nowIso(),
+        };
+        cachedOwnerclanHealth = { expiresAt: Date.now() + OWNERCLAN_HEALTH_CACHE_TTL_MS, result: okResult };
+        lastSuccessfulOwnerclanHealth = { verifiedAt: Date.now(), result: okResult };
+        return okResult;
+      }
 
-    const errMsg = parsed.errors?.[0]?.message || `HTTP ${res.status}`;
-    if (/not authorized|access denied/i.test(errMsg)) {
+      return handleGraphqlError(res, parsed);
+    } catch (err) {
+      // Fallback to lightweight allOrders(first: 1) probe if heavy allItems scan timed out
+      if (isAbortOrTimeoutError(err)) {
+        try {
+          const { res, parsed } = await runOwnerclanHealthQuery(
+            auth.token,
+            OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY,
+            {},
+            OWNERCLAN_HEALTH_FALLBACK_TIMEOUT_MS,
+          );
+          if (res.ok && parsed.data?.allOrders && (!parsed.errors || parsed.errors.length === 0)) {
+            const okResult: SinglePlatformHealthResult = {
+              ok: true,
+              state: 'LIVE_CONNECTED',
+              configured: true,
+              enabled: true,
+              message: `오너클랜 GraphQL v1 실연동 인증 완료 (${auth.issuedViaAuth ? 'ID/PW 자동 토큰 발급 + ' : ''}allOrders 경량 확인 완료)`,
+              checkedAt: nowIso(),
+            };
+            cachedOwnerclanHealth = { expiresAt: Date.now() + OWNERCLAN_HEALTH_CACHE_TTL_MS, result: okResult };
+            lastSuccessfulOwnerclanHealth = { verifiedAt: Date.now(), result: okResult };
+            return okResult;
+          }
+          return handleGraphqlError(res, parsed);
+        } catch (fallbackErr) {
+          return {
+            ok: false,
+            state: 'CONFIGURED_UNVERIFIED',
+            configured: true,
+            enabled: true,
+            message: `오너클랜 API 연결 오류: ${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)}`,
+            checkedAt: nowIso(),
+          };
+        }
+      }
       return {
         ok: false,
-        state: 'PARTIAL_APPROVAL_PENDING',
+        state: 'CONFIGURED_UNVERIFIED',
         configured: true,
         enabled: true,
-        message: `오너클랜 로그인은 완료되었으나 판매사 API 권한 승인 대기 중 (${errMsg}) — 오너클랜 고객센터(1:1 문의)에 API 사용 승인 요청 필요`,
+        message: `오너클랜 API 연결 오류: ${err instanceof Error ? err.message : String(err)}`,
         checkedAt: nowIso(),
       };
     }
-    return {
-      ok: false,
-      state: 'CONFIGURED_UNVERIFIED',
-      configured: true,
-      enabled: true,
-      message: `오너클랜 GraphQL 인증 실패 (${errMsg}) — 오너클랜 API 센터 토큰 만료·권한 확인 필요`,
-      checkedAt: nowIso(),
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      state: 'CONFIGURED_UNVERIFIED',
-      configured: true,
-      enabled: true,
-      message: `오너클랜 API 연결 오류: ${err instanceof Error ? err.message : String(err)}`,
-      checkedAt: nowIso(),
-    };
+  })();
+
+  inFlightOwnerclanHealth = probe;
+  try {
+    return await probe;
+  } finally {
+    if (inFlightOwnerclanHealth === probe) {
+      inFlightOwnerclanHealth = null;
+    }
   }
 }
 
