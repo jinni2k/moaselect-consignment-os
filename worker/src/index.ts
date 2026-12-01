@@ -714,18 +714,40 @@ async function runLiveStockAndMarginSync(db: D1Database, env: WorkerEnv) {
   let restockedCount = 0;
 
   const batchLimit = useOpenApi ? 25 : 12;
+  let consecutiveDomeFailures = 0;
   for (const product of products.slice(0, batchLimit)) {
     if (product.supplierSource !== 'DOMEGGOOK') continue;
+    if (consecutiveDomeFailures >= 2) {
+      break;
+    }
     checkedCount += 1;
-    const live = useOpenApi
-      ? (await fetchLiveDomeggookApiItem({
+    let live = useOpenApi
+      ? await fetchLiveDomeggookApiItem({
           apiKey,
           endpoint: cfg.endpoint,
           market: cfg.market,
           supplierItemNo: product.supplierItemNo,
-        })) ?? (await fetchLiveDomemeItem(product.supplierItemNo))
-      : await fetchLiveDomemeItem(product.supplierItemNo);
-    if (!live) continue;
+        })
+      : null;
+    if (!live && (!useOpenApi || consecutiveDomeFailures === 0)) {
+      live = await fetchLiveDomemeItem(product.supplierItemNo);
+    }
+    if (!live) {
+      consecutiveDomeFailures += 1;
+      if (consecutiveDomeFailures >= 2) {
+        await emitEvent(
+          db,
+          'P2_MARGIN_GUARD',
+          'WARN',
+          '[공급사 일시 장애 서킷브레이커] DOMEGGOOK',
+          '도매꾹 원격 조회가 연속 2회 실패하여 이번 동기화 주기의 잔여 조회를 즉시 종료합니다. 기존 판매 상품 상태는 안전하게 유지됩니다.',
+          'SYSTEM',
+          'DOMEGGOOK',
+        );
+      }
+      continue;
+    }
+    consecutiveDomeFailures = 0;
 
     const now = new Date().toISOString();
     const updated: StoreProduct = structuredClone(product);

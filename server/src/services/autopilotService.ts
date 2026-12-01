@@ -603,10 +603,20 @@ export class AutopilotService {
     };
 
     const extCreds = this.getExtendedSupplierCredentials();
+    const MAX_CONSECUTIVE_SUPPLIER_FAILURES = 2;
+    const consecutiveFailuresBySupplier = new Map<SupplierSource, number>();
+    const trippedSuppliers = new Set<SupplierSource>();
+
     for (const product of products) {
+      if (creds.mode === 'LIVE' && trippedSuppliers.has(product.supplierSource)) {
+        continue;
+      }
+
       let live: SupplierItemRaw | null = null;
+      let attemptedLiveFetch = false;
       if (creds.mode === 'SANDBOX' || product.supplierSource === 'DOMEGGOOK') {
         checkedCount += 1;
+        attemptedLiveFetch = creds.mode === 'LIVE';
         live = await this.domeggook.fetchItemDetail(creds, product.supplierItemNo);
       } else if (
         product.supplierSource === 'OWNERCLAN' &&
@@ -614,6 +624,7 @@ export class AutopilotService {
         extCreds.ownerclanApiToken.trim()
       ) {
         checkedCount += 1;
+        attemptedLiveFetch = creds.mode === 'LIVE';
         live = await fetchOwnerclanItemDetail({
           userId: extCreds.ownerclanUserId,
           tokenOrPassword: extCreds.ownerclanApiToken,
@@ -625,12 +636,33 @@ export class AutopilotService {
         extCreds.onchannelApiKey.trim()
       ) {
         checkedCount += 1;
+        attemptedLiveFetch = creds.mode === 'LIVE';
         live = await fetchOnchannelItemDetail({
           apiKey: extCreds.onchannelApiKey,
           productCode: product.supplierItemNo,
         });
       }
-      if (!live) continue;
+      if (!live) {
+        if (attemptedLiveFetch) {
+          const fails = (consecutiveFailuresBySupplier.get(product.supplierSource) ?? 0) + 1;
+          consecutiveFailuresBySupplier.set(product.supplierSource, fails);
+          if (fails >= MAX_CONSECUTIVE_SUPPLIER_FAILURES && !trippedSuppliers.has(product.supplierSource)) {
+            trippedSuppliers.add(product.supplierSource);
+            this.emitEvent(
+              'P2_MARGIN_GUARD',
+              'WARN',
+              `[공급사 일시 장애 서킷브레이커] ${product.supplierSource}`,
+              `${product.supplierSource} 원격 조회가 연속 ${fails}회 실패(타임아웃/연결오류)하여 이번 동기화 주기의 잔여 조회를 건너뛰고 타 공급사·주문 처리를 계속합니다. 기존 상품 판매 상태는 유지됩니다.`,
+              'SYSTEM',
+              product.supplierSource,
+            );
+          }
+        }
+        continue;
+      }
+      if (attemptedLiveFetch) {
+        consecutiveFailuresBySupplier.set(product.supplierSource, 0);
+      }
 
       const now = new Date().toISOString();
       const updated: StoreProduct = structuredClone(product);

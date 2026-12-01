@@ -434,4 +434,36 @@ describe('Competitive Market Pricing, Live Retail Price Feed & Coupang Catalog P
     expect(parsed.productIds).toEqual(['prd_7404dee03bbd']);
     expect(parsed.productId).toBeUndefined();
   });
+
+  it('trips per-supplier circuit breaker after 2 consecutive LIVE timeouts without falsely pausing items', async () => {
+    const runtime = createApp({
+      dbPath: ':memory:',
+      adminApiKey: 'cb-test-key',
+      enableRateLimit: false,
+    });
+    try {
+      await runtime.autopilot.runAutoSourcing({ limit: 8, initialStatus: 'PUBLISHED' });
+      const seeded = runtime.db.listProducts({ status: 'PUBLISHED' });
+      expect(seeded.length).toBeGreaterThanOrEqual(4);
+      for (const p of seeded) {
+        runtime.db.upsertProduct({ ...p, supplierSource: 'DOMEGGOOK' });
+      }
+      const beforePublished = seeded.length;
+      const cfg = runtime.db.getIntegrationConfig();
+      runtime.db.saveIntegrationConfig({ ...cfg, mode: 'LIVE' });
+
+      const spy = vi.spyOn(runtime.domeggook, 'fetchItemDetail').mockResolvedValue(null);
+      const syncRes = await runtime.autopilot.runRealTimeInventoryAndMarginSync();
+
+      // Must stop after 2 consecutive failures instead of hammering all items
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(syncRes.checkedCount).toBe(2);
+      expect(syncRes.outOfStockCount).toBe(0);
+      expect(syncRes.pausedMarginCount).toBe(0);
+      // All previously published products stay PUBLISHED untouched
+      expect(runtime.db.listProducts({ status: 'PUBLISHED' }).length).toBe(beforePublished);
+    } finally {
+      runtime.autopilot.stopScheduler();
+    }
+  });
 });
