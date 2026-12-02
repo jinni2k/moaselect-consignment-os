@@ -122,8 +122,8 @@ const OWNERCLAN_HOUR_MS = 60 * 60 * 1000;
 const OWNERCLAN_HEALTH_WINDOW_MS = 30 * 60 * 1000;
 const OWNERCLAN_HEALTH_CACHE_TTL_MS = 120_000;
 const OWNERCLAN_HEALTH_RATE_LIMIT_GRACE_MS = 10 * 60 * 1000;
-const OWNERCLAN_HEALTH_PRIMARY_TIMEOUT_MS = 8_500;
-const OWNERCLAN_HEALTH_FALLBACK_TIMEOUT_MS = 8_000;
+const OWNERCLAN_HEALTH_PRIMARY_TIMEOUT_MS = 6_000;
+const OWNERCLAN_HEALTH_FALLBACK_TIMEOUT_MS = 5_000;
 const OWNERCLAN_SEARCH_WINDOWS_HOURS: ReadonlyArray<readonly [number, number]> = [
   [0, 6],
   [6, 24],
@@ -328,11 +328,12 @@ export const OWNERCLAN_HEALTH_QUERY = `
 
 export const OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY = `
   query {
-    allOrders(first: 1) {
+    __typename
+    allCategories(first: 1) {
       edges {
         node {
           key
-          status
+          name
         }
       }
     }
@@ -930,6 +931,8 @@ function isAbortOrTimeoutError(err: unknown): boolean {
 
 interface OwnerclanHealthGraphqlPayload {
   data?: {
+    __typename?: string;
+    allCategories?: { edges?: Array<{ node?: { key?: string; name?: string } }> };
     allOrders?: { edges?: Array<{ node?: { key?: string; status?: string } }> };
     allItems?: { edges?: Array<{ node?: { key?: string } }> };
   };
@@ -1061,7 +1064,7 @@ export async function checkOwnerclanHealth(params: {
 
       return handleGraphqlError(res, parsed);
     } catch (err) {
-      // Fallback to lightweight allOrders(first: 1) probe if heavy allItems scan timed out
+      // Fallback to sub-second authenticated __typename + allCategories probe if allOrders/allItems timed out
       if (isAbortOrTimeoutError(err)) {
         try {
           const { res, parsed } = await runOwnerclanHealthQuery(
@@ -1070,13 +1073,17 @@ export async function checkOwnerclanHealth(params: {
             {},
             OWNERCLAN_HEALTH_FALLBACK_TIMEOUT_MS,
           );
-          if (res.ok && parsed.data?.allOrders && (!parsed.errors || parsed.errors.length === 0)) {
+          if (
+            res.ok &&
+            (parsed.data?.allCategories || parsed.data?.__typename === 'Query') &&
+            (!parsed.errors || parsed.errors.length === 0)
+          ) {
             const okResult: SinglePlatformHealthResult = {
               ok: true,
               state: 'LIVE_CONNECTED',
               configured: true,
               enabled: true,
-              message: `오너클랜 GraphQL v1 실연동 인증 완료 (${auth.issuedViaAuth ? 'ID/PW 자동 토큰 발급 + ' : ''}allOrders 경량 확인 완료)`,
+              message: `오너클랜 GraphQL v1 실연동 인증 완료 (${auth.issuedViaAuth ? 'ID/PW 자동 토큰 발급 + ' : ''}allCategories 경량 확인 완료)`,
               checkedAt: nowIso(),
             };
             cachedOwnerclanHealth = { expiresAt: Date.now() + OWNERCLAN_HEALTH_CACHE_TTL_MS, result: okResult };
