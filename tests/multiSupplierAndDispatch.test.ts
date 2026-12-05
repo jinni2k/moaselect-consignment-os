@@ -14,6 +14,7 @@ import { buildDomeggookSetOrderParams } from '../server/src/adapters/domeggookAd
 import {
   ONCHANNEL_OPENAPI_ENDPOINTS,
   OWNERCLAN_ALL_ITEMS_QUERY,
+  OWNERCLAN_GATEWAY_HEALTH_QUERY,
   OWNERCLAN_HEALTH_QUERY,
   OWNERCLAN_ITEMS_BY_KEYS_QUERY,
   OWNERCLAN_ITEM_DETAIL_QUERY,
@@ -496,12 +497,12 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
     }
   });
 
-  it('falls back to lightweight allCategories probe on allItems/allOrders timeout and deduplicates concurrent Ownerclan health checks', async () => {
+  it('uses lightweight allCategories probe by default, falls back to zero-DB __typename on timeout, and deduplicates concurrent checks', async () => {
     const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQ5OTk5OTk5OTl9.sig';
     const originalFetch = globalThis.fetch;
 
     try {
-      // 1) Primary allItems/allOrders query times out -> fallback allCategories(first: 1) succeeds
+      // 1) Primary lightweight allCategories query times out -> fallback zero-DB __typename succeeds
       resetOwnerclanHealthCacheForTest();
       const queriesSeen: string[] = [];
       globalThis.fetch = vi.fn(async (_input, init) => {
@@ -513,7 +514,7 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
           throw timeoutErr;
         }
         return new Response(
-          JSON.stringify({ data: { __typename: 'Query', allCategories: { edges: [{ node: { key: '50000000', name: '패션의류' } }] } } }),
+          JSON.stringify({ data: { __typename: 'Query' } }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }) as typeof fetch;
@@ -526,10 +527,11 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
       expect(fallbackRes.ok).toBe(true);
       expect(fallbackRes.state).toBe('LIVE_CONNECTED');
       expect(queriesSeen).toHaveLength(2);
-      expect(queriesSeen[0]).toContain('allItems(');
-      expect(queriesSeen[1]).toBe(OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY);
+      expect(queriesSeen[0]).toBe(OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY);
+      expect(queriesSeen[1]).toBe(OWNERCLAN_GATEWAY_HEALTH_QUERY);
       expect(OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY).toContain('allCategories(first: 1)');
       expect(OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY).not.toContain('allOrders');
+      expect(OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY).not.toContain('allItems');
 
       // 2) Auth/permission error must NOT fall back and must report PARTIAL_APPROVAL_PENDING
       resetOwnerclanHealthCacheForTest();
@@ -558,7 +560,7 @@ describe('Multi-Supplier Sourcing & Official Domeggook setOrder v4.3 Verificatio
         concurrentCalls += 1;
         await new Promise((r) => setTimeout(r, 30));
         return new Response(
-          JSON.stringify({ data: { allOrders: { edges: [] }, allItems: { edges: [] } } }),
+          JSON.stringify({ data: { __typename: 'Query', allCategories: { edges: [] } } }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }) as typeof fetch;

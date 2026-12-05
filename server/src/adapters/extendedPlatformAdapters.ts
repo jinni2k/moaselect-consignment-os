@@ -119,10 +119,9 @@ export function buildEsmJwtToken(params: {
 const OWNERCLAN_AUTH_URL = 'https://auth.ownerclan.com/auth';
 const OWNERCLAN_GRAPHQL_URL = 'https://api.ownerclan.com/v1/graphql';
 const OWNERCLAN_HOUR_MS = 60 * 60 * 1000;
-const OWNERCLAN_HEALTH_WINDOW_MS = 30 * 60 * 1000;
 const OWNERCLAN_HEALTH_CACHE_TTL_MS = 120_000;
 const OWNERCLAN_HEALTH_RATE_LIMIT_GRACE_MS = 10 * 60 * 1000;
-const OWNERCLAN_HEALTH_PRIMARY_TIMEOUT_MS = 6_000;
+const OWNERCLAN_HEALTH_PRIMARY_TIMEOUT_MS = 8_000;
 const OWNERCLAN_HEALTH_FALLBACK_TIMEOUT_MS = 5_000;
 const OWNERCLAN_SEARCH_WINDOWS_HOURS: ReadonlyArray<readonly [number, number]> = [
   [0, 6],
@@ -339,6 +338,8 @@ export const OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY = `
     }
   }
 `;
+
+export const OWNERCLAN_GATEWAY_HEALTH_QUERY = `query { __typename }`;
 
 export const OWNERCLAN_ALL_ITEMS_QUERY = `
   query ($first: Int!, $after: String, $dateFrom: Timestamp, $dateTo: Timestamp, $minPrice: Int, $maxPrice: Int) {
@@ -1037,24 +1038,26 @@ export async function checkOwnerclanHealth(params: {
     };
 
     try {
-      const nowMs = Date.now();
+      // Primary: lightweight authenticated allCategories(first: 1) + __typename (~0.45s)
+      // Avoids triggering Ownerclan's slow 10-15s allOrders/allItems DB scans on routine health checks
       const { res, parsed } = await runOwnerclanHealthQuery(
         auth.token,
-        OWNERCLAN_HEALTH_QUERY,
-        {
-          dateFrom: nowMs - OWNERCLAN_HEALTH_WINDOW_MS,
-          dateTo: nowMs,
-        },
+        OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY,
+        {},
         OWNERCLAN_HEALTH_PRIMARY_TIMEOUT_MS,
       );
 
-      if (res.ok && parsed.data?.allItems && (!parsed.errors || parsed.errors.length === 0)) {
+      if (
+        res.ok &&
+        (parsed.data?.allCategories || parsed.data?.__typename === 'Query') &&
+        (!parsed.errors || parsed.errors.length === 0)
+      ) {
         const okResult: SinglePlatformHealthResult = {
           ok: true,
           state: 'LIVE_CONNECTED',
           configured: true,
           enabled: true,
-          message: `오너클랜 GraphQL v1 실연동 인증 완료 (${auth.issuedViaAuth ? 'ID/PW 자동 토큰 발급 + ' : ''}allItems 상품 조회 권한 확인)`,
+          message: `오너클랜 GraphQL v1 실연동 인증 완료 (${auth.issuedViaAuth ? 'ID/PW 자동 토큰 발급 + ' : ''}allCategories 조회 권한 확인)`,
           checkedAt: nowIso(),
         };
         cachedOwnerclanHealth = { expiresAt: Date.now() + OWNERCLAN_HEALTH_CACHE_TTL_MS, result: okResult };
@@ -1064,18 +1067,18 @@ export async function checkOwnerclanHealth(params: {
 
       return handleGraphqlError(res, parsed);
     } catch (err) {
-      // Fallback to sub-second authenticated __typename + allCategories probe if allOrders/allItems timed out
+      // Fallback: zero-DB authenticated gateway probe (query { __typename }, strictly enforces Bearer JWT 401)
       if (isAbortOrTimeoutError(err)) {
         try {
           const { res, parsed } = await runOwnerclanHealthQuery(
             auth.token,
-            OWNERCLAN_LIGHTWEIGHT_HEALTH_QUERY,
+            OWNERCLAN_GATEWAY_HEALTH_QUERY,
             {},
             OWNERCLAN_HEALTH_FALLBACK_TIMEOUT_MS,
           );
           if (
             res.ok &&
-            (parsed.data?.allCategories || parsed.data?.__typename === 'Query') &&
+            parsed.data?.__typename === 'Query' &&
             (!parsed.errors || parsed.errors.length === 0)
           ) {
             const okResult: SinglePlatformHealthResult = {
@@ -1083,7 +1086,7 @@ export async function checkOwnerclanHealth(params: {
               state: 'LIVE_CONNECTED',
               configured: true,
               enabled: true,
-              message: `오너클랜 GraphQL v1 실연동 인증 완료 (${auth.issuedViaAuth ? 'ID/PW 자동 토큰 발급 + ' : ''}allCategories 경량 확인 완료)`,
+              message: `오너클랜 GraphQL v1 실연동 인증 완료 (${auth.issuedViaAuth ? 'ID/PW 자동 토큰 발급 + ' : ''}게이트웨이 JWT 인증 확인 완료)`,
               checkedAt: nowIso(),
             };
             cachedOwnerclanHealth = { expiresAt: Date.now() + OWNERCLAN_HEALTH_CACHE_TTL_MS, result: okResult };
