@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildDomeggookSetLoginParams,
+  checkDomeggookOpenApiHealth,
   mapDomeggookItemViewToSupplierItem,
   parseDomeggookMyAssetResponse,
   parseDomeggookSelectOpt,
@@ -323,5 +324,40 @@ describe('Domeggook Open API v4.6 live payload parser', () => {
     expect(r1.ok).toBe(true);
     expect(r2.throttled).toBe(true);
     expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses lightweight getItemView health probe and fails fast on 401 UNAUTHORIZED', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('aid=bad_key')) {
+        return new Response(
+          JSON.stringify({ errors: { code: '401', dcode: 'UNAUTHORIZED', dmessage: '유효하지 않은 API 키' } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('mode=getItemView')) {
+        return new Response(
+          JSON.stringify({ domeggook: { basis: { no: 18277016, title: '보급형 자석방풍막' } } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ domeggook: { header: { numberOfItems: 100 } } }), { status: 200 });
+    });
+
+    try {
+      const okRes = await checkDomeggookOpenApiHealth({ apiKey: 'good_key' });
+      expect(okRes.ok).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(String(fetchSpy.mock.calls[0]?.[0])).toContain('mode=getItemView');
+
+      fetchSpy.mockClear();
+      const badRes = await checkDomeggookOpenApiHealth({ apiKey: 'bad_key' });
+      expect(badRes.ok).toBe(false);
+      expect(badRes.message).toContain('401');
+      // Must NOT fall back to getItemList on 401 auth failure
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

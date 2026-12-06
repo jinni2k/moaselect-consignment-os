@@ -351,13 +351,56 @@ export async function checkDomeggookOpenApiHealth(params: {
   apiKey: string;
   endpoint?: string;
   market?: DomeggookMarket;
+  sampleItemNo?: string;
 }): Promise<{ ok: boolean; totalItems?: number; message: string }> {
   const apiKey = params.apiKey.trim();
   if (!apiKey) {
     return { ok: false, message: '도매꾹 Open API 키(aid)가 설정되지 않았습니다.' };
   }
+  const endpoint = params.endpoint || DEFAULT_DOMEGGOOK_ENDPOINT;
+  const sampleItemNo = (params.sampleItemNo || '18277016').replace(/\D/g, '') || '18277016';
+
+  // Primary lightweight probe: getItemView (~200ms) strictly authenticates aid (401 on invalid key)
+  // and stays immune to Domeggook's midnight full-text search index rebuild timeouts.
   try {
-    const url = new URL(params.endpoint || DEFAULT_DOMEGGOOK_ENDPOINT);
+    const viewUrl = new URL(endpoint);
+    viewUrl.searchParams.set('ver', '4.6');
+    viewUrl.searchParams.set('mode', 'getItemView');
+    viewUrl.searchParams.set('aid', apiKey);
+    viewUrl.searchParams.set('no', sampleItemNo);
+    viewUrl.searchParams.set('om', 'json');
+
+    const viewRes = await fetch(viewUrl.toString(), { signal: AbortSignal.timeout(6000) });
+    if (viewRes.ok) {
+      const viewData = asRecord(await viewRes.json());
+      if (viewData.errors) {
+        const err = asRecord(viewData.errors);
+        const code = String(err.code ?? '');
+        const dcode = String(err.dcode ?? '').toUpperCase();
+        if (code === '401' || code === '403' || dcode === 'UNAUTHORIZED' || dcode === 'FORBIDDEN') {
+          return {
+            ok: false,
+            message: `도매꾹 API 인증 오류(${code || dcode}): ${String(err.dmessage ?? err.message ?? JSON.stringify(err))}`,
+          };
+        }
+        // Non-auth error (e.g., sample item retired) falls through to getItemList fallback below
+      } else {
+        const basis = asRecord(asRecord(viewData.domeggook).basis);
+        const itemTitle = String(basis.title ?? '').trim();
+        if (itemTitle || basis.no) {
+          return {
+            ok: true,
+            message: `도매꾹·도매매 LIVE Open API 정상 연결 (단건 조회 응답 정상)`,
+          };
+        }
+      }
+    }
+  } catch {
+    // Fall through to getItemList fallback below
+  }
+
+  try {
+    const url = new URL(endpoint);
     url.searchParams.set('ver', '4.1');
     url.searchParams.set('mode', 'getItemList');
     url.searchParams.set('aid', apiKey);
