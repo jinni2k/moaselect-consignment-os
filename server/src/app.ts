@@ -1111,10 +1111,11 @@ export function createApp(options?: {
   app.post('/api/admin/autopilot/tick', requireAdmin, async (req, res, next) => {
     try {
       const forceConfirm = Boolean(req.body?.forceConfirmDelivered);
+      const marketplaceOrders = await autopilot.pollAndIngestMarketplaceOrders().catch(() => undefined);
       const sync = await autopilot.runRealTimeInventoryAndMarginSync();
       const fulfillment = await autopilot.runTrackingAndFulfillmentSync(forceConfirm);
       const pruning = autopilot.runCatalogPruning();
-      res.json({ sync, fulfillment, pruning });
+      res.json({ marketplaceOrders, sync, fulfillment, pruning });
     } catch (err) {
       next(err);
     }

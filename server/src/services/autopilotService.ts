@@ -1299,6 +1299,10 @@ export class AutopilotService {
       liveShipSum = Math.max(liveShipSum, liveItem.supplierShippingFeeKrw);
     }
 
+    // Determine primary supplier source before margin & e-money check
+    const firstProduct = order.items[0] ? this.db.getProductById(order.items[0].productId) : null;
+    const orderSupplierSource = firstProduct?.supplierSource ?? 'DOMEGGOOK';
+
     // Re-verify hard floor margin before dispatching!
     const liveMargin = calculateMarginBreakdown({
       sellingPriceKrw: order.itemsSubtotalKrw,
@@ -1307,6 +1311,7 @@ export class AutopilotService {
       supplierShippingFeeKrw: liveShipSum + order.remoteAreaSurchargeKrw,
       marketReferencePriceKrw: order.itemsSubtotalKrw,
       taxInvoiceAvailable: true,
+      categoryName: firstProduct?.categoryName,
       salesChannel: order.salesChannel,
       policy,
     });
@@ -1334,10 +1339,6 @@ export class AutopilotService {
       });
       return { order };
     }
-
-    // Determine primary supplier source before e-money check (Domeggook e-money only gates Domeggook orders)
-    const firstProduct = order.items[0] ? this.db.getProductById(order.items[0].productId) : null;
-    const orderSupplierSource = firstProduct?.supplierSource ?? 'DOMEGGOOK';
 
     const requiredEmoney =
       order.supplySubtotalKrw +
@@ -2111,12 +2112,25 @@ export class AutopilotService {
         if (byExactSuffix) return byExactSuffix.optionCode;
       }
       if (optLabel) {
+        const normalizeOpt = (s: string) =>
+          s
+            .trim()
+            .toLowerCase()
+            .replace(/\*/g, 'x')
+            .replace(/[\\?"<>]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+        const normLabel = normalizeOpt(optLabel);
         const sortedByNameLen = [...p.options].sort(
           (a, b) => b.optionName.length - a.optionName.length,
         );
         const byOptionName = sortedByNameLen.find((o) => {
-          const clean = o.optionName.trim().toLowerCase();
-          return clean.length > 0 && optLabel.includes(clean);
+          const clean = normalizeOpt(o.optionName);
+          const naverPrefix = clean.slice(0, 25).trim();
+          return (
+            (clean.length > 0 && normLabel.includes(clean)) ||
+            (naverPrefix.length >= 6 && normLabel.includes(naverPrefix))
+          );
         });
         if (byOptionName) return byOptionName.optionCode;
       }
