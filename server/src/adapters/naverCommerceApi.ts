@@ -268,11 +268,31 @@ export async function uploadNaverProductImage(
   if (!imgRes.ok) {
     return null;
   }
-  const rawType = (imgRes.headers.get('content-type') || 'image/jpeg').split(';')[0]?.trim() || 'image/jpeg';
-  const isPng = rawType.includes('png');
-  const mime = isPng ? 'image/png' : 'image/jpeg';
-  const ext = isPng ? 'png' : 'jpg';
   const buf = await imgRes.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const rawType = (imgRes.headers.get('content-type') || '').split(';')[0]?.trim().toLowerCase() || '';
+  const isMagicPng =
+    bytes.length >= 4 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47;
+  const isMagicGif =
+    bytes.length >= 3 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46;
+  const isMagicJpg = bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8;
+  const mime = isMagicPng
+    ? 'image/png'
+    : isMagicGif
+      ? 'image/gif'
+      : isMagicJpg
+        ? 'image/jpeg'
+        : rawType.includes('png')
+          ? 'image/png'
+          : 'image/jpeg';
+  const ext = mime === 'image/png' ? 'png' : mime === 'image/gif' ? 'gif' : 'jpg';
 
   const form = new FormData();
   form.append(

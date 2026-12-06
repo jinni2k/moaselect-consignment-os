@@ -455,9 +455,19 @@ export function buildNaverSmartStorePayload(
 ): Record<string, unknown> {
   const uploadMode: ChannelUploadMode = options?.uploadMode ?? 'DRY_RUN';
   const isPrivateDraft = uploadMode === 'PRIVATE_DRAFT';
-  const numericCat = /^\d{6,12}$/.test(plan.displayCategoryCode)
+  let numericCat = /^\d{6,12}$/.test(plan.displayCategoryCode)
     ? plan.displayCategoryCode
     : (NAVER_LEAF_CATEGORY_IDS[product.categoryName] ?? '50004540');
+  const titleForCat = `${product.title} ${product.originalTitle ?? ''}`;
+  if (/방풍막|방풍비닐|문풍지/.test(titleForCat)) {
+    numericCat = '50002700';
+  } else if (/무릎담요|극세사담요|담요/.test(titleForCat)) {
+    numericCat = '50000974';
+  } else if (/커튼|암막커튼/.test(titleForCat)) {
+    numericCat = '50003515';
+  } else if (numericCat === '50003332') {
+    numericCat = '50003515';
+  }
   const asPhone = creds?.asContactPhone?.trim() || process.env.SELLER_CS_PHONE?.trim() || '';
   const asPhoneDigits = asPhone.replace(/\D/g, '') || asPhone;
   const safeTitle = stripWholesaleCatalogCodes(sanitizeBuyerFacingText(product.title)).slice(0, 100);
@@ -551,7 +561,12 @@ export function buildNaverSmartStorePayload(
         optionGroupName1: '옵션',
       },
       optionCombinations: product.options.slice(0, 20).map((o) => ({
-        optionName1: sanitizeBuyerFacingText(o.optionName).slice(0, 25),
+        optionName1: sanitizeBuyerFacingText(o.optionName)
+          .replace(/\*/g, 'x')
+          .replace(/[\\?"<>]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 25),
         stockQuantity: Math.max(0, o.stockQty),
         price: roundToTen(Math.max(0, o.sellingDeltaKrw)) - (o.sellingDeltaKrw === 0 ? 100 : 0),
         sellerManagerCode: `${cleanModelCode}-${o.optionCode}`.replace(/\s+/g, ''),
